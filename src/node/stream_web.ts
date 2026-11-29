@@ -1694,7 +1694,22 @@ func TnNewTransformStream(args ...interface{}) *TnTransformStream {
 	var start func() interface{}
 	if transformer != nil && !TnIsNil(transformer) {
 		if fn := TnGet(transformer, "transform"); tnWebIsFunc(fn) {
-			ts.transformFn = func(chunk interface{}) interface{} { return TnInvoke(fn, chunk, ts.controller) }
+			if f, ok := fn.(func([]byte, *TnTransformStreamDefaultController)); ok {
+				ts.transformFn = func(chunk interface{}) interface{} {
+					if b, ok := chunk.([]byte); ok {
+						f(b, ts.controller)
+						return nil
+					}
+					return TnInvoke(fn, chunk, ts.controller)
+				}
+			} else if f, ok := fn.(func(interface{}, *TnTransformStreamDefaultController)); ok {
+				ts.transformFn = func(chunk interface{}) interface{} {
+					f(chunk, ts.controller)
+					return nil
+				}
+			} else {
+				ts.transformFn = func(chunk interface{}) interface{} { return TnInvoke(fn, chunk, ts.controller) }
+			}
 		}
 		if fn := TnGet(transformer, "flush"); tnWebIsFunc(fn) {
 			ts.flushFn = func() interface{} { return TnInvoke(fn, ts.controller) }
@@ -2654,16 +2669,26 @@ export function registerStreamWeb(r: NodeRegistry): void {
   ctor('ReadableStreamDefaultReader', (c: NodeCall) => `${c.args[0]}.getReader()`);
   ctor('ReadableStreamBYOBReader', (c: NodeCall) => `${c.args[0]}.getReader(map[string]interface{}{"mode": "byob"})`);
   ctor('WritableStreamDefaultWriter', (c: NodeCall) => `${c.args[0]}.getWriter()`);
+  const streamChunkGoType = (opts: any): string => {
+    const tArg = opts?.parent?.typeArguments?.[0];
+    if (tArg?.kind === 'TypeReference' && tArg.typeName?.kind === 'Identifier') {
+      const name = tArg.typeName.text;
+      if (name === 'Uint8Array' || name === 'Buffer') return '[]byte';
+    }
+    if (tArg?.kind === 'StringKeyword') return 'string';
+    if (tArg?.kind === 'NumberKeyword') return 'float64';
+    return 'interface{}';
+  };
   r.optionTypers[web('ReadableStream')] = (_n: any) => sourceTypes('*TnReadableStreamDefaultController');
-  r.optionTypers[web('WritableStream')] = (_n: any) => ({
+  r.optionTypers[web('WritableStream')] = (n: any) => ({
     start: ['*TnWritableStreamDefaultController'],
-    write: ['interface{}', '*TnWritableStreamDefaultController'],
+    write: [streamChunkGoType(n), '*TnWritableStreamDefaultController'],
     close: [],
     abort: ['interface{}']
   });
-  r.optionTypers[web('TransformStream')] = (_n: any) => ({
+  r.optionTypers[web('TransformStream')] = (n: any) => ({
     start: ['*TnTransformStreamDefaultController'],
-    transform: ['interface{}', '*TnTransformStreamDefaultController'],
+    transform: [streamChunkGoType(n), '*TnTransformStreamDefaultController'],
     flush: ['*TnTransformStreamDefaultController'],
     cancel: ['interface{}']
   });

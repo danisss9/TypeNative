@@ -277,6 +277,14 @@ func (a *TnTypedArray[T]) Get(i float64) float64 {
 }
 
 func (a *TnTypedArray[T]) GetInt(idx int) float64 {
+	if a.src == nil && !a.half && uint(idx) < uint(len(a.data)) {
+		return float64(a.data[idx])
+	}
+	return a.getIntSlow(idx)
+}
+
+//go:noinline
+func (a *TnTypedArray[T]) getIntSlow(idx int) float64 {
 	if a.src != nil && a.gen != tnABGen.Load() {
 		a.resync()
 	}
@@ -302,6 +310,21 @@ func (a *TnTypedArray[T]) Set(i float64, v float64) float64 {
 }
 
 func (a *TnTypedArray[T]) SetInt(idx int, v float64) float64 {
+	if a.src == nil && !a.half && !a.clamped && uint(idx) < uint(len(a.data)) {
+		if a.isFloat {
+			a.data[idx] = T(v)
+			return v
+		}
+		if v > -9.2e18 && v < 9.2e18 {
+			a.data[idx] = T(int64(v))
+			return v
+		}
+	}
+	return a.setIntSlow(idx, v)
+}
+
+//go:noinline
+func (a *TnTypedArray[T]) setIntSlow(idx int, v float64) float64 {
 	if a.src != nil && a.gen != tnABGen.Load() {
 		a.resync()
 	}
@@ -309,6 +332,72 @@ func (a *TnTypedArray[T]) SetInt(idx int, v float64) float64 {
 		a.data[idx] = a.conv(v)
 	}
 	return v
+}
+
+func TnTAF64Get(a *TnTypedArray[float64], i int) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		return a.data[i]
+	}
+	return a.getIntSlow(i)
+}
+func TnTAF64Set(a *TnTypedArray[float64], i int, v float64) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		a.data[i] = v
+		return v
+	}
+	return a.setIntSlow(i, v)
+}
+func TnTAF32Get(a *TnTypedArray[float32], i int) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		return float64(a.data[i])
+	}
+	return a.getIntSlow(i)
+}
+func TnTAF32Set(a *TnTypedArray[float32], i int, v float64) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		a.data[i] = float32(v)
+		return v
+	}
+	return a.setIntSlow(i, v)
+}
+func TnTAI32Get(a *TnTypedArray[int32], i int) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		return float64(a.data[i])
+	}
+	return a.getIntSlow(i)
+}
+func TnTAI32Set(a *TnTypedArray[int32], i int, v float64) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) && v > -9.2e18 && v < 9.2e18 {
+		a.data[i] = int32(int64(v))
+		return v
+	}
+	return a.setIntSlow(i, v)
+}
+func TnTAI32Get32(a *TnTypedArray[int32], i int) int32 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		return a.data[i]
+	}
+	return int32(int64(a.getIntSlow(i)))
+}
+func TnTAI32Set32(a *TnTypedArray[int32], i int, v int32) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		a.data[i] = v
+		return float64(v)
+	}
+	return a.setIntSlow(i, float64(v))
+}
+func TnTAU32Get(a *TnTypedArray[uint32], i int) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) {
+		return float64(a.data[i])
+	}
+	return a.getIntSlow(i)
+}
+func TnTAU32Set(a *TnTypedArray[uint32], i int, v float64) float64 {
+	if a.src == nil && uint(i) < uint(len(a.data)) && v > -9.2e18 && v < 9.2e18 {
+		a.data[i] = uint32(int64(v))
+		return v
+	}
+	return a.setIntSlow(i, v)
 }
 
 func (a *TnTypedArray[T]) tnFloats() []float64 {
@@ -702,6 +791,187 @@ func (d *TnDataView) atSlow(method string, offset float64, size int) []byte {
 		panic(tnTypedRangeError("Offset is outside the bounds of the DataView"))
 	}
 	return d.view[start : start+size]
+}
+
+func (d *TnDataView) getInt16LE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(int16(binary.LittleEndian.Uint16(d.view[start : start+2])))
+	}
+	return d.getInt16(o, true)
+}
+func (d *TnDataView) getInt16BE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(int16(binary.BigEndian.Uint16(d.view[start : start+2])))
+	}
+	return d.getInt16(o, false)
+}
+func (d *TnDataView) getUint16LE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(binary.LittleEndian.Uint16(d.view[start : start+2]))
+	}
+	return d.getUint16(o, true)
+}
+func (d *TnDataView) getUint16BE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(binary.BigEndian.Uint16(d.view[start : start+2]))
+	}
+	return d.getUint16(o, false)
+}
+func (d *TnDataView) getInt32LE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(int32(binary.LittleEndian.Uint32(d.view[start : start+4])))
+	}
+	return d.getInt32(o, true)
+}
+func (d *TnDataView) getInt32BE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(int32(binary.BigEndian.Uint32(d.view[start : start+4])))
+	}
+	return d.getInt32(o, false)
+}
+func (d *TnDataView) getUint32LE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(binary.LittleEndian.Uint32(d.view[start : start+4]))
+	}
+	return d.getUint32(o, true)
+}
+func (d *TnDataView) getUint32BE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(binary.BigEndian.Uint32(d.view[start : start+4]))
+	}
+	return d.getUint32(o, false)
+}
+func (d *TnDataView) getFloat32LE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(math.Float32frombits(binary.LittleEndian.Uint32(d.view[start : start+4])))
+	}
+	return d.getFloat32(o, true)
+}
+func (d *TnDataView) getFloat32BE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return float64(math.Float32frombits(binary.BigEndian.Uint32(d.view[start : start+4])))
+	}
+	return d.getFloat32(o, false)
+}
+func (d *TnDataView) getFloat64LE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+8 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return math.Float64frombits(binary.LittleEndian.Uint64(d.view[start : start+8]))
+	}
+	return d.getFloat64(o, true)
+}
+func (d *TnDataView) getFloat64BE(o float64) float64 {
+	start := int(o)
+	if start >= 0 && start+8 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		return math.Float64frombits(binary.BigEndian.Uint64(d.view[start : start+8]))
+	}
+	return d.getFloat64(o, false)
+}
+func (d *TnDataView) setInt16LE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.LittleEndian.PutUint16(d.view[start:start+2], uint16(int64(v)))
+		return
+	}
+	d.setInt16(o, v, true)
+}
+func (d *TnDataView) setInt16BE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.BigEndian.PutUint16(d.view[start:start+2], uint16(int64(v)))
+		return
+	}
+	d.setInt16(o, v, false)
+}
+func (d *TnDataView) setUint16LE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.LittleEndian.PutUint16(d.view[start:start+2], uint16(int64(v)))
+		return
+	}
+	d.setUint16(o, v, true)
+}
+func (d *TnDataView) setUint16BE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+2 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.BigEndian.PutUint16(d.view[start:start+2], uint16(int64(v)))
+		return
+	}
+	d.setUint16(o, v, false)
+}
+func (d *TnDataView) setInt32LE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.LittleEndian.PutUint32(d.view[start:start+4], uint32(int64(v)))
+		return
+	}
+	d.setInt32(o, v, true)
+}
+func (d *TnDataView) setInt32BE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.BigEndian.PutUint32(d.view[start:start+4], uint32(int64(v)))
+		return
+	}
+	d.setInt32(o, v, false)
+}
+func (d *TnDataView) setUint32LE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.LittleEndian.PutUint32(d.view[start:start+4], uint32(int64(v)))
+		return
+	}
+	d.setUint32(o, v, true)
+}
+func (d *TnDataView) setUint32BE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o && v > -9.2e18 && v < 9.2e18 {
+		binary.BigEndian.PutUint32(d.view[start:start+4], uint32(int64(v)))
+		return
+	}
+	d.setUint32(o, v, false)
+}
+func (d *TnDataView) setFloat32LE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		binary.LittleEndian.PutUint32(d.view[start:start+4], math.Float32bits(float32(v)))
+		return
+	}
+	d.setFloat32(o, v, true)
+}
+func (d *TnDataView) setFloat32BE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+4 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		binary.BigEndian.PutUint32(d.view[start:start+4], math.Float32bits(float32(v)))
+		return
+	}
+	d.setFloat32(o, v, false)
+}
+func (d *TnDataView) setFloat64LE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+8 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		binary.LittleEndian.PutUint64(d.view[start:start+8], math.Float64bits(v))
+		return
+	}
+	d.setFloat64(o, v, true)
+}
+func (d *TnDataView) setFloat64BE(o float64, v float64) {
+	start := int(o)
+	if start >= 0 && start+8 <= len(d.view) && d.gen == tnABGen.Load() && !d.oob && float64(start) == o {
+		binary.BigEndian.PutUint64(d.view[start:start+8], math.Float64bits(v))
+		return
+	}
+	d.setFloat64(o, v, false)
 }
 
 func (d *TnDataView) getInt8(o float64) float64  { return float64(int8(d.at("getInt8", o, 1)[0])) }
@@ -1555,6 +1825,24 @@ export function registerTypedArrays(r: NodeRegistry): void {
     use();
     return `TnNewDataView(${call.args.join(', ')})`;
   };
+  for (const m of ['getInt16', 'getUint16', 'getInt32', 'getUint32', 'getFloat32', 'getFloat64']) {
+    r.methods[`globals.DataView#${m}`] = (c: NodeCall) => {
+      use();
+      if (c.args.length === 1) return `${c.recv}.${m}BE(${c.args[0]})`;
+      if (c.args.length === 2 && c.args[1] === 'true') return `${c.recv}.${m}LE(${c.args[0]})`;
+      if (c.args.length === 2 && c.args[1] === 'false') return `${c.recv}.${m}BE(${c.args[0]})`;
+      return `${c.recv}.${m}(${c.args.join(', ')})`;
+    };
+  }
+  for (const m of ['setInt16', 'setUint16', 'setInt32', 'setUint32', 'setFloat32', 'setFloat64']) {
+    r.methods[`globals.DataView#${m}`] = (c: NodeCall) => {
+      use();
+      if (c.args.length === 2) return `${c.recv}.${m}BE(${c.args[0]}, ${c.args[1]})`;
+      if (c.args.length === 3 && c.args[2] === 'true') return `${c.recv}.${m}LE(${c.args[0]}, ${c.args[1]})`;
+      if (c.args.length === 3 && c.args[2] === 'false') return `${c.recv}.${m}BE(${c.args[0]}, ${c.args[1]})`;
+      return `${c.recv}.${m}(${c.args.join(', ')})`;
+    };
+  }
 
   // ArrayBuffer is Go []byte too: new ArrayBuffer(n), ArrayBuffer.isView
   defineClass(r, 'globals.ArrayBuffer', '[]byte', 'Buffer', '', '', '', '');

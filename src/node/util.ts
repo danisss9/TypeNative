@@ -335,7 +335,11 @@ func tnInspectSetLike(rv reflect.Value) bool {
 	if t.Kind() != reflect.Struct || t.NumField() < 2 {
 		return false
 	}
-	values := t.Field(1).Type
+	f, ok := t.FieldByName("values")
+	if !ok {
+		return false
+	}
+	values := f.Type
 	return values.Kind() == reflect.Map && values.Elem().Kind() == reflect.Struct && values.Elem().NumField() == 0
 }
 
