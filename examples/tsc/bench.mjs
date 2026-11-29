@@ -11,7 +11,11 @@
 //
 // Every run verifies stdout, stderr, exit code, and emitted files match byte for byte.
 //
-// Usage:  node bench.mjs [--no-build] [runs=15] [projectRuns=5] [largeRuns=3]
+// Usage:  node bench.mjs [--no-build] [--phases] [runs=15] [projectRuns=5] [largeRuns=3]
+//
+// --phases also prints the Parse/Bind/Check breakdown from --extendedDiagnostics
+// for the large workload. Every runtime gets one untimed warm-up run first, so
+// the Windows Defender first-launch scan of a freshly built binary isn't measured.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -28,6 +32,7 @@ const benchWork = path.join(cache, 'bench-work');
 
 const argv = process.argv.slice(2);
 const noBuild = argv.includes('--no-build');
+const phases = argv.includes('--phases');
 const numArgs = argv.filter((a) => !a.startsWith('--')).map(Number);
 const coldRuns = numArgs[0] || 15;
 const projectRuns = numArgs[1] || 5;
@@ -204,6 +209,12 @@ if (!noBuild) {
 copyLibFiles(path.join(cache, 'lib'));
 runOrDie(process.execPath, [path.join(here, 'run-node.mjs'), '--build-only'], { cwd: here });
 
+// One untimed warm-up run per runtime: the first launch of a freshly built
+// binary pays Windows Defender's scan on every file open (~2s on the large
+// workload); warm runs don't, and that cost isn't what we're measuring.
+runTsc('node', ['--noEmit'], repoRoot);
+runTsc('native', ['--noEmit'], repoRoot);
+
 // (a) Cold startup: tsc --version
 {
   const nodeSamples = [];
@@ -322,4 +333,39 @@ export function summarize(users: readonly User[]): string {
     nativeSamples.push(b.elapsed);
   }
   printTable(`Large real-world project (\`tsc --noEmit\` on TypeNative's \`src/\`, ${largeRuns} runs)`, stats(nodeSamples), stats(nativeSamples));
+}
+
+// (--phases) Parse/Bind/Check breakdown of the large workload from
+// --extendedDiagnostics: where the remaining gap lives, phase by phase
+if (phases) {
+  const phaseNames = ['I/O Read', 'Parse', 'Bind', 'Check', 'Emit', 'Total'];
+  const collect = (runtime) => {
+    const samples = new Map(phaseNames.map((p) => [p, []]));
+    for (let i = 0; i < largeRuns; i++) {
+      const r = runTsc(runtime, ['--noEmit', '--extendedDiagnostics'], repoRoot);
+      if (r.code !== 0) {
+        console.error(`extendedDiagnostics run failed for ${runtime} (exit ${r.code})`);
+        process.exit(1);
+      }
+      for (const line of r.stdout.toString('utf8').split('\n')) {
+        const m = /^(I\/O Read|Parse|Bind|Check|Emit|Total) time:\s+([\d.]+)s/.exec(line.trim());
+        if (m) samples.get(m[1]).push(parseFloat(m[2]) * 1000);
+      }
+    }
+    return samples;
+  };
+  const nodePhases = collect('node');
+  const nativePhases = collect('native');
+  console.log(`\n### Large workload phase breakdown (--extendedDiagnostics, median of ${largeRuns} runs)\n`);
+  console.log('| Phase    | Node.js    | TypeNative | Ratio |');
+  console.log('|----------|------------|------------|-------|');
+  for (const p of phaseNames) {
+    const a = nodePhases.get(p);
+    const b = nativePhases.get(p);
+    if (a.length === 0 || b.length === 0) continue;
+    const na = stats(a).median;
+    const nb = stats(b).median;
+    const ratio = na > 0 ? `${(nb / na).toFixed(1)}x` : '-';
+    console.log(`| ${p.padEnd(8)} | ${fmt(na)} | ${fmt(nb)} | ${ratio} |`);
+  }
 }

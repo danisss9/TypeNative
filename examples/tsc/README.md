@@ -102,38 +102,44 @@ All **23/23 (100.0%)** parity cases pass byte-for-byte:
 
 ## Benchmark
 
-Reproduce with `node bench.mjs [--no-build] [coldRuns=15] [projectRuns=5] [largeRuns=3]`.
+Reproduce with `node bench.mjs [--no-build] [--phases] [coldRuns=15] [projectRuns=5] [largeRuns=3]`.
 The harness times **complete process runs** (spawn to exit) under both Node.js (pre-compiled
-`.cache/node/main.js`) and the TypeNative native binary, alternating runs and verifying byte-for-byte
-identical stdout, stderr, exit codes, and emitted files on every iteration.
+`.cache/node/main.js`) and the TypeNative native binary, alternating runs (after one untimed warm-up run
+per runtime) and verifying byte-for-byte identical stdout, stderr, exit codes, and emitted files on every
+iteration.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads), Node v26.13.0, Go 1.27.4,
-TypeNative 0.7.2, default (non-`--release`) build. Binary size: 44.8 MB.
+TypeNative 0.7.2, default (non-`--release`) build. Binary size: 46.0 MB.
 
 | Workload | Node.js (median) | TypeNative (median) | TypeNative vs Node |
 | --- | ---: | ---: | --- |
-| Cold CLI startup (`tsc --version`, 15 runs) | 169.3 ms | 13.1 ms | **12.91x faster** |
-| Single-file strict compile (`.js`+`.d.ts`+`.map`, 5 runs) | 721.4 ms | 2,449.4 ms | 3.40x slower (0.29x) |
-| Medium project cold build (22 files, 5 runs) | 853.1 ms | 2,831.2 ms | 3.32x slower (0.30x) |
-| Medium project incremental warm no-op (5 runs) | 382.1 ms | 683.7 ms | 1.79x slower (0.56x) |
-| Medium project incremental 1-file edit rebuild (5 runs) | 426.0 ms | 682.8 ms | 1.60x slower (0.62x) |
-| Large real-world project (`tsc --noEmit` on TypeNative `src/`, 3 runs) | 4,751.2 ms | 89,122.3 ms | 18.76x slower (0.05x) |
+| Cold CLI startup (`tsc --version`, 15 runs) | 180.6 ms | 15.3 ms | **11.82x faster** |
+| Single-file strict compile (`.js`+`.d.ts`+`.map`, 5 runs) | 786.3 ms | 2,268.5 ms | 2.88x slower (0.35x) |
+| Medium project cold build (22 files, 5 runs) | 890.9 ms | 2,616.0 ms | 2.94x slower (0.34x) |
+| Medium project incremental warm no-op (5 runs) | 406.0 ms | 674.6 ms | 1.66x slower (0.60x) |
+| Medium project incremental 1-file edit rebuild (5 runs) | 453.0 ms | 695.3 ms | 1.53x slower (0.65x) |
+| Large real-world project (`tsc --noEmit` on TypeNative `src/`, 3 runs) | 3,076.1 ms | 13,491.7 ms | 4.39x slower (0.23x) |
 
 ### Honest performance notes
 
-- **Cold startup is 12.9x faster** (13.1 ms vs 169.3 ms): Node.js has to load and parse ~178K lines of
+- **Cold startup is 11.8x faster** (15.3 ms vs 180.6 ms): Node.js has to load and parse ~178K lines of
   compiler JS on startup; the native binary starts directly in compiled machine code.
-- **Incremental warm builds are within 1.6x–1.8x of Node** (~683 ms vs 382–426 ms) after fixing
+- **Incremental warm builds are within 1.5x–1.7x of Node** (675–695 ms vs 406–453 ms) after fixing
   `.tsbuildinfo` view retention and `ReadonlyCollection.keys()` slice-to-channel conversion, which cut
   incremental warm rebuilds by **4.9x** (from 3,333 ms to 684 ms).
-- **Full type-checking is slower than V8** (3.3x on medium projects, ~19x on TypeNative's 47K-line
-  `src/transpiler.ts`). Unlike hand-written Go (`typescript-go`), TypeScript's own compiler relies heavily
-  on dynamic `any`-typed AST/Node/Symbol/Type objects (`*TnMap[string, interface{}]`) and structural
-  discriminated-union casts across `checker.ts` (~54K lines), where V8's inline caches optimize monomorphic
-  property loads while transpiled Go still goes through dynamic property lookup and map/slice indirection.
-- Profiling with `go tool pprof` yielded major general improvements in TypeNative's runtime: raising
-  `TnMap`'s inline flat-slice threshold from 8 to 16 keys (eliminating >50% of live heap from AST node
-  map promotion), zero-boxing `tnIndexKeyStr`, fast typed callback adapters in `tnFuncAdapter` (cutting
-  24% CPU spent in `reflect.MakeFunc`), leak-free `uintptr` keys in `tnViews`/`tnMirrors`, zero-alloc
-  sequential `TnSetAt`, and 32 big-string UTF-16 index cache slots. Together these cut `realworld-noemit`
-  from 151 s down to 65–89 s and medium warm incremental builds from 3.33 s down to 0.68 s.
+- **Full type-checking is 2.9x–4.4x slower than V8** (2.88x–2.94x on single-file and medium projects,
+  4.39x on TypeNative's ~49K-line `src/transpiler.ts`: Parse 3.9x, Bind 5.6x, Check 4.9x, I/O Read 0.6x).
+  Unlike hand-written Go (`typescript-go`), TypeScript's own compiler relies heavily on dynamic `any`-typed
+  AST/Node/Symbol/Type objects (`*TnMap[string, interface{}]`) and structural discriminated-union casts
+  across `checker.ts` (~54K lines), where V8's inline caches optimize monomorphic property loads while
+  transpiled Go still goes through dynamic property lookup and map/slice indirection.
+- Profiling with `go tool pprof` yielded major general improvements in TypeNative's runtime and codegen:
+  typed specialization of read-only erased-generic array calls (eliminating O(n) `lineStarts` array boxing
+  in `binarySearch`), 4-slot polymorphic `tnPIC` with shape-transition store caches, an 8192-slot
+  megamorphic stub cache with negative-hit caching for absent optional AST properties, exponential growth
+  for `TnMap.nums`, direct `*TnMap`/`*[]interface{}` fast paths in `TnSame`, fast `TnCallMember` collection
+  dispatch, expression-level struct field write-backs (persisting `file.lineMap`), 32-key inline `TnMap`
+  shapes with O(1) `idxMap`, fast typed callback adapters in `tnFuncAdapter`, leak-free `uintptr` keys in
+  `tnViews`/`tnMirrors`, zero-alloc sequential `TnSetAt`, and 32 big-string UTF-16 index cache slots.
+  Together these cut `realworld-noemit` from 151 s down to **13.5 s** (an **11.2x** speedup) and medium
+  warm incremental builds from 3.33 s down to 0.67 s.
