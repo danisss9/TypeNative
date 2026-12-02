@@ -5,6 +5,29 @@ All notable changes to TypeNative will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Android WebView application compilation (`@webviewjs/webview`):** compile
+  TypeScript WebView apps into standalone Android Studio / Gradle projects
+  (`--emit-android <dir>`) or directly into signed APKs (`--output app.apk`)
+  with zero CGO and no Android NDK required.
+  - Added `nodeWebviewOS@android` Go backend in `src/node/webview.ts` talking
+    to a zero-dependency Java `MainActivity` (`android.webkit.WebView`) over an
+    authenticated loopback TCP NDJSON bridge (`loadUrl`, `loadHtml`,
+    `evaluateScript`, `initScript`, `reload`, `zoom`, `expose()` RPC,
+    `onIpcMessage()`, `registerProtocol()` via `shouldInterceptRequest()`,
+    `Notification`, `openFileDialog()`, `setFullscreen()`,
+    `setContentProtection()`, and resize/close lifecycle events).
+  - Added `src/android.ts` with multi-ABI pure-Go static binary packaging
+    (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), Gradle project generation,
+    offline direct APK assembly (`aapt2` + `javac` + `d8` + `zipalign` +
+    `apksigner`), and CLI/JSON configuration (`--target android`,
+    `--android-id`, `--android-name`, `--android-icon`, `--android-config`).
+  - Added `examples/android-hello`, `docs/android-webview.md`, CLI docs, and
+    automated build + live mock bridge test suite (`scripts/test-android.mjs`).
+
 ## [0.7.2] - 2026-11-24
 
 ### Added

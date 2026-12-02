@@ -48,7 +48,7 @@ import { VERSION } from './version.js';
   if (!scriptMode && !source) {
     source = ask('Enter Path to typescript main file:');
   }
-  if (!scriptMode && !output && !args.emitGo) {
+  if (!scriptMode && !output && !args.emitGo && !args.emitAndroid) {
     output = ask('Enter Output Path:');
   }
   if (scriptMode && !source) {
@@ -74,6 +74,11 @@ import { VERSION } from './version.js';
     cover: args.cover,
     profile: args.profile,
     emitGo: args.emitGo,
+    emitAndroid: args.emitAndroid,
+    androidId: args.androidId,
+    androidName: args.androidName,
+    androidIcon: args.androidIcon,
+    androidConfig: args.androidConfig,
     seaConfig: args.seaConfig,
     skipChecks: args.skipChecks
   });

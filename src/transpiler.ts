@@ -34567,7 +34567,7 @@ const helperPackages: Record<string, string[]> = {
   jsCase: ['strings', 'unicode', 'unsafe'],
   regexObject: ['regexp', 'reflect'],
   pathToFileURL: ['net/url', 'path/filepath', 'strings'],
-  osPlatform: ['runtime'],
+  osPlatform: ['os', 'runtime'],
   error: ['runtime', 'strings', 'fmt'],
   bigint: ['math/big', 'math', 'math/bits'],
   symbol: [],
@@ -49912,6 +49912,9 @@ func TnModuleURL() string {
 	return TnPathToFileURL(exe)
 }`,
   osPlatform: `func TnOsPlatform() string {
+	if os.Getenv("TYPENATIVE_ANDROID_BRIDGE") != "" {
+		return "android"
+	}
 	if runtime.GOOS == "windows" {
 		return "win32"
 	}

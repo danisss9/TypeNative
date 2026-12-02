@@ -22,6 +22,7 @@ Welcome to the **TypeNative** documentation. TypeNative is a TypeScript-to-Go tr
 | [Node.js Built-in Modules (`node:*`)](node-builtins.md) | Reference for all supported `node:*` modules (`fs`, `path`, `http`, `http2`, `crypto`, `sqlite`, `ffi`, `wasi`, `test`, `worker_threads`, `sea`, …), event-loop model, and runtime notes. |
 | [Go Interoperability (`go:*`)](go-interop.md) | Calling Go standard library packages directly from TypeScript, type conversions, `GoError`, channels, out-params, Go interfaces, and `//go:embed`. |
 | [Desktop Apps (`@webviewjs/webview`)](desktop-webview.md) | Building native GUI applications with embedded WebView2 / browser app mode, IPC, menus, tray icons, notifications, and custom protocols. |
+| [Android WebView Apps (`@webviewjs/webview`)](android-webview.md) | Compiling `@webviewjs/webview` apps into Android Studio / Gradle projects (`--emit-android`) and signed APKs (`--output app.apk`) with zero CGO / NDK. |
 
 ### Internals & Ecosystem
 

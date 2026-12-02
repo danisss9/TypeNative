@@ -12,6 +12,12 @@ import { platform } from 'node:os';
 import * as childProcess from 'node:child_process';
 import { transpileToNative, TranspileOptions, GENERATED_HEADER } from './transpiler.js';
 import { VERSION } from './version.js';
+import {
+  abiToGoTarget,
+  buildAndroidApk,
+  emitAndroidProject,
+  resolveAndroidConfig
+} from './android.js';
 
 // A type error; file is absolute or relative to the working directory, line
 // and column are 1-based (0 for errors without a position)
@@ -50,6 +56,13 @@ export interface RunOptions {
   profile: boolean;
   // --emit-go <dir>: write the Go sources and go.mod there instead of building
   emitGo: string | null;
+  // --emit-android <dir>: write an Android Studio / Gradle WebView project
+  emitAndroid?: string | null;
+  // --android-id / --android-name / --android-icon / --android-config
+  androidId?: string | null;
+  androidName?: string | null;
+  androidIcon?: string | null;
+  androidConfig?: string | null;
   // --sea-config <file>: node:sea's assets ({ assets: { key: path } }) to
   // embed in the binary (node:sea getAsset / getRawAsset / getAssetAsBlob)
   seaConfig: string | null;
@@ -123,6 +136,11 @@ export interface CliArgs {
   output: string | null;
   target: string | null;
   emitGo: string | null;
+  emitAndroid: string | null;
+  androidId: string | null;
+  androidName: string | null;
+  androidIcon: string | null;
+  androidConfig: string | null;
   // --sea-config <file>: node:sea assets to embed
   seaConfig: string | null;
   // '' when the command line is valid
@@ -135,30 +153,37 @@ export function usage(): string {
 Compiles a TypeScript program to a native executable (through Go).
 
 Options:
-  --source <file>      The program's entry file (or pass it as the last argument)
-  --output <file>      Where to write the executable
-  --script             Build and run the program (prompts for code without --source)
-  --new                Create a new TypeNative project (checks Node.js/Go, runs npm install)
-  --skip-checks        Skip Node.js and Go version checks
-  --skip-install       Skip running npm install (for --new)
-  --target <os/arch>   Cross-compile, e.g. linux/amd64, linux/arm64, darwin/arm64,
-                       windows/amd64 ('go tool dist list' shows every pair)
-  --release            Smaller binary: drop symbols and file paths
-  --gui                Windowed app: no console window on Windows (ignored elsewhere)
-  --cover              Build with coverage counters, for go:runtime/coverage
-                       (set GOCOVERDIR to also write a profile at exit)
-  --profile            Write a CPU profile at exit, to $TYPENATIVE_CPUPROFILE
-                       (default cpu.pprof); read it with go tool pprof
-  --emit-go <dir>      Write the generated Go (and go.mod) to <dir> instead of building
-  --sea-config <file>  Embed node:sea assets (a JSON: { "assets": { "key": "path" } })
-  --no-typecheck       Skip type-checking
-  -h, --help           Show this help
-  -v, --version        Show the TypeNative version
+  --source <file>        The program's entry file (or pass it as the last argument)
+  --output <file>        Where to write the executable (or .apk for Android apps)
+  --script               Build and run the program (prompts for code without --source)
+  --new                  Create a new TypeNative project (checks Node.js/Go, runs npm install)
+  --skip-checks          Skip Node.js and Go version checks
+  --skip-install         Skip running npm install (for --new)
+  --target <os/arch>     Cross-compile, e.g. linux/amd64, linux/arm64, darwin/arm64,
+                         windows/amd64, android, android/arm64 ('go tool dist list')
+  --release              Smaller binary: drop symbols and file paths
+  --gui                  Windowed app: no console window on Windows (ignored elsewhere)
+  --cover                Build with coverage counters, for go:runtime/coverage
+                         (set GOCOVERDIR to also write a profile at exit)
+  --profile              Write a CPU profile at exit, to $TYPENATIVE_CPUPROFILE
+                         (default cpu.pprof); read it with go tool pprof
+  --emit-go <dir>        Write the generated Go (and go.mod) to <dir> instead of building
+  --emit-android <dir>   Write an Android WebView project (Gradle + jniLibs) to <dir>
+  --android-id <pkg>     Android application ID (e.g. com.example.myapp)
+  --android-name <name>  Android display name shown in the launcher
+  --android-icon <png>   Android launcher icon PNG file
+  --android-config <f>   Android JSON config (appId, appName, abis, permissions, signing)
+  --sea-config <file>    Embed node:sea assets (a JSON: { "assets": { "key": "path" } })
+  --no-typecheck         Skip type-checking
+  -h, --help             Show this help
+  -v, --version          Show the TypeNative version
 
 Examples:
   typenative --source main.ts --output bin/app
   typenative main.ts --script
-  typenative --source main.ts --output app-linux --target linux/arm64 --release`;
+  typenative --source main.ts --output app-linux --target linux/arm64 --release
+  typenative --source app.ts --emit-android ./android-app --android-id com.example.app
+  typenative --source app.ts --output app.apk --android-id com.example.app`;
 }
 
 // Parses argv (without the executable and script): --flag value and
@@ -180,6 +205,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
     output: null,
     target: null,
     emitGo: null,
+    emitAndroid: null,
+    androidId: null,
+    androidName: null,
+    androidIcon: null,
+    androidConfig: null,
     seaConfig: null,
     error: ''
   };
@@ -202,7 +232,18 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (arg === '--gui') args.gui = true;
     else if (arg === '--cover') args.cover = true;
     else if (arg === '--profile') args.profile = true;
-    else if (arg === '--source' || arg === '--output' || arg === '--target' || arg === '--emit-go' || arg === '--sea-config') {
+    else if (
+      arg === '--source' ||
+      arg === '--output' ||
+      arg === '--target' ||
+      arg === '--emit-go' ||
+      arg === '--emit-android' ||
+      arg === '--android-id' ||
+      arg === '--android-name' ||
+      arg === '--android-icon' ||
+      arg === '--android-config' ||
+      arg === '--sea-config'
+    ) {
       if (value === null) {
         if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
           args.error = `${arg} needs a value`;
@@ -214,8 +255,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
       if (arg === '--source') args.source = value;
       else if (arg === '--output') args.output = value;
       else if (arg === '--target') args.target = value;
-      else if (arg === '--sea-config') args.seaConfig = value;
-      else args.emitGo = value;
+      else if (arg === '--emit-go') args.emitGo = value;
+      else if (arg === '--emit-android') args.emitAndroid = value;
+      else if (arg === '--android-id') args.androidId = value;
+      else if (arg === '--android-name') args.androidName = value;
+      else if (arg === '--android-icon') args.androidIcon = value;
+      else if (arg === '--android-config') args.androidConfig = value;
+      else args.seaConfig = value;
     } else if (arg.startsWith('-')) {
       args.error = `Unknown option: ${arg}`;
       return args;
@@ -228,8 +274,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       return args;
     }
   }
-  if (args.target !== null && !/^[a-z0-9]+\/[a-z0-9]+$/.test(args.target)) {
-    args.error = `--target expects os/arch (like linux/arm64), got '${args.target}'`;
+  if (args.target !== null && args.target !== 'android' && !/^[a-z0-9]+\/[a-z0-9]+$/.test(args.target)) {
+    args.error = `--target expects os/arch (like linux/arm64) or android, got '${args.target}'`;
   }
   return args;
 }
@@ -260,9 +306,10 @@ export function checkGo(target: string | null): string {
     return `TypeNative needs Go ${MIN_GO_MAJOR}.${MIN_GO_MINOR} or newer; found go${major}.${minor} (https://go.dev/dl/)`;
   }
   if (target !== null) {
+    const checkTarget = target === 'android' ? 'android/arm64' : target;
     const list = runCommand('go', ['tool', 'dist', 'list']);
     const targets = (list.stdout ?? '').split('\n').map((line: string) => line.trim());
-    if (!targets.includes(target)) {
+    if (!targets.includes(checkTarget)) {
       return `Go can't build for '${target}' ('go tool dist list' shows the os/arch pairs it supports)`;
     }
   }
@@ -530,18 +577,51 @@ function copyEmbeds(rootDir: string, patterns: string[], outDir: string): void {
 }
 
 export function run(opts: RunOptions): void {
+  const hasAndroidMeta = !!(
+    opts.emitAndroid ||
+    opts.androidId ||
+    opts.androidName ||
+    opts.androidIcon ||
+    opts.androidConfig
+  );
+  const isApkOutput = !!opts.output && opts.output.toLowerCase().endsWith('.apk');
+  const isAndroidApp =
+    !!opts.emitAndroid ||
+    isApkOutput ||
+    opts.target === 'android' ||
+    (opts.target !== null && opts.target.startsWith('android/') && hasAndroidMeta);
+
   if (!opts.skipChecks) {
-    const goError = checkGo(opts.target);
+    const goError = checkGo(isAndroidApp && !opts.target ? 'android' : opts.target);
     if (goError) {
       console.error(`error: ${goError}`);
       process.exit(1);
     }
+  }
+  if (isAndroidApp && opts.scriptMode) {
+    console.error('error: --script is not supported for Android apps; use --output <file.apk> or --emit-android <dir>');
+    process.exit(1);
   }
   if (opts.target && opts.scriptMode && opts.target !== hostTarget()) {
     console.error(`error: --script can't run a program built for ${opts.target} on ${hostTarget()}; use --output`);
     process.exit(1);
   }
   const sourcePath: string | null = opts.tsCode ? null : opts.source;
+  const androidResolved = isAndroidApp
+    ? resolveAndroidConfig({
+        appId: opts.androidId ?? null,
+        appName: opts.androidName ?? null,
+        icon: opts.androidIcon ?? null,
+        configPath: opts.androidConfig ?? null,
+        target: opts.target,
+        sourcePath,
+        outputPath: opts.output
+      })
+    : null;
+  if (androidResolved && androidResolved.error) {
+    console.error(`error: ${androidResolved.error}`);
+    process.exit(1);
+  }
   const tsCode: string = opts.tsCode ? opts.tsCode : fs.readFileSync(sourcePath!, 'utf-8');
 
   fs.mkdirSync('dist', { recursive: true });
@@ -565,7 +645,7 @@ export function run(opts: RunOptions): void {
   const goos: string = platform() === 'win32' ? 'windows' : platform();
   // (typed locals: the self-hosted build boxes them into the optional fields)
   const goFile: string = displayPath(path.join(opts.emitGo ?? 'dist', 'code.go'));
-  const targetOs: string = opts.target ? opts.target.split('/')[0] : goos;
+  const targetOs: string = isAndroidApp ? 'android' : opts.target ? opts.target.split('/')[0] : goos;
   const transpileOptions: TranspileOptions = {
     parse: opts.parse,
     tsx: !!sourcePath && sourcePath.endsWith('.tsx'),
@@ -719,12 +799,80 @@ export function run(opts: RunOptions): void {
     return;
   }
 
+  if (isAndroidApp && androidResolved) {
+    const androidCfg = androidResolved.config;
+    const abiBinaries = new Map<string, string>();
+    const prevGoos = process.env.GOOS;
+    const prevGoarch = process.env.GOARCH;
+    const prevCgo = process.env.CGO_ENABLED;
+    const prevGoarm = process.env.GOARM;
+
+    for (const abi of androidCfg.abis) {
+      const target = abiToGoTarget(abi)!;
+      // Use GOOS=linux with CGO_ENABLED=0 so all 4 Android ABIs (arm64-v8a,
+      // armeabi-v7a, x86_64, x86) link statically without an Android NDK.
+      // TypeNative already selected nodeWebviewOS@android during transpilation.
+      process.env.GOOS = 'linux';
+      process.env.GOARCH = target.goarch;
+      process.env.CGO_ENABLED = '0';
+      if (target.goarm) process.env.GOARM = target.goarm;
+      else delete process.env.GOARM;
+
+      const relOut = path.join('android-bin', abi, 'libtnapp.so');
+      fs.mkdirSync(path.join('dist', 'android-bin', abi), { recursive: true });
+      const buildArgs: string[] = ['build', '-C', 'dist', '-o', relOut];
+      if (opts.release || modules.length > 0) buildArgs.push('-trimpath');
+      const ldflags: string[] = [];
+      if (opts.release) ldflags.push('-s', '-w');
+      if (ldflags.length > 0) buildArgs.push(`-ldflags=${ldflags.join(' ')}`);
+      if (opts.cover) buildArgs.push('-cover', '-covermode=atomic');
+      for (const file of goFiles) buildArgs.push(file);
+
+      const buildResult = runCommand('go', buildArgs);
+      if (buildResult.status !== 0) {
+        console.error(`go build failed for Android ABI ${abi}:`);
+        if (buildResult.stderr) console.error(buildResult.stderr.trim());
+        process.exit(1);
+      }
+      abiBinaries.set(abi, path.join('dist', relOut));
+    }
+
+    if (prevGoos === undefined) delete process.env.GOOS;
+    else process.env.GOOS = prevGoos;
+    if (prevGoarch === undefined) delete process.env.GOARCH;
+    else process.env.GOARCH = prevGoarch;
+    if (prevCgo === undefined) delete process.env.CGO_ENABLED;
+    else process.env.CGO_ENABLED = prevCgo;
+    if (prevGoarm === undefined) delete process.env.GOARM;
+    else process.env.GOARM = prevGoarm;
+
+    if (opts.emitAndroid) {
+      emitAndroidProject(opts.emitAndroid, androidCfg, abiBinaries);
+      console.log(
+        `Created Android project at: ${opts.emitAndroid} (open in Android Studio or build with: gradle -p ${opts.emitAndroid} assembleDebug)`
+      );
+    }
+    if (opts.output) {
+      const stageDir = path.join('dist', 'android');
+      fs.rmSync(stageDir, { recursive: true, force: true });
+      emitAndroidProject(stageDir, androidCfg, abiBinaries);
+      const apkError = buildAndroidApk(stageDir, opts.output, androidCfg, runCommand);
+      if (apkError) {
+        console.error(`error: ${apkError}`);
+        process.exit(1);
+      }
+      console.log(`Created Android APK at: ${opts.output}`);
+    }
+    return;
+  }
+
   // GOOS / GOARCH for --target: set on this process, which go build inherits
   // (--script only runs host builds, so the program never sees them changed)
   if (opts.target) {
     const pair = opts.target.split('/');
     process.env.GOOS = pair[0];
     process.env.GOARCH = pair[1];
+    if (pair[0] === 'android') process.env.CGO_ENABLED = '0';
   }
   const exeName = targetOs === 'windows' ? 'native.exe' : 'native';
   const exePath = `dist/${exeName}`;
