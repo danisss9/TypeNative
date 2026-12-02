@@ -65,11 +65,13 @@ npx typenative --source app.ts --output hello.exe --gui --release
 | Platform | Window Host | Close Detection |
 | --- | --- | --- |
 | Windows | Embedded **WebView2** (pure Go, no cgo) | Native window message loop exit |
-| Windows (no WebView2 runtime) | Edge or Chrome in app mode (`TYPENATIVE_WEBVIEW=browser` forces this) | Win32 job object emptying |
-| macOS / Linux | Chrome, Edge, or Chromium in app mode | DevTools pipe page-close signal |
+| macOS | Embedded **WKWebView** (`NSWindow` + `WKWebView` via `purego`, no cgo) | `NSWindowDelegate` close notification |
+| Linux | Embedded **WebKitGTK** (`libwebkit2gtk-4.1` / `4.0` + GTK 3 via `purego`, no cgo) | GTK window `destroy` signal |
+| Fallback (missing runtime, `TYPENATIVE_WEBVIEW=browser`, or other OSes) | Chrome, Edge, or Chromium in app mode | Win32 job object emptying (Windows) or DevTools pipe page-close signal (Unix) |
 
-- If no supported browser or runtime is found, opening a window throws `ERR_WEBVIEW_NO_BROWSER`.
-- In browser app mode, calling `loadUrl`, `loadHtml`, `evaluateScript`, or `reload` after the window has opened throws `ERR_WEBVIEW_UNSUPPORTED`, and native Win32 window controls operate in state-only mode.
+- All three desktop platforms support embedded webview navigation/scripting, IPC (`window.ipc.postMessage` / `expose`), custom protocols, native menus, file dialogs (`openFileDialog`), and native window controls. System tray icons (`createTrayIcon`) are currently Windows-only (no-op on macOS and Linux).
+- If no native webview runtime and no supported browser are found, opening a window throws `ERR_WEBVIEW_NO_BROWSER`.
+- In browser app mode, calling `loadUrl`, `loadHtml`, `evaluateScript`, or `reload` after the window has opened throws `ERR_WEBVIEW_UNSUPPORTED`, and native window controls operate in state-only mode.
 
 ## Node.js Parity Tips
 

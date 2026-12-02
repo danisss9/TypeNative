@@ -2,14 +2,16 @@
 // the npm package's API, so they run unchanged under Node.js (the real package)
 // and compiled (this subset). Windows embeds the system WebView2 through the
 // pure-Go go-webview2/pkg/edge (govendor/) with native Win32 menus, tray icons,
-// notifications, IPC, custom protocols and window controls; other platforms,
-// and Windows without the WebView2 runtime, open Chrome, Edge or Chromium as an
-// app window (no cgo).
+// notifications, IPC, custom protocols and window controls; macOS embeds
+// WKWebView and Linux WebKitGTK (webview_desktop.ts, through purego). Other
+// platforms, and any of these without its webview, open Chrome, Edge or
+// Chromium as an app window (no cgo).
 //
 // A window's UI loop never runs JS: it lives on its own goroutine, which reaches
 // the program through TnLoopPost. A close is therefore reported as the window
 // goes away, so the 'close' event can't be cancelled.
 import { NodeRegistry, NodeCall, defineClass, defineHelper, defineModule } from './registry.js';
+import { mainThreadHelper, webviewDarwinHelper, webviewLinuxHelper, webviewNativeImports, webviewUnixCommon } from './webview_desktop.js';
 
 const webviewHelper = `// @webviewjs/webview: application, windows, webviews, menus, tray icons, notifications, IPC, protocols
 type TnWebviewCustomMenuEvent struct {
@@ -3421,43 +3423,8 @@ func tnWebviewStartBrowser(cmd *exec.Cmd) (func(), func(), error) {
 	return wait, func() { windows.TerminateJobObject(job, 0) }, nil
 }`;
 
-// Elsewhere only the browser app window. The DevTools pipe says when its page
-// closes: on macOS the browser process outlives its last window.
-const webviewOtherHelper = `type tnWebviewNoopTray struct{}
-
-func (t *tnWebviewNoopTray) setIcon(data []byte, width int, height int) {}
-func (t *tnWebviewNoopTray) removeIcon()                                {}
-func (t *tnWebviewNoopTray) setMenu(items []*TnWebviewMenuItem)         {}
-func (t *tnWebviewNoopTray) setTooltip(tooltip string)                  {}
-func (t *tnWebviewNoopTray) setTitle(title string)                      {}
-func (t *tnWebviewNoopTray) setVisible(visible bool)                    {}
-func (t *tnWebviewNoopTray) rect() *TnWebviewTrayRect                   { return nil }
-func (t *tnWebviewNoopTray) showMenu()                                  {}
-func (t *tnWebviewNoopTray) dispose()                                   {}
-
-func tnWebviewOpenTray(t *TnWebviewTrayIcon) tnWebviewTrayBackend {
-	return &tnWebviewNoopTray{}
-}
-
-func tnWebviewShowNotification(n *TnWebviewNotification) func() {
-	go func() {
-		switch runtime.GOOS {
-		case "darwin":
-			script := fmt.Sprintf("display notification %q with title %q", n.body, n.title)
-			_ = exec.Command("osascript", "-e", script).Run()
-		default:
-			if bin, err := exec.LookPath("notify-send"); err == nil {
-				_ = exec.Command(bin, n.title, n.body).Run()
-			}
-		}
-		TnLoopPost(func() {
-			if !n.closed {
-				n.dispatchEvent("show", "", nil)
-			}
-		})
-	}()
-	return func() {}
-}
+// Elsewhere (FreeBSD and the like) only the browser app window
+const webviewOtherHelper = `${webviewUnixCommon}
 
 func tnWebviewOpenFileDialog(_ uintptr, _ interface{}) []string {
 	return []string{}
@@ -3465,72 +3432,6 @@ func tnWebviewOpenFileDialog(_ uintptr, _ interface{}) []string {
 
 func tnWebviewOpen(w *TnWebviewWindow, closed func()) tnWebviewBackend {
 	return tnWebviewOpenBrowser(w, closed)
-}
-
-func tnWebviewStartBrowser(cmd *exec.Cmd) (func(), func(), error) {
-	// The browser reads fd 3 and writes fd 4
-	browserIn, toBrowser, err := os.Pipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	fromBrowser, browserOut, err := os.Pipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	cmd.ExtraFiles = []*os.File{browserIn, browserOut}
-	cmd.Args = append(cmd.Args, "--remote-debugging-pipe")
-	err = cmd.Start()
-	browserIn.Close()
-	browserOut.Close()
-	if err != nil {
-		toBrowser.Close()
-		fromBrowser.Close()
-		return nil, nil, err
-	}
-	go tnWebviewWatchPages(cmd, toBrowser, fromBrowser)
-	return func() { cmd.Wait() }, func() { cmd.Process.Kill() }, nil
-}
-
-// Ends the browser once its last page is gone
-func tnWebviewWatchPages(cmd *exec.Cmd, toBrowser *os.File, fromBrowser *os.File) {
-	defer toBrowser.Close()
-	defer fromBrowser.Close()
-	io.WriteString(toBrowser, "{\\"id\\":1,\\"method\\":\\"Target.setDiscoverTargets\\",\\"params\\":{\\"discover\\":true}}\\x00")
-	pages := map[string]bool{}
-	reader := bufio.NewReader(fromBrowser)
-	for {
-		line, err := reader.ReadBytes(0)
-		if err != nil {
-			return
-		}
-		var message struct {
-			Method string
-			Params struct {
-				TargetId   string
-				TargetInfo struct {
-					TargetId string
-					Type     string
-				}
-			}
-		}
-		if json.Unmarshal(line[:len(line)-1], &message) != nil {
-			continue
-		}
-		switch message.Method {
-		case "Target.targetCreated":
-			if message.Params.TargetInfo.Type == "page" {
-				pages[message.Params.TargetInfo.TargetId] = true
-			}
-		case "Target.targetDestroyed":
-			if pages[message.Params.TargetId] {
-				delete(pages, message.Params.TargetId)
-				if len(pages) == 0 {
-					cmd.Process.Kill()
-					return
-				}
-			}
-		}
-	}
 }`;
 
 // Mobile (Android / iOS) native implementation: connects over an authenticated
@@ -4059,6 +3960,10 @@ export function registerWebview(r: NodeRegistry): void {
   defineHelper(r, 'nodeWebviewOS@android', mobileWebviewImports, [], webviewAndroidHelper);
   defineHelper(r, 'nodeWebviewOS@ios', mobileWebviewImports, [], webviewIosHelper);
   defineHelper(r, 'nodeWebviewOS@other', ['bufio', 'encoding/json', 'fmt', 'io', 'os', 'os/exec', 'runtime'], [], webviewOtherHelper);
+  // macOS: WKWebView, which needs the process's first thread; Linux: WebKitGTK
+  defineHelper(r, 'mainThread', ['os', 'runtime'], [], mainThreadHelper);
+  defineHelper(r, 'nodeWebviewOS@darwin', webviewNativeImports, ['mainThread'], webviewDarwinHelper);
+  defineHelper(r, 'nodeWebviewOS@linux', webviewNativeImports, [], webviewLinuxHelper);
   defineHelper(
     r,
     'nodeWebview',

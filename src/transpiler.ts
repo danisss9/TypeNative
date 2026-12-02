@@ -4521,7 +4521,11 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   const programCode = usedHelpers.has('entryPoints')
     ? `if __entry := tnEntryPoints[tnCurrentEntry]; __entry != nil {\n\t__entry()\n\t} else {\n\t${mainBody}\n\t}`
     : mainBody;
-  const body = usedHelpers.has('nodeUncaught') ? `func() {\n\tdefer TnMainRecover()\n\t${moduleInits}${programCode}\n\t}()` : `${moduleInits}${programCode}`;
+  const programBody = usedHelpers.has('nodeUncaught') ? `func() {\n\tdefer TnMainRecover()\n\t${moduleInits}${programCode}\n\t}()` : `${moduleInits}${programCode}`;
+  // A UI that needs the process's first thread (Cocoa) gets it: the program
+  // runs on another goroutine
+  const body = usedHelpers.has('mainThread') ? `TnMainThread(func() {\n\t${programBody}${drainCode}\n\t})` : programBody;
+  const mainDrain = usedHelpers.has('mainThread') ? '' : drainCode;
   const main = `${GENERATED_HEADER}
 
 package main
@@ -4531,7 +4535,7 @@ ${mainImports.sort().map((pkg) => importLine(pkg)).join('\n')}
 ${packageVariables.join('\n')}
 ${LINE_RESET}
 func main() {
-    ${body}${drainCode}
+    ${body}${mainDrain}
 }
 
 ${outsideCode.trim()}

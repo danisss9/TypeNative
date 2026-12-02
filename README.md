@@ -319,7 +319,7 @@ app.run();
 npx typenative --source app.ts --output hello.exe --gui --release
 ```
 
-`--gui` hides the console window on Windows. On Windows the window embeds the system WebView2. On macOS and Linux, and on Windows without the WebView2 runtime, it's Chrome, Edge or Chromium in app mode. [conformance.md](conformance.md#native-app-windows-webviewjswebview) lists the supported API, and [desktop-notes](examples/desktop-notes/) is a complete app.
+`--gui` hides the console window on Windows. Windows embeds the system WebView2, macOS embeds `WKWebView`, and Linux embeds WebKitGTK—all in pure Go with no cgo. When a platform's webview isn't available (or with `TYPENATIVE_WEBVIEW=browser`), it falls back to Chrome, Edge or Chromium in app mode. [conformance.md](conformance.md#native-app-windows-webviewjswebview) lists the supported API, and [desktop-notes](examples/desktop-notes/) is a complete app.
 
 ### Android
 
