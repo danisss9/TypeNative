@@ -755,9 +755,13 @@ export function registerDgram(r: NodeRegistry): void {
   const intOpt = 'syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, OPT, value)';
   const byteOpt = 'syscall.SetsockoptByte(fd, syscall.IPPROTO_IP, OPT, byte(value))';
   const ssmImports = ['encoding/binary', 'net', 'syscall'];
-  defineHelper(r, 'nodeDgramOS@linux', [...ssmImports, 'math/bits'], [], dgramOSHelper('int', intOpt, ssmHelper(linuxSsm)));
-  // AF_INET6 is 30 on macOS, 28 on FreeBSD; OpenBSD, NetBSD and DragonFly have no SSM (ENOSYS, as in libuv)
-  defineHelper(r, 'nodeDgramOS@darwin', ssmImports, [], dgramOSHelper('int', byteOpt, ssmHelper(bsdSsm(30))));
+  for (const goos of ['linux', 'android']) {
+    defineHelper(r, `nodeDgramOS@${goos}`, [...ssmImports, 'math/bits'], [], dgramOSHelper('int', intOpt, ssmHelper(linuxSsm)));
+  }
+  // AF_INET6 is 30 on macOS/iOS, 28 on FreeBSD; OpenBSD, NetBSD and DragonFly have no SSM (ENOSYS, as in libuv)
+  for (const goos of ['darwin', 'ios']) {
+    defineHelper(r, `nodeDgramOS@${goos}`, ssmImports, [], dgramOSHelper('int', byteOpt, ssmHelper(bsdSsm(30))));
+  }
   defineHelper(r, 'nodeDgramOS@freebsd', ssmImports, [], dgramOSHelper('int', byteOpt, ssmHelper(bsdSsm(28))));
   for (const goos of ['openbsd', 'netbsd', 'dragonfly']) {
     defineHelper(r, `nodeDgramOS@${goos}`, ['net', 'syscall'], [], dgramOSHelper('int', byteOpt, noSsm));

@@ -376,11 +376,12 @@ func TnIosStart(bridgeAddr *C.char, token *C.char, dataDir *C.char, cacheDir *C.
 
 function generateBuildGoSh(cfg: IosConfig, release: boolean): string {
   const releaseFlags = release ? ' -trimpath -ldflags="-s -w"' : '';
-  return `#!/bin/sh
+  return `#!/bin/bash
 set -euo pipefail
 
-# Ensure Homebrew / standard Go install paths are visible inside Xcode's sandboxed PATH
-export PATH="/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin:$PATH"
+# Ensure the active Go toolchain (e.g. actions/setup-go) and Homebrew/standard paths
+# are visible inside Xcode's sanitized Run Script PATH
+export PATH="\${TN_GO_BIN_DIR:+$TN_GO_BIN_DIR:}/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin:$PATH"
 
 if ! command -v go >/dev/null 2>&1; then
   echo "error: 'go' binary not found on PATH. Install Go and ensure it is in /usr/local/go/bin or /opt/homebrew/bin." >&2
@@ -405,7 +406,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-SLICE_FILES=""
+SLICE_FILES=()
 for ARCH in $ARCH_LIST; do
   case "$ARCH" in
     arm64)  GOARCH="arm64" ;;
@@ -424,15 +425,14 @@ for ARCH in $ARCH_LIST; do
   CGO_CFLAGS="-isysroot $SDK_PATH -arch $ARCH $MIN_FLAG" \\
   CGO_LDFLAGS="-isysroot $SDK_PATH -arch $ARCH $MIN_FLAG" \\
   go build -buildmode=c-archive${releaseFlags} -o "$SLICE_OUT" .
-  SLICE_FILES="$SLICE_FILES $SLICE_OUT"
+  SLICE_FILES+=("$SLICE_OUT")
 done
 
 # Combine slices (or copy single slice) to libtnapp.a
-set -- $SLICE_FILES
-if [ "$#" -eq 1 ]; then
-  cp "$1" "$OUT_DIR/libtnapp.a"
+if [ "\${#SLICE_FILES[@]}" -eq 1 ]; then
+  cp "\${SLICE_FILES[0]}" "$OUT_DIR/libtnapp.a"
 else
-  lipo -create $SLICE_FILES -output "$OUT_DIR/libtnapp.a"
+  lipo -create "\${SLICE_FILES[@]}" -output "$OUT_DIR/libtnapp.a"
 fi
 `;
 }
@@ -1344,7 +1344,7 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\t);
 \t\t\trunOnlyForDeploymentPostprocessing = 0;
 \t\t\tshellPath = /bin/sh;
-\t\t\tshellScript = "sh \\"$SRCROOT/GoRuntime/build-go.sh\\"\\n";
+\t\t\tshellScript = "bash \\"$SRCROOT/GoRuntime/build-go.sh\\"\\n";
 \t\t};
 /* End PBXShellScriptBuildPhase section */
 
@@ -1367,6 +1367,7 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\t\tALWAYS_SEARCH_USER_PATHS = NO;
 \t\t\t\tCLANG_ENABLE_MODULES = YES;
 \t\t\t\tENABLE_TESTABILITY = YES;
+\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;
 \t\t\t\tGCC_OPTIMIZATION_LEVEL = 0;
 \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = ${cfg.deploymentTarget};
 \t\t\t\tSDKROOT = iphoneos;
@@ -1381,6 +1382,7 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\tbuildSettings = {
 \t\t\t\tALWAYS_SEARCH_USER_PATHS = NO;
 \t\t\t\tCLANG_ENABLE_MODULES = YES;
+\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;
 \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = ${cfg.deploymentTarget};
 \t\t\t\tSDKROOT = iphoneos;
 \t\t\t\tSWIFT_COMPILATION_MODE = wholemodule;
@@ -1394,7 +1396,9 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\tbuildSettings = {
 \t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 \t\t\t\tCODE_SIGN_STYLE = ${signStyle};${teamLine}${signIdentityLine}${profileLine}
+\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;
 \t\t\t\tINFOPLIST_FILE = Info.plist;
+\t\t\t\tINSTALL_PATH = "$(LOCAL_APPS_DIR)";
 \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = ${cfg.deploymentTarget};
 \t\t\t\tLIBRARY_SEARCH_PATHS = (
 \t\t\t\t\t"$(inherited)",
@@ -1416,6 +1420,7 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\t\t);
 \t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = "${cfg.bundleId}";
 \t\t\t\tPRODUCT_NAME = "$(TARGET_NAME)";
+\t\t\t\tSKIP_INSTALL = NO;
 \t\t\t\tSWIFT_OBJC_BRIDGING_HEADER = "Sources/TypeNativeBridge.h";
 \t\t\t\tSWIFT_VERSION = 5.0;
 \t\t\t\tTARGETED_DEVICE_FAMILY = ${devFam};
@@ -1427,7 +1432,9 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\tbuildSettings = {
 \t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 \t\t\t\tCODE_SIGN_STYLE = ${signStyle};${teamLine}${signIdentityLine}${profileLine}
+\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;
 \t\t\t\tINFOPLIST_FILE = Info.plist;
+\t\t\t\tINSTALL_PATH = "$(LOCAL_APPS_DIR)";
 \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = ${cfg.deploymentTarget};
 \t\t\t\tLIBRARY_SEARCH_PATHS = (
 \t\t\t\t\t"$(inherited)",
@@ -1449,6 +1456,7 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t\t\t\t);
 \t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = "${cfg.bundleId}";
 \t\t\t\tPRODUCT_NAME = "$(TARGET_NAME)";
+\t\t\t\tSKIP_INSTALL = NO;
 \t\t\t\tSWIFT_OBJC_BRIDGING_HEADER = "Sources/TypeNativeBridge.h";
 \t\t\t\tSWIFT_VERSION = 5.0;
 \t\t\t\tTARGETED_DEVICE_FAMILY = ${devFam};
@@ -1480,6 +1488,87 @@ function generateProjectPbxproj(cfg: IosConfig, productName: string): string {
 \t};
 \trootObject = E00000000000000000000002 /* Project object */;
 }
+`;
+}
+
+function generateXcscheme(productName: string): string {
+  const esc = xmlEscape(productName);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Scheme
+   LastUpgradeVersion = "1500"
+   version = "1.7">
+   <BuildAction
+      parallelizeBuildables = "YES"
+      buildImplicitDependencies = "YES">
+      <BuildActionEntries>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "E00000000000000000000001"
+               BuildableName = "${esc}.app"
+               BlueprintName = "${esc}"
+               ReferencedContainer = "container:${esc}.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <TestAction
+      buildConfiguration = "Debug"
+      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
+      shouldUseLaunchSchemeArgsEnv = "YES">
+   </TestAction>
+   <LaunchAction
+      buildConfiguration = "Debug"
+      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
+      launchStyle = "0"
+      useCustomWorkingDirectory = "NO"
+      ignoresPersistentStateOnLaunch = "NO"
+      debugDocumentVersioning = "YES"
+      debugServiceExtension = "internal"
+      allowLocationSimulation = "YES">
+      <BuildableProductRunnable
+         runnableDebuggingMode = "0">
+         <BuildableReference
+            BuildableIdentifier = "primary"
+            BlueprintIdentifier = "E00000000000000000000001"
+            BuildableName = "${esc}.app"
+            BlueprintName = "${esc}"
+            ReferencedContainer = "container:${esc}.xcodeproj">
+         </BuildableReference>
+      </BuildableProductRunnable>
+   </LaunchAction>
+   <ProfileAction
+      buildConfiguration = "Release"
+      shouldUseLaunchSchemeArgsEnv = "YES"
+      savedToolIdentifier = ""
+      useCustomWorkingDirectory = "NO"
+      debugDocumentVersioning = "YES">
+      <BuildableProductRunnable
+         runnableDebuggingMode = "0">
+         <BuildableReference
+            BuildableIdentifier = "primary"
+            BlueprintIdentifier = "E00000000000000000000001"
+            BuildableName = "${esc}.app"
+            BlueprintName = "${esc}"
+            ReferencedContainer = "container:${esc}.xcodeproj">
+         </BuildableReference>
+      </BuildableProductRunnable>
+   </ProfileAction>
+   <AnalyzeAction
+      buildConfiguration = "Debug">
+   </AnalyzeAction>
+   <ArchiveAction
+      buildConfiguration = "Release"
+      revealArchiveInOrganizer = "YES">
+   </ArchiveAction>
+</Scheme>
 `;
 }
 
@@ -1519,8 +1608,11 @@ export function emitIosProject(
   fs.rmSync(goRuntimeDir, { recursive: true, force: true });
   fs.mkdirSync(goRuntimeDir, { recursive: true });
 
-  // Xcode project, Info.plist, Assets, Swift host sources
+  // Xcode project, shared scheme, Info.plist, Assets, Swift host sources
   fs.writeFileSync(path.join(xcodeprojDir, 'project.pbxproj'), generateProjectPbxproj(cfg, productName));
+  const schemesDir = path.join(xcodeprojDir, 'xcshareddata', 'xcschemes');
+  fs.mkdirSync(schemesDir, { recursive: true });
+  fs.writeFileSync(path.join(schemesDir, `${productName}.xcscheme`), generateXcscheme(productName));
   fs.writeFileSync(path.join(projectDir, 'Info.plist'), generateInfoPlist(cfg));
   fs.writeFileSync(path.join(assetsDir, 'Contents.json'), generateAssetsContentsJson());
   fs.writeFileSync(path.join(appIconDir, 'Contents.json'), generateAppIconContentsJson());
@@ -1632,6 +1724,8 @@ export function buildIosOutput(
 
   const configName = release ? 'Release' : 'Debug';
   const isIpa = outputPath.toLowerCase().endsWith('.ipa');
+  const whichGo = runCmd('which', ['go']);
+  const goBinDir = whichGo.status === 0 && whichGo.stdout.trim() ? path.dirname(whichGo.stdout.trim()) : '';
 
   if (!isIpa) {
     const derivedDir = path.join(buildDir, 'DerivedData');
@@ -1648,8 +1742,11 @@ export function buildIosOutput(
       derivedDir,
       `ARCHS=${cfg.archs.join(' ')}`
     ];
+    if (goBinDir) {
+      args.push(`TN_GO_BIN_DIR=${goBinDir}`);
+    }
     if (cfg.sdk === 'iphonesimulator' || !cfg.signing) {
-      args.push('CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO');
+      args.push('CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=');
     }
     args.push('build');
 
@@ -1672,18 +1769,23 @@ export function buildIosOutput(
   const archiveArgs: string[] = [
     '-project',
     projectPath,
-    '-target',
+    '-scheme',
     productName,
     '-configuration',
     configName,
     '-sdk',
     'iphoneos',
+    '-destination',
+    'generic/platform=iOS',
     '-archivePath',
     archivePath,
     `ARCHS=${cfg.archs.join(' ')}`
   ];
+  if (goBinDir) {
+    archiveArgs.push(`TN_GO_BIN_DIR=${goBinDir}`);
+  }
   if (!cfg.signing) {
-    archiveArgs.push('CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO');
+    archiveArgs.push('CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=');
   }
   archiveArgs.push('archive');
 

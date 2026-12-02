@@ -1,3 +1,4 @@
+// conformance-skip: android, ios (requires the Go toolchain on the target device)
 import * as exec from 'go:os/exec';
 import * as flag from 'go:flag';
 

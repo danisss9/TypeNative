@@ -959,8 +959,9 @@ const FS_CONSTANTS: Record<string, number> = {
 
 export function registerFs(r: NodeRegistry): void {
   defineModule(r, 'fs');
-  for (const goos of ['linux', 'darwin', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'illumos', 'aix']) {
-    defineHelper(r, `uvErrnoOS@${goos}`, ['syscall'], [], uvErrnoTable(goos === 'illumos' ? 'solaris' : goos));
+  for (const goos of ['linux', 'android', 'darwin', 'ios', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'illumos', 'aix']) {
+    const tableOs = goos === 'illumos' ? 'solaris' : goos === 'android' ? 'linux' : goos === 'ios' ? 'darwin' : goos;
+    defineHelper(r, `uvErrnoOS@${goos}`, ['syscall'], [], uvErrnoTable(tableOs));
   }
   defineHelper(r, 'uvErrnoOS@other', [], [], uvErrnoTable(''));
   defineHelper(r, 'uvErrno', [], ['uvErrnoOS@os'], uvErrnoHelper);
@@ -972,8 +973,8 @@ export function registerFs(r: NodeRegistry): void {
     ['fsErrors', 'buffer', 'dynamic', 'nodePerm'],
     fsHelper
   );
-  defineHelper(r, 'nodeFsStatfsOS@linux', ['syscall'], [], statfsOSHelpers.linux);
-  for (const goos of ['darwin', 'freebsd', 'openbsd', 'netbsd', 'dragonfly']) defineHelper(r, `nodeFsStatfsOS@${goos}`, ['syscall'], [], statfsOSHelpers.bsd);
+  for (const goos of ['linux', 'android']) defineHelper(r, `nodeFsStatfsOS@${goos}`, ['syscall'], [], statfsOSHelpers.linux);
+  for (const goos of ['darwin', 'ios', 'freebsd', 'openbsd', 'netbsd', 'dragonfly']) defineHelper(r, `nodeFsStatfsOS@${goos}`, ['syscall'], [], statfsOSHelpers.bsd);
   defineHelper(r, 'nodeFsStatfsOS@windows', ['os', 'path/filepath', 'syscall', 'unsafe'], [], statfsOSHelpers.windows);
   defineHelper(r, 'nodeFsStatfsOS@other', ['os'], [], statfsOSHelpers.other);
   defineHelper(r, 'nodeFsStatfs', [], ['nodeFs', 'nodeFsStatfsOS@os'], statfsHelper);

@@ -244,7 +244,7 @@ function windowsZonesTable(): string {
 }
 
 export function registerTemporalZones(r: NodeRegistry): void {
-  for (const goos of ['linux', 'darwin', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'illumos', 'aix']) {
+  for (const goos of ['linux', 'android', 'darwin', 'ios', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'illumos', 'aix']) {
     defineHelper(r, `nodeTemporalLocalZone@${goos}`, ['os', 'strings', 'time'], [], LOCAL_ZONE_UNIX);
   }
   defineHelper(r, 'nodeTemporalLocalZone@other', ['os', 'strings', 'time'], [], LOCAL_ZONE_UNIX);

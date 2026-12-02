@@ -756,8 +756,8 @@ func tnWindowsCtrlBreak(pid int) bool {
   );
   defineClass(r, 'process.MemoryUsage', '*TnMemoryUsage', 'class', '', 'rss=float64; heapTotal=float64; heapUsed=float64; external=float64; arrayBuffers=float64', '', '');
   const use = () => r.helper('nodeProcess');
-  defineHelper(r, 'nodeTtyOS@linux', ['os', 'runtime', 'strings', 'syscall', 'unsafe'], [], linuxTtyHelper);
-  for (const goos of ['darwin', 'freebsd']) defineHelper(r, `nodeTtyOS@${goos}`, ['os', 'syscall', 'unsafe'], [], bsdTtyHelper);
+  for (const goos of ['linux', 'android']) defineHelper(r, `nodeTtyOS@${goos}`, ['os', 'runtime', 'strings', 'syscall', 'unsafe'], [], linuxTtyHelper);
+  for (const goos of ['darwin', 'ios', 'freebsd']) defineHelper(r, `nodeTtyOS@${goos}`, ['os', 'syscall', 'unsafe'], [], bsdTtyHelper);
   defineHelper(r, 'nodeTtyOS@windows', ['os', 'syscall', 'unsafe'], [], windowsTtyHelper);
   defineHelper(r, 'nodeTtyOS@other', ['os'], [], otherTtyHelper);
   defineHelper(r, 'nodeExecveOS@windows', [], ['error'], execveWindowsHelper);

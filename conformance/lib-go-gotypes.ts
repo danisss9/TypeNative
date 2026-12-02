@@ -1,3 +1,4 @@
+// conformance-skip: android, ios (go/importer requires the Go toolchain on the target device)
 import * as token from 'go:go/token';
 import * as parser from 'go:go/parser';
 import * as types from 'go:go/types';

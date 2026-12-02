@@ -1,3 +1,4 @@
+// conformance-skip: android (static CGO_ENABLED=0 binary on Android has no /etc/resolv.conf for external DNS)
 import dns from 'node:dns';
 import * as dnsPromises from 'node:dns/promises';
 

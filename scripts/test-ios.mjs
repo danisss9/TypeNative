@@ -108,6 +108,7 @@ step('2. --emit-ios Xcode project emission (examples/ios-hello)');
 
   const expectedFiles = [
     'HelloTypeNative.xcodeproj/project.pbxproj',
+    'HelloTypeNative.xcodeproj/xcshareddata/xcschemes/HelloTypeNative.xcscheme',
     'Info.plist',
     'Assets.xcassets/Contents.json',
     'Assets.xcassets/AppIcon.appiconset/Contents.json',
@@ -313,9 +314,10 @@ app.run();
   console.log('PASS: End-to-end iOS bridge protocol (auth, open, metrics, expose RPC, IPC, protocol, notification, close)');
 }
 
-// 5. Verify clean diagnostic when building .ipa on non-macOS / without Xcode
-step('5. Clean error when building IPA without macOS / Xcode');
+// 5. Verify .ipa build on macOS+Xcode, or clean diagnostic on non-macOS / without Xcode
+step('5. Build hello.ipa (or clean diagnostic without macOS / Xcode)');
 {
+  const ipaPath = path.join(TMP, 'hello.ipa');
   let stderr = '';
   try {
     execFileSync(
@@ -325,7 +327,7 @@ step('5. Clean error when building IPA without macOS / Xcode');
         '--source',
         path.join(ROOT, 'examples', 'ios-hello', 'main.ts'),
         '--output',
-        path.join(TMP, 'hello.ipa')
+        ipaPath
       ],
       {
         cwd: ROOT,
@@ -333,12 +335,13 @@ step('5. Clean error when building IPA without macOS / Xcode');
       }
     );
   } catch (err) {
-    stderr = String(err.stderr ?? '');
+    stderr = String(err.stderr ?? err.stdout ?? '');
   }
   if (stderr) {
     assert.match(stderr, /iOS \.ipa\/\.app builds require macOS|Xcode command-line tools/);
     console.log('PASS: Clear iOS Xcode/macOS diagnostic reported');
   } else {
+    assert.ok(fs.existsSync(ipaPath), 'Expected hello.ipa to be created');
     console.log('PASS: macOS + Xcode was present and built hello.ipa');
   }
 }

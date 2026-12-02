@@ -743,7 +743,7 @@ func tnOpenExtraPipe(name string) (*os.File, error) { return nil, os.ErrNotExist
 
 export function registerChildProcess(r: NodeRegistry): void {
   defineModule(r, 'child_process');
-  for (const goos of ['linux', 'darwin', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'illumos', 'aix']) {
+  for (const goos of ['linux', 'android', 'darwin', 'ios', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'illumos', 'aix']) {
     defineHelper(r, `nodeChildOS@${goos}`, ['os', 'os/exec', 'syscall'], [], unixDetachHelper);
   }
   defineHelper(r, 'nodeChildOS@windows', ['os', 'os/exec', 'syscall'], [], windowsDetachHelper);
