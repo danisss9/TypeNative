@@ -1,6 +1,8 @@
 // WeakRef / FinalizationRegistry (go:runtime's GC forces a collection)
 import { GC } from 'go:runtime';
-class Session { id = 7; }
+// A string field keeps Session out of Go's tiny (<16B pointer-free) allocator,
+// where runtime.AddCleanup may never run if a live neighbor shares the 16B slot.
+class Session { id = 7; label = 'session'; }
 const kept = new Session();
 const keptRef = new WeakRef(kept);
 assert(keptRef.deref()?.id === 7 && keptRef.deref() === kept, 'deref while referenced');
