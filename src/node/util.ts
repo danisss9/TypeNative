@@ -201,6 +201,22 @@ func (ins *tnInspector) format(v interface{}, depth int) string {
 		return "false"
 	case int:
 		return strconv.Itoa(x)
+	// (a number | string | boolean that may be undefined — an array's element —: nil is undefined)
+	case *float64:
+		if x == nil {
+			return "undefined"
+		}
+		return tnInspectNumber(*x)
+	case *string:
+		if x == nil {
+			return "undefined"
+		}
+		return tnQuoteJS(*x)
+	case *bool:
+		if x == nil {
+			return "undefined"
+		}
+		return ins.format(*x, depth)
 	case *tnbig.Int:
 		if x == nil {
 			return "null"

@@ -888,6 +888,59 @@ function storesJsNull(expr: AstNode): boolean {
 // lookup, an array search or removal
 const MAYBE_MISSING_METHODS = new Set(['exec', 'match', 'get', 'find', 'findLast', 'at', 'pop', 'shift']);
 
+const PRIMITIVE_GO_TYPES = ['float64', 'string', 'bool'];
+
+// Whether a missing result — m.get(k) of an absent key, arr.find(…) with no
+// match — shows where the call is used, so it must read as undefined. Not
+// under !, ??, ||, &&, a comparison with null / undefined, an `as` cast, a
+// condition or a discarded statement: there the plain value (zero when
+// absent) gives what JS does, without a pointer. (A search's ?? and
+// comparisons with null / undefined read its pointer too, comparisonsSee:
+// Map get answers those with Lookup)
+function missingValueSeen(node: AstNode, comparisonsSee = false): boolean {
+  let child = node;
+  let up = node.parent;
+  while (up && isParenthesizedExpression(up)) {
+    child = up;
+    up = up.parent;
+  }
+  if (!up) return false;
+  switch (up.kind) {
+    case 'NonNullExpression':
+    case 'AsExpression':
+    case 'TypeAssertionExpression':
+    case 'SatisfiesExpression':
+    case 'ExpressionStatement':
+    case 'VoidExpression':
+      return false;
+    case 'IfStatement':
+    case 'WhileStatement':
+    case 'DoStatement':
+      return up.expression !== child;
+    case 'ForStatement':
+    case 'ConditionalExpression':
+      return up.condition !== child;
+    case 'PrefixUnaryExpression':
+      return up.operator !== 'ExclamationToken';
+  }
+  if (isBinaryExpression(up)) {
+    const op = up.operatorToken.kind;
+    // (assigned to a variable or field: only one that can hold undefined)
+    if (op === 'EqualsToken' && up.right === child) {
+      const target = inferExpressionType(up.left) ?? '';
+      return target === '' || target.startsWith('*') || target === 'interface{}';
+    }
+    if (up.left === child && op === 'QuestionQuestionToken') return comparisonsSee;
+    if (up.left === child && ['BarBarToken', 'AmpersandAmpersandToken'].includes(op)) return false;
+    if (['EqualsEqualsEqualsToken', 'ExclamationEqualsEqualsToken', 'EqualsEqualsToken', 'ExclamationEqualsToken'].includes(op)) {
+      const other = unwrapParentheses(up.left === child ? up.right : up.left);
+      // (Map get has its own Lookup for these; a search compares its pointer)
+      if (isNilLiteral(other) || (isIdentifier(other) && other.text === 'undefined')) return comparisonsSee;
+    }
+  }
+  return true;
+}
+
 // Whether the array variable `ref` names may hold null: declared nullable, or
 // given a regex match (null when nothing matches) or null
 const nullableArrayCache = new Map<AstNode, Set<string>>();
@@ -4763,6 +4816,16 @@ function visit(node: AstNode, options: VisitNodeOptions = {}): string {
 }
 
 function visitScoped(node: AstNode, options: VisitNodeOptions = {}): string {
+  // (a variable or property read left of a call that may change it: read first, as JS does)
+  if (node && (node.kind === 'Identifier' || node.kind === 'PropertyAccessExpression') && !options.readPinned && readBeforeLaterCall(node)) {
+    useHelper('readPin');
+    return `TnRead(${visitScoped(node, { ...options, readPinned: true })})`;
+  }
+  // (m.get(k) where an absent key's undefined shows: nil then)
+  if (node && node.kind === 'CallExpression') {
+    const missingGet = visitMissingMapGet(node);
+    if (missingGet) return missingGet;
+  }
   // (rec[k] = (rec[k] ?? 0) + x on a record of numbers: one probe)
   if (node && node.kind === 'BinaryExpression' && node.operatorToken.kind === 'EqualsToken' && node.parent?.kind === 'ExpressionStatement') {
     const added = visitRecordAddAssign(node);
@@ -9151,7 +9214,9 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         } else {
           fieldType = getPropertyDeclarationType(member);
         }
-        const tag = hasModifier(member, 'DeclareKeyword') ? ' `tn:"declare"`' : '';
+        // (a required T | null field: its nil is null, see nullFieldTag)
+        const tag = hasModifier(member, 'DeclareKeyword') ? ' `tn:"declare"`'
+          : !member.questionToken && member.type && typeIncludesNull(member.type) && fieldType.startsWith('*') ? ' `tn:"null"`' : '';
         fields.push(`\t${fieldName} ${fieldType}${tag}`);
       }
     }
@@ -10239,6 +10304,8 @@ export type VisitNodeOptions = {
   skipCoverage?: boolean;
   // an object's array field as its *[]T reference (not the array it holds)
   rawArrayField?: boolean;
+  // (a read already pinned before a later call: see readBeforeLaterCall)
+  readPinned?: boolean;
 };
 
 // Renders composite literal entries; multi-line entries need trailing commas
@@ -16939,6 +17006,111 @@ function int32PrivateField(member: AstNode): boolean {
   return ok;
 }
 
+// m.get(k) on a Map of numbers, strings or booleans, where an absent key's
+// undefined shows (see missingValueSeen): the value's address, nil when absent
+function visitMissingMapGet(node: AstNode): string | undefined {
+  const callee = node.expression;
+  if (!isPropertyAccessExpression(callee) || hasQuestionDot(callee) || node.questionDotToken || !isIdentifier(callee.name) || callee.name.text !== 'get') return undefined;
+  if ((node.arguments ?? []).length !== 1) return undefined;
+  const ownerType = inferExpressionType(callee.expression) ?? '';
+  if (!ownerType.startsWith('*TnMap[')) return undefined;
+  const valueType = extractMapValueType(ownerType);
+  if (!PRIMITIVE_GO_TYPES.includes(valueType) || !missingValueSeen(node)) return undefined;
+  const key = toGoValueOfType(node.arguments[0], extractMapKeyType(ownerType));
+  return `func() *${valueType} { if __v, __ok := ${visit(callee.expression)}.Lookup(${key}); __ok { return &__v }; return nil }()`;
+}
+
+// JS evaluates an expression's operands left to right: in g + f(), g is
+// read before f runs. Go orders calls but not a variable's read against them,
+// and reads g after f — wrong when f changes g. A variable some other function
+// assigns, read in the left operand of an operator whose right side calls or
+// assigns, is read through TnRead (a call, so it is ordered; it inlines away)
+const variableWritersCache = new WeakMap<AstNode, Map<string, Set<AstNode | undefined>>>();
+function variableWriters(root: AstNode): Map<string, Set<AstNode | undefined>> {
+  const cached = variableWritersCache.get(root);
+  if (cached) return cached;
+  const writers = new Map<string, Set<AstNode | undefined>>();
+  const note = (target: AstNode | undefined, at: AstNode): void => {
+    const t = target ? unwrapParentheses(target) : undefined;
+    if (!t || !isIdentifier(t)) return;
+    const set = writers.get(t.text) ?? new Set<AstNode | undefined>();
+    set.add(getEnclosingFunction(at));
+    writers.set(t.text, set);
+  };
+  containsNode(root, (n) => {
+    if (isBinaryExpression(n) && isAssignmentOperatorKind(n.operatorToken.kind)) note(n.left, n);
+    else if ((isPrefixUnaryExpression(n) || isPostfixUnaryExpression(n)) && (n.operator === 'PlusPlusToken' || n.operator === 'MinusMinusToken')) note(n.operand, n);
+    return false;
+  });
+  // (a property written, by name: o.v = x anywhere counts for every .v)
+  containsNode(root, (n) => {
+    const target = isBinaryExpression(n) && isAssignmentOperatorKind(n.operatorToken.kind) ? unwrapParentheses(n.left)
+      : (isPrefixUnaryExpression(n) || isPostfixUnaryExpression(n)) && (n.operator === 'PlusPlusToken' || n.operator === 'MinusMinusToken') ? unwrapParentheses(n.operand) : undefined;
+    if (target && isPropertyAccessExpression(target) && isIdentifier(target.name)) {
+      const key = `.${target.name.text}`;
+      const set = writers.get(key) ?? new Set<AstNode | undefined>();
+      set.add(getEnclosingFunction(n));
+      writers.set(key, set);
+    }
+    return false;
+  });
+  variableWritersCache.set(root, writers);
+  return writers;
+}
+
+const ORDERLESS_OPERATORS = new Set(['AmpersandAmpersandToken', 'BarBarToken', 'QuestionQuestionToken', 'CommaToken']);
+function mayChangeState(n: AstNode): boolean {
+  return containsNode({ kind: 'Wrapper', n }, (x) => isCallExpression(x) || isNewExpression(x) || x.kind === 'TaggedTemplateExpression' ||
+    (isBinaryExpression(x) && isAssignmentOperatorKind(x.operatorToken.kind)) ||
+    ((isPrefixUnaryExpression(x) || isPostfixUnaryExpression(x)) && (x.operator === 'PlusPlusToken' || x.operator === 'MinusMinusToken')));
+}
+
+function readBeforeLaterCall(n: AstNode): boolean {
+  const p = n.parent;
+  if (!p || n.text === 'undefined') return false;
+  // (a property read o.v: only a plain one, of a name some function writes)
+  if (isPropertyAccessExpression(n) && (hasQuestionDot(n) || !isIdentifier(n.name) || n.expression.kind === 'SuperKeyword')) return false;
+  // (a read: not a name being declared, a property's name, a callee or an assignment's target)
+  if (isPropertyAccessExpression(p) && p.name === n) return false;
+  if ((isCallExpression(p) || isNewExpression(p)) && p.expression === n) return false;
+  if (isBinaryExpression(p) && p.left === n && isAssignmentOperatorKind(p.operatorToken.kind)) return false;
+  if ((isPrefixUnaryExpression(p) || isPostfixUnaryExpression(p)) && (p.operator === 'PlusPlusToken' || p.operator === 'MinusMinusToken')) return false;
+  if (p.kind === 'DeleteExpression' || p.kind === 'TypeOfExpression' && isPropertyAccessExpression(n)) return false;
+  if ((p.kind === 'VariableDeclaration' || p.kind === 'Parameter' || p.kind === 'PropertyAssignment' || p.kind === 'BindingElement' || FUNCTION_LIKE_KINDS.has(p.kind)) && p.name === n) return false;
+  let child: AstNode = n;
+  let up: AstNode | undefined = p;
+  let later = false;
+  while (up && !FUNCTION_LIKE_KINDS.has(up.kind) && !up.kind.endsWith('Statement') && up.kind !== 'Block' && up.kind !== 'SourceFile') {
+    if (isBinaryExpression(up) && up.left === child && !ORDERLESS_OPERATORS.has(up.operatorToken.kind) &&
+      !isAssignmentOperatorKind(up.operatorToken.kind) && mayChangeState(up.right)) {
+      later = true;
+      break;
+    }
+    // (an element, argument, property value or template part before one that calls)
+    const siblings: AstNode[] | undefined = up.kind === 'ArrayLiteralExpression' ? up.elements
+      : (isCallExpression(up) || isNewExpression(up)) && up.expression !== child ? up.arguments
+      : up.kind === 'ObjectLiteralExpression' ? up.properties
+      : up.kind === 'TemplateExpression' ? up.templateSpans : undefined;
+    if (siblings) {
+      const at = siblings.indexOf(child);
+      if (at >= 0 && siblings.slice(at + 1).some(mayChangeState)) {
+        later = true;
+        break;
+      }
+    }
+    child = up;
+    up = up.parent;
+  }
+  if (!later) return false;
+  let root: AstNode = n;
+  while (root.parent) root = root.parent;
+  const writers = variableWriters(root).get(isPropertyAccessExpression(n) ? `.${n.name.text}` : n.text);
+  if (!writers) return false;
+  const here = getEnclosingFunction(n);
+  for (const w of writers) if (w !== here) return true;
+  return false;
+}
+
 // rec[k] = (rec[k] ?? 0) + x, rec a Record<string, number> and k a plain
 // name or literal: TnMapAddFloat
 function visitRecordAddAssign(node: AstNode): string | undefined {
@@ -18033,6 +18205,9 @@ function resolveTypeNode(typeNode: AstNode, depth = 0): AstNode | undefined {
     return nonNull.length === 1 ? resolveTypeNode(nonNull[0], depth + 1) : typeNode;
   }
   if (isTypeReferenceNode(typeNode) && isIdentifier(typeNode.typeName)) {
+    // (Partial<T>: T's members, each optional)
+    const partial = partialTypeLiteral(typeNode);
+    if (partial) return partial;
     // Readonly<T> / Required<T> / Omit<T, …> & co. have T's members
     if (UTILITY_TYPES.has(typeNode.typeName.text) && (typeNode.typeArguments ?? []).length > 0 && !declaredTypeAliases.has(typeNode.typeName.text)) {
       return resolveTypeNode(typeNode.typeArguments[0], depth + 1);
@@ -20797,6 +20972,8 @@ function inferExpressionTypeOf(expr: AstNode): string | undefined {
       if (['union', 'intersection', 'difference', 'symmetricDifference'].includes(methodName)) return ownerType;
       if (methodName === 'get' || methodName === 'getOrInsert' || methodName === 'getOrInsertComputed') {
         const valueType = extractMapValueType(ownerType);
+        // (an absent key's undefined, where it shows: see missingValueSeen)
+        if (methodName === 'get' && !hasQuestionDot(expr.expression) && PRIMITIVE_GO_TYPES.includes(valueType) && missingValueSeen(expr)) return `*${valueType}`;
         return isStructGoType(valueType) ? `*${valueType}` : valueType;
       }
     }
@@ -20804,6 +20981,8 @@ function inferExpressionTypeOf(expr: AstNode): string | undefined {
     if (isTypedArrayGoType(ownerType)) {
       if (methodName === 'map' || methodName === 'filter') return ownerType;
       if (methodName === 'some' || methodName === 'every') return 'bool';
+      // (no match: undefined, where it shows — see missingValueSeen)
+      if ((methodName === 'find' || methodName === 'findLast') && !hasQuestionDot(expr.expression) && missingValueSeen(expr, true)) return '*float64';
       if (['find', 'findIndex', 'findLast', 'findLastIndex'].includes(methodName)) return 'float64';
       if (methodName === 'reduce' || methodName === 'reduceRight') {
         return (expr.arguments?.[1] ? inferExpressionType(expr.arguments[1]) : undefined) ?? 'float64';
@@ -20870,6 +21049,7 @@ function inferExpressionTypeOf(expr: AstNode): string | undefined {
       }
       if (methodName === 'flat' || methodName === 'flatMap') return `[]${elementType}`;
       if (methodName === 'entries') return '[][]interface{}';
+      if ((methodName === 'find' || methodName === 'findLast') && !hasQuestionDot(expr.expression) && PRIMITIVE_GO_TYPES.includes(elementType) && missingValueSeen(expr, true)) return `*${elementType}`;
       if (methodName === 'find') return optArrayResult(elementType);
       if (methodName === 'join') return optArrayResult('string');
     }
@@ -22652,6 +22832,42 @@ function getMappedType(typeNode: AstNode): string {
 
 const UTILITY_TYPES = new Set(['Partial', 'Required', 'Readonly', 'Pick', 'Omit', 'NonNullable', 'NoInfer']);
 
+// Partial<T> of an object type whose members are all known (an interface that
+// extends nothing, an object type alias, a type literal; no type parameters):
+// a type literal of T's members, each made optional — so an object of it has
+// only the keys it was given, and a spread or Object.assign copies just those
+const partialTypeLiterals = new WeakMap<AstNode, AstNode | null>();
+function partialTypeLiteral(typeNode: AstNode): AstNode | undefined {
+  if (!isTypeReferenceNode(typeNode) || !isIdentifier(typeNode.typeName) || typeNode.typeName.text !== 'Partial') return undefined;
+  if ((typeNode.typeArguments ?? []).length !== 1 || declaredTypeAliases.has('Partial') || declaredInterfaces.has('Partial')) return undefined;
+  const cached = partialTypeLiterals.get(typeNode);
+  if (cached !== undefined) return cached ?? undefined;
+  let base: AstNode | undefined;
+  const arg = typeNode.typeArguments[0];
+  if (arg?.kind === 'TypeLiteral') base = arg;
+  else if (isTypeReferenceNode(arg) && isIdentifier(arg.typeName) && !(arg.typeArguments ?? []).length) {
+    const iface = declaredInterfaces.get(arg.typeName.text);
+    const alias = declaredTypeAliases.get(arg.typeName.text);
+    if (iface && !(iface.heritageClauses ?? []).length && !(iface.typeParameters ?? []).length) base = iface;
+    else if (!iface && alias?.kind === 'TypeLiteral' && !(alias.typeParameters ?? []).length) base = alias;
+  }
+  const members: AstNode[] = base?.members ?? [];
+  if (!base || members.length === 0 || !members.every((m: AstNode) => isPropertySignature(m) && (isIdentifier(m.name) || isStringLiteral(m.name)))) {
+    partialTypeLiterals.set(typeNode, null);
+    return undefined;
+  }
+  const literal: AstNode = {
+    kind: 'TypeLiteral',
+    members: members.map((m: AstNode) => ({ ...m, questionToken: m.questionToken ?? { kind: 'QuestionToken' } })),
+    parent: typeNode.parent,
+    pos: typeNode.pos,
+    end: typeNode.end
+  };
+  for (const m of literal.members) m.parent = literal;
+  partialTypeLiterals.set(typeNode, literal);
+  return literal;
+}
+
 // "name T" field declarations of an object type (type literal, alias or interface)
 // An object type's fields (name → Go type): an interface's with inherited
 // ones, a type literal's or object type alias's; methods are func fields
@@ -22676,6 +22892,8 @@ function objectTypeFieldMap(typeNode: AstNode, seen = new Set<string>()): Map<st
       for (const [field, fieldType] of base) if (keys.includes(goFieldName(field)) === (name === 'Pick')) out.set(field, fieldType);
       return out;
     }
+    const partial = partialTypeLiteral(typeNode);
+    if (partial) return objectTypeFieldMap(partial, seen);
     if (UTILITY_TYPES.has(name) && (typeNode.typeArguments ?? []).length > 0 && !declaredTypeAliases.has(name) && !declaredInterfaces.has(name)) {
       return objectTypeFieldMap(typeNode.typeArguments[0], seen);
     }
@@ -24104,6 +24322,9 @@ function visitArrayHigherOrderCall(node: AstNode): string | undefined {
     // Search from the end
     const callbackInfo = buildArrayCallbackInfo(callback, elementType, 'bool');
     const callbackCall = buildArrayCallbackInvocation(callbackInfo, itemVar, idxVar, arrVar);
+    if (methodName === 'findLast' && PRIMITIVE_GO_TYPES.includes(elementType) && !hasQuestionDot(node.expression) && inferExpressionType(node) === `*${elementType}`) {
+      return `func() *${elementType} { ${arrVar} := ${arrayExpr}; for ${idxVar} := len(${arrVar}) - 1; ${idxVar} >= 0; ${idxVar}-- { ${itemVar} := ${arrVar}[${idxVar}]; if ${callbackCall} { return &${itemVar} } }; return nil }()`;
+    }
     const retType = methodName === 'findLast' ? elementType : 'float64';
     const hit = methodName === 'findLast' ? itemVar : `float64(${idxVar})`;
     return `func() ${retType} { ${arrVar} := ${arrayExpr}; for ${idxVar} := len(${arrVar}) - 1; ${idxVar} >= 0; ${idxVar}-- { ${itemVar} := ${arrVar}[${idxVar}]; if ${callbackCall} { return ${hit} } }; ${methodName === 'findLast' ? `var __zero ${elementType}; return __zero` : 'return float64(-1)'} }()`;
@@ -24180,6 +24401,10 @@ function visitArrayHigherOrderCall(node: AstNode): string | undefined {
   const callbackInfo = buildArrayCallbackInfo(callback, elementType, 'bool');
   const rangeIndexVar = callbackInfo.paramCount > 1 ? idxVar : '_';
   const callbackCall = buildArrayCallbackInvocation(callbackInfo, itemVar, idxVar, arrVar);
+  // (no match: undefined, where it shows)
+  if (PRIMITIVE_GO_TYPES.includes(elementType) && !hasQuestionDot(node.expression) && inferExpressionType(node) === `*${elementType}`) {
+    return `func() *${elementType} { ${arrVar} := ${arrayExpr}; for ${rangeIndexVar}, ${itemVar} := range ${arrVar} { if ${callbackCall} { __hit := ${itemVar}; return &__hit } }; return nil }()`;
+  }
   return `func() ${elementType} { ${arrVar} := ${arrayExpr}; for ${rangeIndexVar}, ${itemVar} := range ${arrVar} { if ${callbackCall} { return ${itemVar} } }; var __zero ${elementType}; return __zero }()`;
 }
 
@@ -24249,8 +24474,9 @@ function getObjectFieldNodeType(typeNode: AstNode | undefined, isOptional: boole
   return objectFieldGoType(getOptionalNodeType(typeNode, isOptional));
 }
 
-// A required T | null field of a primitive (a *T, nil for null): a struct tag
-// telling JSON.stringify to write its nil as null rather than leave it out
+// A required T | null field (a *T, nil for null — a primitive's, an object's,
+// an array reference's): a struct tag telling JSON.stringify to write its nil
+// as null rather than leave it out (a required field is never absent)
 function nullFieldTag(member: AstNode): string {
   // an optional object field (x?: T): unset, it is no key at all (Object.keys)
   if (member.questionToken) {
@@ -24258,7 +24484,7 @@ function nullFieldTag(member: AstNode): string {
     return (goType.startsWith('*') && !NULLABLE_PRIMITIVE_TYPES.includes(goType)) || goType === 'interface{}' ? ' `tn:"optional"`' : '';
   }
   if (!typeIncludesNull(member.type)) return '';
-  return NULLABLE_PRIMITIVE_TYPES.includes(getObjectFieldNodeType(member.type, false)) ? ' `tn:"null"`' : '';
+  return getObjectFieldNodeType(member.type, false).startsWith('*') ? ' `tn:"null"`' : '';
 }
 
 // A parameter declared `T | null` (not optional, no default, no undefined):
@@ -24962,6 +25188,9 @@ function getType(typeNode: AstNode, getArrayType = false): string {
         return 'interface{}';
       }
     }
+    // Partial<T>: T's members, each optional (an unset one is absent, not zero)
+    const partial = partialTypeLiteral(typeNode);
+    if (partial) return getType(partial, getArrayType);
     // Partial / Required / Readonly / Pick / Omit / NonNullable<T, ...> → T's Go type
     if (UTILITY_TYPES.has(name) && typeNode.typeArguments?.length) {
       return getType(typeNode.typeArguments[0], getArrayType);
@@ -40978,7 +41207,71 @@ func tnStructProps(obj interface{}) ([]string, []interface{}, bool) {
 }
 
 // Object.values / Object.entries on any object
+// The length of an array held as any (a slice, a reference to one, an Array
+// subclass's items), or false for any other value
+func tnArrayLen(obj interface{}) (int, bool) {
+	switch t := obj.(type) {
+	case nil, string, float64, bool:
+		return 0, false
+	case []interface{}:
+		return len(t), true
+	case *[]interface{}:
+		if t == nil {
+			return 0, false
+		}
+		return len(*t), true
+	case interface{ TnItems() *[]interface{} }:
+		if p := t.TnItems(); p != nil {
+			return len(*p), true
+		}
+		return 0, true
+	}
+	rv := reflect.ValueOf(obj)
+	if rv.Kind() == reflect.Pointer && !rv.IsNil() && rv.Elem().Kind() == reflect.Slice {
+		rv = rv.Elem()
+	}
+	if rv.Kind() == reflect.Slice {
+		return rv.Len(), true
+	}
+	return 0, false
+}
+
+// The elements of an array held as any (see tnArrayLen), as values
+func tnArrayElems(obj interface{}) ([]interface{}, bool) {
+	switch t := obj.(type) {
+	case nil, string, float64, bool:
+		return nil, false
+	case []interface{}:
+		return t, true
+	case *[]interface{}:
+		if t == nil {
+			return nil, false
+		}
+		return *t, true
+	case interface{ TnItems() *[]interface{} }:
+		if p := t.TnItems(); p != nil {
+			return *p, true
+		}
+		return nil, true
+	}
+	rv := reflect.ValueOf(obj)
+	if rv.Kind() == reflect.Pointer && !rv.IsNil() && rv.Elem().Kind() == reflect.Slice {
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Slice {
+		return nil, false
+	}
+	out := make([]interface{}, rv.Len())
+	for i := range out {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out, true
+}
+
 func TnValues(obj interface{}) []interface{} {
+	if elems, ok := tnArrayElems(obj); ok {
+		return append([]interface{}{}, elems...)
+	}
 	if record, ok := obj.(interface{ Entries() [][]interface{} }); ok {
 		out := []interface{}{}
 		for _, e := range record.Entries() {
@@ -40997,6 +41290,13 @@ func TnValues(obj interface{}) []interface{} {
 }
 
 func TnEntries(obj interface{}) [][]interface{} {
+	if elems, ok := tnArrayElems(obj); ok {
+		out := make([][]interface{}, len(elems))
+		for i, e := range elems {
+			out[i] = []interface{}{strconv.Itoa(i), e}
+		}
+		return out
+	}
 	if record, ok := obj.(interface{ Entries() [][]interface{} }); ok {
 		return record.Entries()
 	}
@@ -41016,6 +41316,14 @@ func TnEntries(obj interface{}) [][]interface{} {
 func TnKeys(obj interface{}) []string {
 	if record, ok := obj.(interface{ Keys() []string }); ok {
 		return append([]string{}, record.Keys()...)
+	}
+	// (an array's keys are its indexes, "0" to "n-1")
+	if n, ok := tnArrayLen(obj); ok {
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = strconv.Itoa(i)
+		}
+		return keys
 	}
 	if keys, _, ok := tnStructProps(obj); ok {
 		return keys
@@ -44006,6 +44314,9 @@ func TnIsIterable(v interface{}) bool {
 	}
 	return rv.MethodByName("Symbol_iterator").IsValid()
 }`,
+  readPin: `// A value read now (see readBeforeLaterCall): a call, so Go orders it
+// before a later call in the same expression
+func TnRead[T any](v T) T { return v }`,
   numTruthy: `// A number's truthiness: 0 and NaN are falsy
 func TnNumTruthy(n float64) bool {
 	return n != 0 && n == n
