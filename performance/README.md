@@ -99,84 +99,114 @@ Last run 2026-12-02: Windows_NT 10.0.26300, AMD Ryzen 5 7600 6-Core Processor, N
 
 | Probe | Measures | Node ms (min / median) | TypeNative ms (min / median) | TypeNative vs Node (median) |
 | ----- | -------- | ---------------------: | ---------------------------: | :-------------------------- |
-| [gen-async](gen-async.ts) | `async function*` generators consumed with `for await…of` | 60.6 / 66.3 | 0.5 / 0.5 | **125.0x faster** |
-| [async-await](async-await.ts) | `await` chains of async functions that resolve immediately | 107 / 109 | 5.8 / 6.2 | **17.6x faster** |
-| [gen-for-of](gen-for-of.ts) | sync generators (a method, `*[Symbol.iterator]()`, `yield*`) consumed by `for…of` | 56.3 / 58.5 | 4.5 / 5.2 | **11.3x faster** |
-| [fn-closures](fn-closures.ts) | creating closures over mutable state and calling them indirectly | 153 / 159 | 17.0 / 17.8 | **8.9x faster** |
-| [obj-alloc](obj-alloc.ts) | allocating many short-lived object literals and class instances | 66.5 / 67.3 | 12.8 / 13.4 | **5.0x faster** |
-| [arr-for-of](arr-for-of.ts) | `for…of`, `forEach`, `find` / `findIndex` and `entries()` over arrays of objects | 59.0 / 61.4 | 18.3 / 19.2 | **3.2x faster** |
-| [iter-helpers](iter-helpers.ts) | ES2025 iterator helpers (`filter` / `map` / `take` / `drop` / `reduce` / `toArray`) on generators and `Iterator.from(array)` | 72.2 / 78.3 | 22.7 / 24.7 | **3.2x faster** |
-| [arr-hof](arr-hof.ts) | `map` / `filter` / `reduce` / `some` chains with closure callbacks | 97.9 / 103 | 31.0 / 33.7 | **3.0x faster** |
-| [arr-sort](arr-sort.ts) | `sort` of numbers with a comparator and of strings in default order | 116 / 127 | 41.0 / 42.1 | **3.0x faster** |
-| [gen-next](gen-next.ts) | generators driven by hand (`.next()`), spread `[...gen()]` and stored in a variable before `for…of` | 51.3 / 58.0 | 20.9 / 22.2 | **2.6x faster** |
-| [obj-keys-entries](obj-keys-entries.ts) | `Object.keys` / `values` / `entries` and `for…in` over typed objects and class instances | 81.1 / 83.1 | 30.4 / 33.3 | **2.5x faster** |
-| [date-format](date-format.ts) | `new Date(ms)`, UTC getters, `toISOString` and `Date.parse` (timestamps in log lines) | 95.7 / 101 | 36.6 / 41.8 | **2.4x faster** |
-| [temporal-arith](temporal-arith.ts) | `Temporal.PlainDateTime` and `Temporal.Instant` parsing, `add`, `until` and comparisons | 44.0 / 46.5 | 21.0 / 22.0 | **2.1x faster** |
-| [typed-array](typed-array.ts) | `Float64Array` / `Int32Array` / `Uint8Array` indexed loops, `subarray`, `set` and `fill` | 64.5 / 65.6 | 31.1 / 31.8 | **2.1x faster** |
-| [crypto-hash-cipher](crypto-hash-cipher.ts) | `node:crypto` `createHash('sha256')`, `createHmac` and AES-256-GCM `createCipheriv` / `createDecipheriv` | 78.5 / 79.6 | 38.4 / 40.6 | **2.0x faster** |
-| [obj-spread-destructure](obj-spread-destructure.ts) | object spread `{ ...p, x }`, destructuring with defaults, and array-destructuring swaps | 53.8 / 55.5 | 29.0 / 30.0 | **1.8x faster** |
-| [exc-throw-rare](exc-throw-rare.ts) | `try`/`catch`/`finally` in a hot loop where nothing throws | 212 / 220 | 133 / 138 | **1.6x faster** |
-| [num-arith-loop](num-arith-loop.ts) | tight float64 loop with `%`, `*` and `Math.floor` | 80.2 / 89.2 | 59.6 / 61.7 | **1.4x faster** |
-| [fn-rest-spread](fn-rest-spread.ts) | rest parameters, spread arguments `f(...args)`, default parameters and `.call` / `.apply` / `.bind` | 81.8 / 86.3 | 59.7 / 61.3 | **1.4x faster** |
-| [str-split-join](str-split-join.ts) | `split`, `join`, `indexOf`, `slice` and `trim` on CSV-like lines | 58.4 / 62.5 | 43.9 / 44.4 | **1.4x faster** |
-| [num-bitwise](num-bitwise.ts) | bitwise and, or, xor and shifts (`<<`, `>>`, `>>>`) on integers, and flag tests | 23.6 / 24.6 | 17.5 / 18.3 | **1.3x faster** |
-| [str-short-scan](str-short-scan.ts) | `charCodeAt(i)` / `s[i]` scans of many short (< 512 byte) lines | 32.5 / 32.8 | 24.7 / 25.8 | **1.3x faster** |
-| [url-path](url-path.ts) | `new URL`, `URLSearchParams` parsing/serialization and `node:path` `join` / `resolve` / `relative` / `parse` | 160 / 164 | 130 / 131 | **1.3x faster** |
-| [map-iterate](map-iterate.ts) | iterating a `Map` (`for…of` entries, `forEach`, `[...values()]`), also after deletes | 95.1 / 105 | 82.2 / 84.5 | **1.2x faster** |
-| [num-mod-int](num-mod-int.ts) | `%` on integer operands (hash buckets, cycling indexes) | 65.0 / 65.7 | 56.6 / 56.8 | **1.2x faster** |
-| [arr-push-index](arr-push-index.ts) | `push`, indexed reads/writes and `length` on number arrays | 56.0 / 57.9 | 51.9 / 53.3 | **1.1x faster** |
-| [map-weak](map-weak.ts) | `WeakMap` and `WeakSet` `set` / `get` / `has` / `add` on object instances | 52.7 / 55.9 | 50.5 / 52.4 | **1.1x faster** |
-| [obj-optional-chain](obj-optional-chain.ts) | `?.` and `??` walking nullable links and optional fields | 50.4 / 52.2 | 49.1 / 52.6 | 1.0x slower |
-| [num-to-string](num-to-string.ts) | number/string conversion: `String(n)`, `toFixed`, `Number(str)`, `parseInt` | 106 / 108 | 107 / 110 | 1.0x slower |
-| [set-ops](set-ops.ts) | `Set<number>` `add` / `has` / `delete` on a 16,384-entry set | 39.4 / 39.9 | 40.1 / 41.0 | 1.0x slower |
-| [str-concat](str-concat.ts) | growing ~20 KB strings with `s += x` and `s = s + …` (each pass starts empty) | 10.5 / 11.2 | 10.9 / 11.9 | 1.1x slower |
-| [str-switch-compare](str-switch-compare.ts) | `switch` over string values and `===` / `<` string comparisons (keyword lookup) | 97.3 / 104 | 108 / 111 | 1.1x slower |
-| [regex-replace-fn](regex-replace-fn.ts) | `replace` with a callback, `matchAll` with groups and `split` on a regex | 77.1 / 79.2 | 79.7 / 84.6 | 1.1x slower |
-| [bigint-arith](bigint-arith.ts) | `bigint` `+`, `*`, `%` and shifts (Fibonacci mod a prime, modular exponentiation) | 73.8 / 76.7 | 85.1 / 85.6 | 1.1x slower |
-| [map-number-keys](map-number-keys.ts) | `Map<number, T>` lookups by integer id and memoization | 119 / 130 | 145 / 150 | 1.2x slower |
-| [map-string-keys](map-string-keys.ts) | `Map<string, number>` `set` / `get` / `has` word counting | 107 / 107 | 124 / 125 | 1.2x slower |
-| [async-promise-all](async-promise-all.ts) | `Promise.all` fan-out, `new Promise` + `.then` chains and `queueMicrotask` (the general async path) | 67.9 / 69.0 | 76.7 / 80.8 | 1.2x slower |
-| [async-als](async-als.ts) | `node:async_hooks` `AsyncLocalStorage` `run` and `getStore` across sync and `async` / `await` calls | 53.5 / 54.4 | 62.5 / 64.2 | 1.2x slower |
-| [stream-pipe](stream-pipe.ts) | `node:stream` `Readable` → `Transform` → `Writable` and `stream/web` `ReadableStream` / `TransformStream` throughput | 43.2 / 46.0 | 53.2 / 56.5 | 1.2x slower |
-| [num-mod-var](num-mod-var.ts) | `%` on integer operands with runtime-variable divisors | 74.1 / 75.1 | 89.3 / 92.8 | 1.2x slower |
-| [arr-slice-concat](arr-slice-concat.ts) | `slice`, `splice`, `concat`, `[...a, ...b]`, `includes` and `indexOf` on arrays | 119 / 121 | 139 / 150 | 1.2x slower |
-| [obj-record-dict](obj-record-dict.ts) | a `Record<string, number>` object literal used as a dictionary (`rec[k] ?? 0`, `k in rec`, `Object.keys`) | 89.7 / 91.9 | 112 / 115 | 1.2x slower |
-| [map-object-keys](map-object-keys.ts) | `Map<object, number>` `set` / `get` / `has` / `delete` using object-identity keys | 54.1 / 56.2 | 68.0 / 70.5 | 1.3x slower |
-| [str-char-scan](str-char-scan.ts) | lexer-style scan of a large string with `charCodeAt` and `str[i]` | 82.2 / 84.8 | 107 / 110 | 1.3x slower |
-| [fn-recursion-tree](fn-recursion-tree.ts) | building and walking binary trees (recursion plus allocation) | 117 / 122 | 157 / 160 | 1.3x slower |
-| [buf-encode](buf-encode.ts) | `Buffer` integer reads and writes, `hex` / `base64` / `utf8` conversion, `Buffer.concat`, `Uint8Array` `toHex` / `fromBase64` and `TextEncoder` / `TextDecoder` | 90.0 / 96.8 | 117 / 128 | 1.3x slower |
-| [exc-try-catch](exc-try-catch.ts) | `try`/`catch`/`finally` in a hot loop where one call in 1,024 throws | 25.3 / 25.9 | 32.5 / 34.5 | 1.3x slower |
-| [class-accessors](class-accessors.ts) | getters and setters, static fields and `super.m()` calls on class instances | 9.9 / 10.1 | 14.3 / 14.5 | 1.4x slower |
-| [events-emit](events-emit.ts) | `EventEmitter` `emit` to listeners taking 0, 1 and 2 arguments | 77.7 / 82.3 | 116 / 121 | 1.5x slower |
-| [zlib-compress](zlib-compress.ts) | `node:zlib` `gzipSync` / `gunzipSync`, `brotliCompressSync` / `brotliDecompressSync` and `zstdCompressSync` / `zstdDecompressSync` | 176 / 178 | 255 / 262 | 1.5x slower |
-| [num-hash-imul](num-hash-imul.ts) | FNV-1a and murmur-style string hashing with `Math.imul`, `>>> 0` and `charCodeAt` | 73.2 / 75.5 | 111 / 112 | 1.5x slower |
-| [set-algebra](set-algebra.ts) | `Set<string>` `add` / `has` and ES2025 set operations (`union`, `intersection`, `difference`, `symmetricDifference`, `isSubsetOf`) | 37.5 / 37.7 | 55.2 / 57.5 | 1.5x slower |
-| [str-unicode](str-unicode.ts) | `length`, `charCodeAt`, `codePointAt` and `slice` on non-ASCII text (UTF-16 indexes) | 75.8 / 78.0 | 115 / 123 | 1.6x slower |
-| [str-concat-plus](str-concat-plus.ts) | growing strings with `s = s + x` (not `+=`), each pass starting empty | 30.9 / 32.3 | 46.9 / 51.5 | 1.6x slower |
-| [union-typeof](union-typeof.ts) | `typeof`, `instanceof` and `Array.isArray` narrowing of a five-way union (string, number, boolean, class, array) | 51.9 / 54.5 | 85.5 / 87.5 | 1.6x slower |
-| [obj-clone](obj-clone.ts) | `structuredClone` of nested objects, arrays, `Map`, `Set`, `Date` and `Uint8Array` | 108 / 112 | 178 / 180 | 1.6x slower |
-| [regex-exec](regex-exec.ts) | regex `test`, `exec` with groups and global `replace` over log lines | 72.1 / 72.8 | 113 / 119 | 1.6x slower |
-| [arr-push-local](arr-push-local.ts) | building many short arrays with `push` inside functions (locals and fields of new objects) | 151 / 155 | 244 / 254 | 1.6x slower |
-| [json-any](json-any.ts) | `JSON.parse` into `any` and walking the result, `JSON.stringify` of objects built as `any` | 73.8 / 79.7 | 125 / 131 | 1.6x slower |
-| [str-template](str-template.ts) | template literals mixing strings, integers, floats and booleans | 55.0 / 55.2 | 88.4 / 91.2 | 1.7x slower |
-| [map-delete](map-delete.ts) | `Map<string, number>` insert/delete churn (an LRU-style sliding window) | 38.3 / 40.3 | 65.3 / 66.9 | 1.7x slower |
-| [regex-site](regex-site.ts) | `/g` regex literals evaluated inside a hot function, and `.index` on long input | 74.5 / 78.3 | 123 / 130 | 1.7x slower |
-| [typed-dataview](typed-dataview.ts) | `DataView` little- and big-endian integer and float reads and writes over an `ArrayBuffer` | 29.1 / 29.7 | 49.8 / 50.2 | 1.7x slower |
-| [wasm-call](wasm-call.ts) | calls from TypeScript into WebAssembly exports (i32 / f64 arithmetic, memory loads) and reads of the exported memory | 41.3 / 42.0 | 68.3 / 73.1 | 1.7x slower |
-| [any-polymorphic](any-polymorphic.ts) | polymorphic and megamorphic property reads and writes on `any` objects across 6 shapes | 76.7 / 79.5 | 136 / 139 | 1.7x slower |
-| [any-record-view](any-record-view.ts) | viewing an `any` object as `Record<string, any>` and reading keys through it | 5.3 / 6.2 | 9.8 / 10.9 | 1.8x slower |
-| [intl-format](intl-format.ts) | `Intl.NumberFormat`, `Intl.DateTimeFormat` and `Intl.Collator` formatting and comparison | 57.5 / 60.1 | 99.9 / 106 | 1.8x slower |
-| [class-dispatch](class-dispatch.ts) | virtual method calls through an abstract base class and an interface | 72.1 / 73.5 | 127 / 130 | 1.8x slower |
-| [arr-sort-objects](arr-sort-objects.ts) | `Array.prototype.sort` on typed objects with a multi-key comparator | 82.3 / 85.1 | 150 / 155 | 1.8x slower |
-| [exc-try-catch-stack](exc-try-catch-stack.ts) | `try`/`catch` with `Error` thrown across a helper call and reading `e.message` | 37.5 / 40.6 | 71.0 / 75.6 | 1.9x slower |
-| [union-switch](union-switch.ts) | evaluating an expression tree of a discriminated union with `switch (e.kind)` | 130 / 133 | 242 / 248 | 1.9x slower |
-| [regex-backtrack](regex-backtrack.ts) | backtracking RegExp (lookahead, lookbehind, backreferences) `test`, `exec` and `replace` | 66.1 / 68.2 | 125 / 128 | 1.9x slower |
-| [json-roundtrip](json-roundtrip.ts) | `JSON.stringify` and `JSON.parse` of an array of nested objects | 44.7 / 47.5 | 85.9 / 92.7 | 2.0x slower |
-| [sqlite-query](sqlite-query.ts) | `node:sqlite` `DatabaseSync(':memory:')` prepared bulk inserts and indexed `SELECT` queries | 41.9 / 43.9 | 84.2 / 86.7 | 2.0x slower |
-| [any-dynamic](any-dynamic.ts) | property reads and writes on `any` objects (nested objects, arrays) | 55.4 / 57.3 | 116 / 118 | 2.1x slower |
-| [str-methods](str-methods.ts) | `startsWith` / `endsWith` / `includes`, case conversion, `padStart`, `repeat` and `replaceAll` with a string | 72.0 / 76.5 | 139 / 158 | 2.1x slower |
+| [gen-async](gen-async.ts) | `async function*` generators consumed with `for await…of` | 56.0 / 57.6 | 0.5 / 0.5 | **115.3x faster** |
+| [async-await](async-await.ts) | `await` chains of async functions that resolve immediately | 104 / 109 | 6.2 / 6.2 | **17.4x faster** |
+| [gen-for-of](gen-for-of.ts) | sync generators (a method, `*[Symbol.iterator]()`, `yield*`) consumed by `for…of` | 54.6 / 57.6 | 4.6 / 5.1 | **11.2x faster** |
+| [fn-closures](fn-closures.ts) | creating closures over mutable state and calling them indirectly | 148 / 151 | 17.0 / 17.3 | **8.7x faster** |
+| [obj-alloc](obj-alloc.ts) | allocating many short-lived object literals and class instances | 65.0 / 65.6 | 12.8 / 13.0 | **5.0x faster** |
+| [iter-helpers](iter-helpers.ts) | ES2025 iterator helpers (`filter` / `map` / `take` / `drop` / `reduce` / `toArray`) on generators and `Iterator.from(array)` | 72.3 / 92.6 | 16.0 / 19.3 | **4.8x faster** |
+| [arr-sort](arr-sort.ts) | `sort` of numbers with a comparator and of strings in default order | 136 / 140 | 40.3 / 42.3 | **3.3x faster** |
+| [arr-for-of](arr-for-of.ts) | `for…of`, `forEach`, `find` / `findIndex` and `entries()` over arrays of objects | 62.9 / 83.3 | 18.9 / 25.4 | **3.3x faster** |
+| [arr-hof](arr-hof.ts) | `map` / `filter` / `reduce` / `some` chains with closure callbacks | 98.1 / 100 | 30.0 / 30.5 | **3.3x faster** |
+| [obj-keys-entries](obj-keys-entries.ts) | `Object.keys` / `values` / `entries` and `for…in` over typed objects and class instances | 78.5 / 80.2 | 24.1 / 25.2 | **3.2x faster** |
+| [date-format](date-format.ts) | `new Date(ms)`, UTC getters, `toISOString` and `Date.parse` (timestamps in log lines) | 88.5 / 89.2 | 33.4 / 34.0 | **2.6x faster** |
+| [gen-next](gen-next.ts) | generators driven by hand (`.next()`), spread `[...gen()]` and stored in a variable before `for…of` | 46.5 / 47.8 | 18.6 / 19.7 | **2.4x faster** |
+| [obj-spread-destructure](obj-spread-destructure.ts) | object spread `{ ...p, x }`, destructuring with defaults, and array-destructuring swaps | 53.1 / 53.8 | 22.7 / 23.2 | **2.3x faster** |
+| [temporal-arith](temporal-arith.ts) | `Temporal.PlainDateTime` and `Temporal.Instant` parsing, `add`, `until` and comparisons | 47.3 / 49.3 | 20.6 / 21.6 | **2.3x faster** |
+| [crypto-hash-cipher](crypto-hash-cipher.ts) | `node:crypto` `createHash('sha256')`, `createHmac` and AES-256-GCM `createCipheriv` / `createDecipheriv` | 76.3 / 79.9 | 38.1 / 39.0 | **2.1x faster** |
+| [typed-array](typed-array.ts) | `Float64Array` / `Int32Array` / `Uint8Array` indexed loops, `subarray`, `set` and `fill` | 62.6 / 64.1 | 31.3 / 31.8 | **2.0x faster** |
+| [arr-from-fill](arr-from-fill.ts) | `Array.from({ length }, fn)`, `Array.from(iterable, fn)`, `new Array(n).fill`, `Array.of` and `at(-1)` | 84.3 / 90.9 | 46.7 / 54.0 | **1.7x faster** |
+| [exc-throw-rare](exc-throw-rare.ts) | `try`/`catch`/`finally` in a hot loop where nothing throws | 205 / 207 | 127 / 128 | **1.6x faster** |
+| [class-dispatch](class-dispatch.ts) | virtual method calls through an abstract base class and an interface | 71.3 / 72.8 | 44.9 / 45.9 | **1.6x faster** |
+| [str-split-join](str-split-join.ts) | `split`, `join`, `indexOf`, `slice` and `trim` on CSV-like lines | 59.6 / 61.2 | 42.1 / 42.4 | **1.4x faster** |
+| [num-arith-loop](num-arith-loop.ts) | tight float64 loop with `%`, `*` and `Math.floor` | 78.0 / 81.0 | 56.7 / 57.4 | **1.4x faster** |
+| [str-short-scan](str-short-scan.ts) | `charCodeAt(i)` / `s[i]` scans of many short (< 512 byte) lines | 31.4 / 33.0 | 24.2 / 24.7 | **1.3x faster** |
+| [fn-rest-spread](fn-rest-spread.ts) | rest parameters, spread arguments `f(...args)`, default parameters and `.call` / `.apply` / `.bind` | 76.2 / 77.4 | 60.9 / 62.3 | **1.2x faster** |
+| [num-bitwise](num-bitwise.ts) | bitwise and, or, xor and shifts (`<<`, `>>`, `>>>`) on integers, and flag tests | 22.2 / 22.7 | 17.1 / 18.3 | **1.2x faster** |
+| [url-path](url-path.ts) | `new URL`, `URLSearchParams` parsing/serialization and `node:path` `join` / `resolve` / `relative` / `parse` | 156 / 161 | 126 / 130 | **1.2x faster** |
+| [map-iterate](map-iterate.ts) | iterating a `Map` (`for…of` entries, `forEach`, `[...values()]`), also after deletes | 92.5 / 93.3 | 73.0 / 75.6 | **1.2x faster** |
+| [str-methods](str-methods.ts) | `startsWith` / `endsWith` / `includes`, case conversion, `padStart`, `repeat` and `replaceAll` with a string | 71.0 / 72.7 | 58.9 / 59.2 | **1.2x faster** |
+| [obj-optional-chain](obj-optional-chain.ts) | `?.` and `??` walking nullable links and optional fields | 48.8 / 51.0 | 42.7 / 44.0 | **1.2x faster** |
+| [num-mod-int](num-mod-int.ts) | `%` on integer operands (hash buckets, cycling indexes) | 65.0 / 65.4 | 56.8 / 57.6 | **1.1x faster** |
+| [num-hash-imul](num-hash-imul.ts) | FNV-1a and murmur-style string hashing with `Math.imul`, `>>> 0` and `charCodeAt` | 73.8 / 74.2 | 64.7 / 65.4 | **1.1x faster** |
+| [regex-replace-fn](regex-replace-fn.ts) | `replace` with a callback, `matchAll` with groups and `split` on a regex | 74.1 / 75.4 | 67.3 / 68.7 | **1.1x faster** |
+| [obj-record-dict](obj-record-dict.ts) | a `Record<string, number>` object literal used as a dictionary (`rec[k] ?? 0`, `k in rec`, `Object.keys`) | 88.0 / 89.3 | 80.3 / 81.4 | **1.1x faster** |
+| [set-ops](set-ops.ts) | `Set<number>` `add` / `has` / `delete` on a 16,384-entry set | 39.3 / 39.5 | 35.0 / 36.1 | **1.1x faster** |
+| [arr-push-index](arr-push-index.ts) | `push`, indexed reads/writes and `length` on number arrays | 57.4 / 58.3 | 53.1 / 54.3 | **1.1x faster** |
+| [num-to-string](num-to-string.ts) | number/string conversion: `String(n)`, `toFixed`, `Number(str)`, `parseInt` | 103 / 107 | 97.9 / 100 | **1.1x faster** |
+| [exc-try-catch-stack](exc-try-catch-stack.ts) | `try`/`catch` with `Error` thrown across a helper call and reading `e.message` | 36.1 / 39.5 | 36.6 / 37.2 | **1.1x faster** |
+| [str-template](str-template.ts) | template literals mixing strings, integers, floats and booleans | 54.6 / 55.9 | 52.8 / 53.9 | **1.0x faster** |
+| [str-concat](str-concat.ts) | growing ~20 KB strings with `s += x` and `s = s + …` (each pass starts empty) | 10.7 / 11.3 | 10.3 / 10.9 | **1.0x faster** |
+| [map-string-keys](map-string-keys.ts) | `Map<string, number>` `set` / `get` / `has` word counting | 97.1 / 102 | 98.0 / 100 | **1.0x faster** |
+| [async-als](async-als.ts) | `node:async_hooks` `AsyncLocalStorage` `run` and `getStore` across sync and `async` / `await` calls | 53.8 / 57.2 | 54.0 / 56.6 | **1.0x faster** |
+| [map-weak](map-weak.ts) | `WeakMap` and `WeakSet` `set` / `get` / `has` / `add` on object instances | 49.1 / 49.9 | 46.8 / 50.5 | 1.0x slower |
+| [obj-clone](obj-clone.ts) | `structuredClone` of nested objects, arrays, `Map`, `Set`, `Date` and `Uint8Array` | 104 / 109 | 110 / 112 | 1.0x slower |
+| [str-switch-compare](str-switch-compare.ts) | `switch` over string values and `===` / `<` string comparisons (keyword lookup) | 94.7 / 96.3 | 102 / 103 | 1.1x slower |
+| [obj-assign-merge](obj-assign-merge.ts) | `Object.assign`, `Object.fromEntries`, `Object.freeze` and `{ ...a, ...b }` merges of small config objects | 58.3 / 59.0 | 64.5 / 66.1 | 1.1x slower |
+| [str-locale-compare](str-locale-compare.ts) | `localeCompare` and a reused `Intl.Collator` sorting words, plus `normalize('NFC')` on accented text | 64.3 / 66.0 | 72.2 / 74.7 | 1.1x slower |
+| [bigint-arith](bigint-arith.ts) | `bigint` `+`, `*`, `%` and shifts (Fibonacci mod a prime, modular exponentiation) | 75.9 / 77.5 | 85.4 / 87.8 | 1.1x slower |
+| [async-promise-all](async-promise-all.ts) | `Promise.all` fan-out, `new Promise` + `.then` chains and `queueMicrotask` (the general async path) | 67.5 / 70.4 | 77.2 / 80.6 | 1.1x slower |
+| [set-algebra](set-algebra.ts) | `Set<string>` `add` / `has` and ES2025 set operations (`union`, `intersection`, `difference`, `symmetricDifference`, `isSubsetOf`) | 36.6 / 37.9 | 41.7 / 43.4 | 1.1x slower |
+| [num-mod-var](num-mod-var.ts) | `%` on integer operands with runtime-variable divisors | 72.9 / 74.6 | 87.2 / 89.0 | 1.2x slower |
+| [map-number-keys](map-number-keys.ts) | `Map<number, T>` lookups by integer id and memoization | 117 / 124 | 142 / 148 | 1.2x slower |
+| [stream-pipe](stream-pipe.ts) | `node:stream` `Readable` → `Transform` → `Writable` and `stream/web` `ReadableStream` / `TransformStream` throughput | 43.2 / 44.6 | 52.3 / 54.1 | 1.2x slower |
+| [str-char-scan](str-char-scan.ts) | lexer-style scan of a large string with `charCodeAt` and `str[i]` | 81.0 / 82.6 | 101 / 103 | 1.2x slower |
+| [exc-try-catch](exc-try-catch.ts) | `try`/`catch`/`finally` in a hot loop where one call in 1,024 throws | 24.6 / 25.9 | 31.8 / 32.6 | 1.3x slower |
+| [arr-slice-concat](arr-slice-concat.ts) | `slice`, `splice`, `concat`, `[...a, ...b]`, `includes` and `indexOf` on arrays | 120 / 121 | 147 / 158 | 1.3x slower |
+| [events-emit](events-emit.ts) | `EventEmitter` `emit` to listeners taking 0, 1 and 2 arguments | 74.3 / 75.8 | 101 / 103 | 1.4x slower |
+| [class-accessors](class-accessors.ts) | getters and setters, static fields and `super.m()` calls on class instances | 9.9 / 10.1 | 13.9 / 14.0 | 1.4x slower |
+| [map-object-keys](map-object-keys.ts) | `Map<object, number>` `set` / `get` / `has` / `delete` using object-identity keys | 50.4 / 54.7 | 71.2 / 76.7 | 1.4x slower |
+| [wasm-call](wasm-call.ts) | calls from TypeScript into WebAssembly exports (i32 / f64 arithmetic, memory loads) and reads of the exported memory | 40.8 / 41.3 | 57.1 / 58.3 | 1.4x slower |
+| [fn-recursion-tree](fn-recursion-tree.ts) | building and walking binary trees (recursion plus allocation) | 108 / 115 | 155 / 164 | 1.4x slower |
+| [map-delete](map-delete.ts) | `Map<string, number>` insert/delete churn (an LRU-style sliding window) | 33.8 / 38.7 | 50.8 / 55.7 | 1.4x slower |
+| [zlib-compress](zlib-compress.ts) | `node:zlib` `gzipSync` / `gunzipSync`, `brotliCompressSync` / `brotliDecompressSync` and `zstdCompressSync` / `zstdDecompressSync` | 170 / 172 | 247 / 252 | 1.5x slower |
+| [str-concat-plus](str-concat-plus.ts) | growing strings with `s = s + x` (not `+=`), each pass starting empty | 29.8 / 31.6 | 45.0 / 46.3 | 1.5x slower |
+| [buf-encode](buf-encode.ts) | `Buffer` integer reads and writes, `hex` / `base64` / `utf8` conversion, `Buffer.concat`, `Uint8Array` `toHex` / `fromBase64` and `TextEncoder` / `TextDecoder` | 86.7 / 90.4 | 129 / 135 | 1.5x slower |
+| [regex-site](regex-site.ts) | `/g` regex literals evaluated inside a hot function, and `.index` on long input | 71.8 / 72.6 | 105 / 109 | 1.5x slower |
+| [json-any](json-any.ts) | `JSON.parse` into `any` and walking the result, `JSON.stringify` of objects built as `any` | 69.0 / 72.1 | 109 / 111 | 1.5x slower |
+| [arr-push-local](arr-push-local.ts) | building many short arrays with `push` inside functions (locals and fields of new objects) | 157 / 162 | 253 / 256 | 1.6x slower |
+| [any-record-view](any-record-view.ts) | viewing an `any` object as `Record<string, any>` and reading keys through it | 5.9 / 6.1 | 9.3 / 10.0 | 1.6x slower |
+| [typed-dataview](typed-dataview.ts) | `DataView` little- and big-endian integer and float reads and writes over an `ArrayBuffer` | 29.2 / 30.7 | 44.7 / 50.8 | 1.7x slower |
+| [arr-sort-objects](arr-sort-objects.ts) | `Array.prototype.sort` on typed objects with a multi-key comparator | 85.7 / 90.8 | 135 / 151 | 1.7x slower |
+| [regex-exec](regex-exec.ts) | regex `test`, `exec` with groups and global `replace` over log lines | 68.5 / 69.5 | 116 / 119 | 1.7x slower |
+| [str-unicode](str-unicode.ts) | `length`, `charCodeAt`, `codePointAt` and `slice` on non-ASCII text (UTF-16 indexes) | 71.7 / 74.1 | 117 / 127 | 1.7x slower |
+| [json-roundtrip](json-roundtrip.ts) | `JSON.stringify` and `JSON.parse` of an array of nested objects | 39.3 / 40.7 | 68.8 / 70.2 | 1.7x slower |
+| [intl-format](intl-format.ts) | `Intl.NumberFormat`, `Intl.DateTimeFormat` and `Intl.Collator` formatting and comparison | 55.6 / 60.0 | 97.5 / 105 | 1.7x slower |
+| [union-typeof](union-typeof.ts) | `typeof`, `instanceof` and `Array.isArray` narrowing of a five-way union (string, number, boolean, class, array) | 51.6 / 52.7 | 91.3 / 94.0 | 1.8x slower |
+| [regex-backtrack](regex-backtrack.ts) | backtracking RegExp (lookahead, lookbehind, backreferences) `test`, `exec` and `replace` | 63.5 / 64.3 | 121 / 122 | 1.9x slower |
+| [any-polymorphic](any-polymorphic.ts) | polymorphic and megamorphic property reads and writes on `any` objects across 6 shapes | 77.7 / 80.2 | 140 / 153 | 1.9x slower |
+| [union-switch](union-switch.ts) | evaluating an expression tree of a discriminated union with `switch (e.kind)` | 138 / 145 | 280 / 291 | 2.0x slower |
+| [sqlite-query](sqlite-query.ts) | `node:sqlite` `DatabaseSync(':memory:')` prepared bulk inserts and indexed `SELECT` queries | 41.4 / 41.8 | 83.7 / 84.3 | 2.0x slower |
+| [class-private-fields](class-private-fields.ts) | `#private` fields and methods, `static #` counters and `#x in obj` brand checks on class instances | 48.0 / 48.8 | 98.1 / 99.1 | 2.0x slower |
+| [any-dynamic](any-dynamic.ts) | property reads and writes on `any` objects (nested objects, arrays) | 54.7 / 59.3 | 116 / 121 | 2.0x slower |
 
 <!-- perf-results:end -->
+
+### Why some probes are still slower than Node.js
+
+- **Object size and memory latency** ([any-dynamic](any-dynamic.ts),
+  [any-polymorphic](any-polymorphic.ts), [any-record-view](any-record-view.ts),
+  [union-switch](union-switch.ts), [fn-recursion-tree](fn-recursion-tree.ts)): a
+  dynamic object is a 160-byte `TnMap` plus its values slice, and a union member
+  is a struct of 16-byte interfaces, where V8 packs small objects into 16–40 bytes
+  with compressed pointers. Walking 10,000 objects or a 2^18-node tree then waits on
+  cache misses. The profiles show most samples on the load of the next object.
+- **Float64 numbers where V8 keeps small integers** ([class-private-fields](class-private-fields.ts),
+  [exc-try-catch](exc-try-catch.ts), [class-accessors](class-accessors.ts)): a
+  `number` field or accumulator is a Go `float64`, so `(x + y) & mask` converts to an
+  int32 and back each time. Fields only their class writes (`#count`) and locals
+  whose every write is an int32 are kept as Go `int32`s, but a field also written
+  with any other number (`this.#step = step`) stays a float.
+- **Libraries doing the work** ([sqlite-query](sqlite-query.ts),
+  [zlib-compress](zlib-compress.ts), [intl-format](intl-format.ts),
+  [regex-backtrack](regex-backtrack.ts), [regex-exec](regex-exec.ts)): most of the
+  time is spent in SQLite (compiled to WebAssembly and run by a Go interpreter), the Go
+  compressors, the CLDR formatting tables and TypeNative's backtracking regex VM,
+  not in generated code.
+- **Garbage collection of many short-lived objects** ([arr-push-local](arr-push-local.ts),
+  [json-any](json-any.ts), [arr-slice-concat](arr-slice-concat.ts)): V8's young
+  generation frees them almost for free, while Go's collector marks the live heap
+  for each cycle. A higher `GOGC` changed little on the reference machine.
 
 ## Example benchmarks
 

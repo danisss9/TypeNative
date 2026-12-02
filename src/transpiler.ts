@@ -4238,6 +4238,7 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   mainPackageVariables.length = 0;
   hoistedBigInts.clear();
   emittedTryDualFns.clear();
+  tryDualFnCache.clear();
   asyncGeneratorSeqCache.clear();
   presizedPushTargets.clear();
   propICCount = 0;
@@ -4254,6 +4255,9 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   dynamicMethodCalls.clear();
   dynamicSeqCalls.clear();
   typedDispatchers.clear();
+  typedDispatchSites.clear();
+  pendingInlineDispatch.length = 0;
+  inlineDispatchCount = 0;
   typedAccessors.clear();
   typedAccessorCache.clear();
   hierarchySignatureCache.clear();
@@ -4383,9 +4387,10 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   const drainCode = drains.length > 0 ? `\n${LINE_RESET}\n\t${drains.join('\n\t')}` : '';
 
   // Go bridge types are qualified by path internally (net/http.Cookie)
-  const mainCode = localizeGoPaths(transpiledCode);
-  const outsideCode = localizeGoPaths(transpiledCodeOutside);
-  const packageVariables = mainPackageVariables.map((v) => localizeGoPaths(v));
+  const mainCode = localizeGoPaths(finishInlineDispatch(transpiledCode));
+  const outsideCode = localizeGoPaths(finishInlineDispatch(transpiledCodeOutside));
+  const packageVariables = mainPackageVariables.map((v) => localizeGoPaths(finishInlineDispatch(v)));
+  for (const [file, code] of localImportFiles) localImportFiles.set(file, finishInlineDispatch(code));
   // Go bridge packages pulled in for a type that never got emitted
   // (a method's result type, a param type needing no conversion) would be
   // unused imports, which Go rejects.
@@ -4758,6 +4763,16 @@ function visit(node: AstNode, options: VisitNodeOptions = {}): string {
 }
 
 function visitScoped(node: AstNode, options: VisitNodeOptions = {}): string {
+  // (rec[k] = (rec[k] ?? 0) + x on a record of numbers: one probe)
+  if (node && node.kind === 'BinaryExpression' && node.operatorToken.kind === 'EqualsToken' && node.parent?.kind === 'ExpressionStatement') {
+    const added = visitRecordAddAssign(node);
+    if (added) return added;
+  }
+  // (a call an error-return twin already made: its result, see emitTryDualFn)
+  if (dualCallSubst.size > 0 && dualCallSubst.has(node)) return dualCallSubst.get(node)!;
+  // (an int32 #private field: its read, its write)
+  if (node && node.kind === 'PropertyAccessExpression' && privateInt32Reads.has(node)) return `float64(${visit(node.expression)}.${privateInt32Reads.get(node)})`;
+  if (node && node.kind === 'BinaryExpression' && privateInt32Writes.has(node)) return visitPrivateInt32Write(node);
   // (a read of an integer local: the number it is)
   if (node && node.kind === 'Identifier' && intLocalReads.has(node)) return `float64(${intLocalReads.get(node)!.name})`;
   if (node && node.kind === 'Identifier' && stackStructEscapeReads.has(node)) {
@@ -4812,6 +4827,10 @@ function visitScoped(node: AstNode, options: VisitNodeOptions = {}): string {
       restore();
       return code;
     }
+  }
+  if (node && !options.inline && (node.kind === 'ExpressionStatement' || node.kind === 'ReturnStatement')) {
+    const code = visitNode(node, options);
+    return typedDispatchSites.size > 0 ? inlineTypedDispatch(node, code) ?? code : code;
   }
   return visitNode(node, options);
 }
@@ -5748,14 +5767,14 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     }
     return getAcessString(leftSide, rightSide, objectType);
   } else if (isVariableDeclaration(node)) {
-    // let out = ''; … out += s (in a loop): a strings.Builder (+= copies a Go string)
+    // let out = ''; … out += s (in a loop): a tnStrAcc byte buffer (+= copies a Go string)
     if (isStringAccumulator(node)) {
-      importedPackages.add('strings');
+      useHelper('strAcc');
       const name = getSafeName(node.name.text);
       setVarGoType(node.name.text, 'string');
       stringAccumulators.add(node);
       const init = isStringLiteral(node.initializer) && node.initializer.text === '' ? '' : `\n\t\t${name}.WriteString(${toGoValueOfType(node.initializer, 'string')})`;
-      return `var ${name} strings.Builder${init}`;
+      return `var ${name} tnStrAcc${init}`;
     }
     const requireDeclaration = visitRequireDeclaration(node);
     if (requireDeclaration !== undefined) return requireDeclaration;
@@ -6959,20 +6978,14 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         }
       }
       const writes: string[] = [];
-      let needsNumBuf = false;
       for (const part of parts) {
         const intIdx = intIndexExpr(part);
         if (intIdx) {
-          importedPackages.add('strconv');
-          needsNumBuf = true;
-          writes.push(`${builderName}.Write(strconv.AppendInt(__snb[:0], int64(${intIdx}), 10))`);
+          writes.push(`${builderName}.AppendInt(int64(${intIdx}))`);
         } else {
           const partType = inferExpressionType(part);
           writes.push(`${builderName}.WriteString(${partType === 'string' ? visit(part) : jsStringOf(visit(part), partType)})`);
         }
-      }
-      if (needsNumBuf) {
-        return `{ var __snb [24]byte; ${writes.join('; ')} }`;
       }
       return writes.join('; ');
     }
@@ -8786,7 +8799,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       return `func ${safeName}${typeParams}(${parameterInfo.signature})${returnType} ${visit(
         node.body!,
         {
-          prefixBlockContent: parameterInfo.prefixBlockContent
+          prefixBlockContent: int32ParamPrologue(node, parameterInfo)
         }
       )}`;
     }
@@ -9133,6 +9146,8 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         let fieldType: string;
         if (member.type && isArrayTypeNode(member.type)) {
           fieldType = `[]${getType(member.type, true)}`;
+        } else if (int32PrivateField(member)) {
+          fieldType = 'int32';
         } else {
           fieldType = getPropertyDeclarationType(member);
         }
@@ -13403,7 +13418,10 @@ function isInt32ProducingExpr(n: AstNode | undefined): boolean {
   if (!n) return false;
   const e = unwrapParentheses(n);
   if (isMathImulCall(e)) return true;
-  if (literalInt32(e) !== undefined) return true;
+  // (an assigned literal must be an integer: 1.5 is no int32 value; a
+  // uint32 one — 0x811c9dc5 — is, as its ToInt32 bits)
+  const lit = exactInt64Literal(e);
+  if (lit !== undefined && lit >= -2147483648 && lit <= 4294967295) return true;
   if (isPrefixUnaryExpression(e) && e.operator === 'TildeToken') return true;
   if (isBinaryExpression(e) && bitwiseOps[e.operatorToken.kind]) {
     return inferExpressionType(e.left) !== '*tnbig.Int' && inferExpressionType(e.right) !== '*tnbig.Int';
@@ -13527,7 +13545,23 @@ function visitInt32MutLocal(node: AstNode): string | undefined {
   return `${goName} := ${initCode};\n\t_ = ${goName};\n\t`;
 }
 
+// Whether a read of a number is ToInt32/ToUint32'd where it is read: an
+// operand of a bitwise operator or of Math.imul
+function isInt32ContextRead(n: AstNode): boolean {
+  let child = n;
+  let up = n.parent;
+  while (up && isParenthesizedExpression(up)) {
+    child = up;
+    up = up.parent;
+  }
+  if (!up) return false;
+  if (isBinaryExpression(up) && bitwiseOps[up.operatorToken.kind]) return true;
+  if (isBinaryExpression(up) && up.right === child && BITWISE_ASSIGN_KINDS.has(up.operatorToken.kind)) return true;
+  return isCallExpression(up) && isMathImulCall(up) && (up.arguments ?? []).includes(child);
+}
+
 // Bitwise-only float64 parameters of a plain function: unboxed once into int32 locals on entry
+// (only when every read takes the number as an int32: the argument may be any number)
 function int32ParamPrologue(fn: AstNode, parameterInfo: { signature: string; prefixBlockContent: string }): string {
   if (!fn.body || !isBlock(fn.body)) return parameterInfo.prefixBlockContent;
   let extra = '';
@@ -13536,7 +13570,7 @@ function int32ParamPrologue(fn: AstNode, parameterInfo: { signature: string; pre
     const name: string = p.name.text;
     if (getParameterGoType(p) !== 'float64') continue;
     const info = bitwiseMutVarIn(name, [fn.body]);
-    if (!info) continue;
+    if (!info || !info.reads.every(isInt32ContextRead)) continue;
     useHelper('dynamic');
     const goName = getSafeName(name);
     const localName = `__${goName}_i32`;
@@ -13577,6 +13611,8 @@ function intLocalReadsIn(name: string, scopes: AstNode[], skip?: AstNode): AstNo
         (isBinaryExpression(up) && INT_LOCAL_OPERATORS.has(up.operatorToken.kind)) ||
         (isElementAccessExpression(up) && up.argumentExpression === child) ||
         (isCallExpression(up) && isPropertyAccessExpression(up.expression) && ['charCodeAt', 'charAt', 'codePointAt'].includes(up.expression.name.text) && up.arguments?.[0] === child) ||
+        // (a DataView offset: an integer itself, see the hoisted DataView paths)
+        (isCallExpression(up) && isPropertyAccessExpression(up.expression) && /^(get|set)(Int|Uint|Float|BigInt|BigUint)(8|16|32|64)$/.test(up.expression.name.text) && up.arguments?.[0] === child) ||
         up.kind === 'TemplateSpan' ||
         (up.kind === 'PropertyAssignment' && up.initializer === child) ||
         (isPrefixUnaryExpression(up) && ['MinusToken', 'PlusToken', 'TildeToken'].includes(up.operator))
@@ -13785,15 +13821,30 @@ function visitInt32Const(node: AstNode): string | undefined {
   let valueCode: string | undefined;
   if (litVal !== undefined) {
     valueCode = String(litVal);
-  } else if (isBinaryExpression(init)) {
+  } else if (isBinaryExpression(init) && bitwiseOps[init.operatorToken.kind]) {
     const bitOp = bitwiseOps[init.operatorToken.kind];
-    if (!bitOp || bitOp === '>>>') return undefined;
+    if (bitOp === '>>>') return undefined;
     if (inferExpressionType(init.left) === '*tnbig.Int' || inferExpressionType(init.right) === '*tnbig.Int') return undefined;
     const value = bitwiseInt(init, bitOp);
     if (value.unsigned) return undefined;
     valueCode = value.code;
   } else {
-    return undefined;
+    // (an exact integer expression of bounded integer locals — const off =
+    // i * stride —: an int64, read as float64 only where a number is needed)
+    const safe = int64SafeExpr(init);
+    if (!safe || safe.maxAbs > 9007199254740991) return undefined;
+    const name: string = decl.name.text;
+    const statements: AstNode[] = block.statements ?? [];
+    const at = statements.indexOf(node);
+    const reads = intLocalReadsIn(name, statements.slice(at + 1));
+    if (!reads || intLocalReadsIn(name, statements.slice(0, at)) === undefined) return undefined;
+    const goName = getSafeName(name);
+    variableGoTypes.set(name, 'float64');
+    for (const r of reads) {
+      intLocalReads.set(r, { name: goName, kind: 'int64' });
+      intLocalBounds.set(r, { nonNeg: safe.nonNeg, maxAbs: safe.maxAbs });
+    }
+    return `${goName} := ${safe.code};\n\t_ = ${goName};\n\t`;
   }
   const name: string = decl.name.text;
   const statements: AstNode[] = block.statements ?? [];
@@ -13817,6 +13868,7 @@ function nestedBitwise(side: AstNode): { code: string; unsigned: boolean } | und
   // (an integer local: its Go integer)
   const intLocal = isIdentifier(side) ? intLocalReads.get(side) : undefined;
   if (intLocal) return { code: intLocal.kind === 'int32' ? intLocal.name : `int32(${intLocal.name})`, unsigned: false };
+  if (isPropertyAccessExpression(side) && privateInt32Reads.has(side)) return { code: `${visit(side.expression)}.${privateInt32Reads.get(side)}`, unsigned: false };
   // (Math.imul(a, b): int32 product directly, no float64 round trip)
   if (isMathImulCall(side)) {
     useHelper('dynamic');
@@ -15224,7 +15276,74 @@ function visitTypedDispatch(node: AstNode, receiver: AstNode, method: string): s
   useHelper('error');
   dynamicMethodCalls.add(method);
   const goArgs = args.map((a, i) => toGoValueOfType(a, sig.params[i]));
-  return `TnCall_${name}(${[visit(receiver), ...goArgs].join(', ')})`;
+  const recv = visit(receiver);
+  const text = `TnCall_${name}(${[recv, ...goArgs].join(', ')})`;
+  typedDispatchSites.set(node, { name, text, recv, args: goArgs });
+  return text;
+}
+
+// The recv.m(a) calls emitted through a typed dispatcher: their text and parts,
+// for inlineTypedDispatch
+const typedDispatchSites = new Map<AstNode, { name: string; text: string; recv: string; args: string[] }>();
+let inlineDispatchCount = 0;
+
+// The classes a typed dispatcher calls directly, with their Go method names
+// (an abstract class has no instances of its own)
+function typedDispatchCases(d: TypedDispatcher, skipAbstract: boolean): { className: string; goName: string }[] {
+  const out: { className: string; goName: string }[] = [];
+  for (const className of d.classes) {
+    const sig = classMethodSignatures.get(className)?.get(d.method);
+    if (!sig || sig.result !== d.result) continue;
+    const types = sig.params ? goFuncParamTypes(`func(${sig.params})`) : [];
+    if (types.join(',') !== d.params.join(',')) continue;
+    if (skipAbstract && hasModifier(declaredClasses.get(className) ?? {}, 'AbstractKeyword')) continue;
+    out.push({ className, goName: sig.goName });
+  }
+  return out;
+}
+
+// A statement whose one call goes through a typed dispatcher (recv.m(a);
+// x += recv.m(a); return recv.m(a);): the receiver's type switch written at
+// the statement, so Go inlines each class's method there (the TnCall_C_m
+// dispatcher, with its slow path, is too big to inline). The receiver is
+// evaluated first either way; other receivers take the dispatcher
+function inlineTypedDispatch(node: AstNode, code: string): string | undefined {
+  let expr = node.expression ? unwrapParentheses(node.expression) : undefined;
+  if (!expr) return undefined;
+  if (isExpressionStatement(node) && isBinaryExpression(expr)) {
+    if (!['EqualsToken', 'PlusEqualsToken', 'MinusEqualsToken', 'AsteriskEqualsToken'].includes(expr.operatorToken.kind)) return undefined;
+    if (!isIdentifier(unwrapParentheses(expr.left))) return undefined;
+    expr = unwrapParentheses(expr.right);
+  }
+  const site = typedDispatchSites.get(expr);
+  if (!site) return undefined;
+  const d = typedDispatchers.get(site.name);
+  if (!d) return undefined;
+  const trimmed = code.trimEnd();
+  const tail = code.slice(trimmed.length);
+  if (trimmed.includes('\n') || site.text.length > 400) return undefined;
+  const first = trimmed.indexOf(site.text);
+  if (first < 0 || trimmed.indexOf(site.text, first + 1) >= 0) return undefined;
+  const v = `__tdo${inlineDispatchCount++}`;
+  const withCall = (call: string): string => trimmed.slice(0, first) + call + trimmed.slice(first + site.text.length);
+  // (the class clauses once every class's methods are known: a marker until then)
+  pendingInlineDispatch.push({ name: site.name, v, args: site.args, withCall });
+  const fallback = `default: ${withCall(`TnCall_${site.name}(${[v, ...site.args].join(', ')})`)}`;
+  return `switch ${v} := interface{}(${site.recv}).(type) { \u0005${pendingInlineDispatch.length - 1}\u0006${fallback} }${tail}`;
+}
+
+const pendingInlineDispatch: { name: string; v: string; args: string[]; withCall: (call: string) => string }[] = [];
+
+// The class clauses of the inlined typed dispatches (see inlineTypedDispatch)
+function finishInlineDispatch(code: string): string {
+  if (pendingInlineDispatch.length === 0) return code;
+  return code.replace(/\u0005(\d+)\u0006/g, (_, i: string) => {
+    const p = pendingInlineDispatch[Number(i)];
+    const d = typedDispatchers.get(p.name);
+    const cases = d ? typedDispatchCases(d, true) : [];
+    if (cases.length > 4) return '';
+    return cases.map((c) => `case *${getSafeName(c.className)}: ${p.withCall(`${p.v}.${c.goName}(${p.args.join(', ')})`)}; `).join('');
+  });
 }
 
 // The TnCall_C_m dispatchers (see visitTypedDispatch)
@@ -15238,17 +15357,16 @@ function emitTypedDispatchers(): string {
     const params = d.params.map((t, i) => `__a${i} ${t}`);
     const argNames = d.params.map((_, i) => `__a${i}`);
     const cases: string[] = [];
-    for (const className of d.classes) {
-      const sig = classMethodSignatures.get(className)?.get(d.method);
-      if (!sig || sig.result !== d.result) continue;
-      const types = sig.params ? goFuncParamTypes(`func(${sig.params})`) : [];
-      if (types.join(',') !== d.params.join(',')) continue;
-      const call = `o.${sig.goName}(${argNames.join(', ')})`;
+    for (const { className, goName } of typedDispatchCases(d, false)) {
+      const call = `o.${goName}(${argNames.join(', ')})`;
       cases.push(`\tcase *${getSafeName(className)}:\n\t\t${d.result ? `return ${call}` : `${call}\n\t\treturn`}`);
     }
-    const body = cases.length > 0 ? `\tswitch o := __recv.(type) {\n${cases.join('\n')}\n\t}\n` : '';
     const fnType = `func(${d.params.join(', ')})${d.result ? ` ${d.result}` : ''}`;
     const icName = `__tnCallIC_${name}`;
+    // (no class has the method — a structural type's objects —: the object's
+    // own function, through the site's first IC entry, before the slow path)
+    const objectHit = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tif __s := ${icName}.s0.Load(); __s != nil && __s.shape == __m.shape && __s.mask != 0 && __m.isNum&__s.mask == 0 {\n\t\t\tif __f, __ok := __m.vals[__s.idx].(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
+    const body = cases.length > 0 ? `\tswitch o := __recv.(type) {\n${cases.join('\n')}\n\t}\n` : objectHit;
     const mapFast = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tvar __fn interface{}\n\t\tvar __has bool\n\t\tif __s := ${icName}.find(__m.shape); __s != nil {\n\t\t\t__fn, __has = __m.vals[__s.idx], true\n\t\t} else {\n\t\t\t__fn, __has = tnMapGetStrIC(__m, ${toGoStringLiteral(d.method)}, &${icName})\n\t\t}\n\t\tif __has {\n\t\t\tif __f, __ok := __fn.(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
     const boxed = `TnCall_${dispatcherSuffix(d.method)}(${['__recv', ...argNames].join(', ')})`;
     const fallback = d.result === '' ? `\t${boxed}\n` : d.result === 'interface{}' ? `\treturn ${boxed}\n` : `\treturn TnAs[${d.result}](${boxed})\n`;
@@ -15696,6 +15814,7 @@ function fieldInitializers(classNode: AstNode): string {
           `TnRunInitializers(self, ${className}_${goName}__extraInits)\n\t\t`
         );
       }
+      if (int32PrivateField(m)) return `self.${targetField} = int32(${exactLiteralInt32(m.initializer)})\n\t\t`;
       return `self.${targetField} = ${toGoValueOfType(m.initializer, fieldType)}\n\t\t`;
     })
     .join('');
@@ -15765,14 +15884,20 @@ function sortArray(obj: string, args: string[]): string {
     useHelper('dynamic');
     return `func() ${arrayType} { __s := ${obj}; slices.SortStableFunc(__s, func(__a, __b ${elemType}) int { return cmp.Compare(TnJSString(__a), TnJSString(__b)) }); return __s }()`;
   }
-  importedPackages.add('slices');
+  // (a stable merge sort calling the comparator as it is, when it takes the elements as they are)
+  useHelper('dynamic');
   const rawCmp = comparatorResult !== 'float64'
-    ? (useHelper('dynamic'), `TnNumber(__cmp(${element('__a', 0)}, ${element('__b', 1)}))`)
+    ? `TnNumber(__cmp(${element('__a', 0)}, ${element('__b', 1)}))`
     : `__cmp(${element('__a', 0)}, ${element('__b', 1)})`;
-  if (comparatorResult === 'float64' && /^func\(/.test(args[0].trim())) {
-    return `func() ${arrayType} { __s := ${obj}; slices.SortStableFunc(__s, func(__a, __b ${elemType}) int { __d := (${args[0]})(${element('__a', 0)}, ${element('__b', 1)}); if __d < 0 { return -1 }; if __d > 0 { return 1 }; return 0 }); return __s }()`;
+  const direct = comparatorResult === 'float64' && element('__a', 0) === '__a' && element('__b', 1) === '__b' &&
+    paramTypes.length === 2 && paramTypes[0] === elemType && paramTypes[1] === elemType;
+  if (direct) {
+    return `func() ${arrayType} { __s := ${obj}; TnStableSort(__s, ${args[0]}); return __s }()`;
   }
-  return `func() ${arrayType} { __s := ${obj}; __cmp := ${args[0]}; slices.SortStableFunc(__s, func(__a, __b ${elemType}) int { __d := ${rawCmp}; if __d < 0 { return -1 }; if __d > 0 { return 1 }; return 0 }); return __s }()`;
+  if (comparatorResult === 'float64' && /^func\(/.test(args[0].trim())) {
+    return `func() ${arrayType} { __s := ${obj}; TnStableSort(__s, func(__a, __b ${elemType}) float64 { return (${args[0]})(${element('__a', 0)}, ${element('__b', 1)}) }); return __s }()`;
+  }
+  return `func() ${arrayType} { __s := ${obj}; __cmp := ${args[0]}; TnStableSort(__s, func(__a, __b ${elemType}) float64 { return ${rawCmp} }); return __s }()`;
 }
 
 function mathCall(fn: string, args: string[]): string {
@@ -16730,6 +16855,121 @@ function builtinInstanceOf(value: string, name: string): string {
     return `func() bool { v := interface{}(${value}); return v != nil && reflect.TypeOf(v).Kind() == reflect.Chan }()`;
   }
   return '';
+}
+
+// #private number fields kept as Go int32s: a field only its class can
+// write, whose every write is int32-valued (#count = (#count + 1) & 1023,
+// #h ^= x) and initializer an int32. Reads see float64(self.__x), bitwise
+// operands the int32 itself (no float round trip per access)
+const int32PrivateFieldCache = new Map<AstNode, boolean>();
+const privateInt32Reads = new WeakMap<AstNode, string>();
+const privateInt32Writes = new WeakMap<AstNode, AstNode>();
+const COMPOUND_BITWISE_OPS: Record<string, string> = {
+  AmpersandEqualsToken: '&', BarEqualsToken: '|', CaretEqualsToken: '^', LessThanLessThanEqualsToken: '<<',
+  GreaterThanGreaterThanEqualsToken: '>>', GreaterThanGreaterThanGreaterThanEqualsToken: '>>>'
+};
+
+function int32PrivateField(member: AstNode): boolean {
+  const cached = int32PrivateFieldCache.get(member);
+  if (cached !== undefined) return cached;
+  let ok = isPropertyDeclaration(member) && member.name?.kind === 'PrivateIdentifier' && !member.questionToken &&
+    !hasModifier(member, 'StaticKeyword') && !hasModifier(member, 'DeclareKeyword') && getDecorators(member).length === 0 && !isAutoAccessor(member) &&
+    !!member.initializer && exactLiteralInt32(member.initializer) !== undefined && (!member.type || member.type.kind === 'NumberKeyword');
+  const cls = member.parent;
+  if (ok && (!cls || !(cls.members ?? []).includes(member))) ok = false;
+  const reads: AstNode[] = [];
+  const writes: { node: AstNode; access: AstNode }[] = [];
+  if (ok) {
+    const text: string = member.name.text;
+    const walk = (n: AstNode | undefined, rebound: boolean): void => {
+      if (!n || !ok || typeof n !== 'object') return;
+      // (a function or class of its own: its `this` is another value)
+      const rebinds = rebound || isFunctionDeclaration(n) || isFunctionExpression(n) || isClassDeclaration(n) || n.kind === 'ClassExpression';
+      if (isPropertyAccessExpression(n) && n.name?.kind === 'PrivateIdentifier' && n.name.text === text) {
+        if (rebinds || n.expression.kind !== 'ThisKeyword' || n.questionDotToken) {
+          ok = false;
+          return;
+        }
+        let child: AstNode = n;
+        let up = n.parent;
+        while (up && isParenthesizedExpression(up)) {
+          child = up;
+          up = up.parent;
+        }
+        if (up && isBinaryExpression(up) && up.left === child && isAssignmentOperatorKind(up.operatorToken.kind)) {
+          const op = up.operatorToken.kind;
+          const statement = up.parent?.kind === 'ExpressionStatement';
+          if (statement && ((op === 'EqualsToken' && isInt32ProducingExpr(up.right)) || COMPOUND_BITWISE_OPS[op])) {
+            writes.push({ node: up, access: n });
+            walk(up.right, rebinds);
+            return;
+          }
+          ok = false;
+          return;
+        }
+        if (!up || isPrefixUnaryExpression(up) || isPostfixUnaryExpression(up) || up.kind === 'ArrayLiteralExpression' ||
+          up.kind === 'PropertyAssignment' || up.kind === 'ShorthandPropertyAssignment' || up.kind === 'SpreadElement' ||
+          up.kind === 'SpreadAssignment' || up.kind === 'ForOfStatement' || up.kind === 'ForInStatement' || up.kind === 'DeleteExpression') {
+          ok = false;
+          return;
+        }
+        reads.push(n);
+        return;
+      }
+      for (const key of Object.keys(n)) {
+        if (key === 'parent') continue;
+        const v = (n as any)[key];
+        if (Array.isArray(v)) {
+          for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') walk(c, rebinds);
+        } else if (v && typeof v === 'object' && typeof v.kind === 'string') walk(v, rebinds);
+      }
+    };
+    for (const m of cls.members ?? []) {
+      // (a static member's `this` is the class)
+      const isStatic = hasModifier(m, 'StaticKeyword') || m.kind === 'ClassStaticBlockDeclaration';
+      walk(m, isStatic);
+    }
+  }
+  if (ok) {
+    const goName = privateGoName(member.name.text);
+    for (const r of reads) privateInt32Reads.set(r, goName);
+    for (const w of writes) privateInt32Writes.set(w.node, w.access);
+  }
+  int32PrivateFieldCache.set(member, ok);
+  return ok;
+}
+
+// rec[k] = (rec[k] ?? 0) + x, rec a Record<string, number> and k a plain
+// name or literal: TnMapAddFloat
+function visitRecordAddAssign(node: AstNode): string | undefined {
+  const left = unwrapParentheses(node.left);
+  if (!isElementAccessExpression(left) || hasQuestionDot(left)) return undefined;
+  const right = unwrapParentheses(node.right);
+  if (!isBinaryExpression(right) || right.operatorToken.kind !== 'PlusToken') return undefined;
+  const nullish = unwrapParentheses(right.left);
+  if (!isBinaryExpression(nullish) || nullish.operatorToken.kind !== 'QuestionQuestionToken' || exactLiteralInt32(nullish.right) !== 0) return undefined;
+  const read = unwrapParentheses(nullish.left);
+  if (!isElementAccessExpression(read) || hasQuestionDot(read)) return undefined;
+  const key = unwrapParentheses(left.argumentExpression);
+  const readKey = unwrapParentheses(read.argumentExpression);
+  const sameKey = (isIdentifier(key) && isIdentifier(readKey) && key.text === readKey.text) ||
+    (isStringLiteral(key) && isStringLiteral(readKey) && key.text === readKey.text);
+  if (!sameKey || !isIdentifier(unwrapParentheses(left.expression)) || !sameReference(unwrapParentheses(left.expression), unwrapParentheses(read.expression))) return undefined;
+  if (inferExpressionType(left.expression) !== '*TnMap[string, float64]' || inferExpressionType(key) !== 'string') return undefined;
+  if (inferExpressionType(right.right) !== 'float64') return undefined;
+  useHelper('orderedMap');
+  return `TnMapAddFloat(${visit(left.expression)}, ${visit(key)}, ${visit(right.right)})`;
+}
+
+// An int32 private field's write (see int32PrivateField)
+function visitPrivateInt32Write(node: AstNode): string {
+  const access = privateInt32Writes.get(node)!;
+  const target = `${visit(access.expression)}.${privateGoName(access.name.text)}`;
+  const op = node.operatorToken.kind;
+  useHelper('dynamic');
+  if (op === 'EqualsToken') return `${target} = ${int32Operand(node.right)}`;
+  const res = bitwiseInt(node, COMPOUND_BITWISE_OPS[op], target, true);
+  return `${target} = ${res.unsigned ? `int32(${res.code})` : res.code}`;
 }
 
 // #x → __x: a Go name that a public member `x` can't clash with
@@ -18653,9 +18893,12 @@ function visitSpreadArrayLiteral(node: AstNode, elemType: string): string {
 
 function visitTemplateExpression(node: AstNode): string {
   const parts: string[] = [];
+  // (the same parts for a byte buffer: numbers appended in place)
+  const pieces: { kind: 'lit' | 'num' | 'str'; code: string; size: number }[] = [];
 
   if (node.head.text.length > 0) {
     parts.push(toGoStringLiteral(node.head.text));
+    pieces.push({ kind: 'lit', code: parts[parts.length - 1], size: node.head.text.length });
   }
 
   for (const span of node.templateSpans) {
@@ -18663,17 +18906,34 @@ function visitTemplateExpression(node: AstNode): string {
     if (spanType && NULLABLE_PRIMITIVE_TYPES.includes(spanType)) {
       useHelper('dynamic');
       parts.push(`TnFormat(${visit(span.expression)})`);
+      pieces.push({ kind: 'str', code: parts[parts.length - 1], size: 16 });
+    } else if (spanType === 'float64' && unwrapParentheses(span.expression).kind !== 'NullKeyword') {
+      const code = visit(span.expression);
+      parts.push(jsStringOf(code, spanType));
+      pieces.push({ kind: 'num', code, size: 24 });
     } else {
       parts.push(jsStringOfExpr(span.expression));
+      pieces.push({ kind: 'str', code: parts[parts.length - 1], size: 16 });
     }
 
     if (span.literal.text.length > 0) {
       parts.push(toGoStringLiteral(span.literal.text));
+      pieces.push({ kind: 'lit', code: parts[parts.length - 1], size: span.literal.text.length });
     }
   }
 
   if (parts.length === 0) {
     return '""';
+  }
+
+  // Numbers among other parts: one buffer (on the stack) that the numbers
+  // format into, then one string — not a string per number, then their concatenation
+  if (pieces.length >= 2 && pieces.some((p) => p.kind === 'num')) {
+    useHelper('dynamic');
+    const size = Math.min(256, pieces.reduce((n, p) => n + p.size, 0));
+    let buf = `make([]byte, 0, ${size})`;
+    for (const p of pieces) buf = p.kind === 'num' ? `tnAppendNum(${buf}, ${p.code})` : `append(${buf}, ${p.code}...)`;
+    return `string(${buf})`;
   }
 
   return parts.join(' + ');
@@ -34284,7 +34544,7 @@ const helperPackages: Record<string, string[]> = {
   dynamicSpread: ['sort'],
   entryPoints: ['os'],
   orderedMap: ['iter', 'encoding/json', 'bytes', 'fmt', 'math', 'reflect', 'sort', 'sync', 'sync/atomic', 'unsafe'],
-  jsonStringify: ['encoding/json', 'bytes', 'io', 'strings', 'unsafe', 'reflect', 'math', 'fmt', 'sort', 'strconv', 'time', 'sync', 'unicode/utf8'],
+  jsonStringify: ['encoding/json', 'bytes', 'io', 'strings', 'unsafe', 'reflect', 'math', 'fmt', 'sort', 'strconv', 'time', 'sync', 'sync/atomic', 'unicode/utf8'],
   jsonTyped: ['reflect', 'strings', 'strconv', 'sync', 'unsafe', 'unicode/utf8'],
   objectAssign: ['reflect', 'unsafe'],
   objectAssignTo: ['reflect', 'unsafe', 'sort', 'fmt', 'strings'],
@@ -34292,7 +34552,7 @@ const helperPackages: Record<string, string[]> = {
   isArray: ['reflect'],
   iterators: ['iter'],
   weakRefs: ['weak', 'runtime', 'sync'],
-  builtins: ['math', 'strconv', 'strings', 'math/big', 'unicode'],
+  builtins: ['math', 'strconv', 'strings', 'math/big', 'unicode', 'unicode/utf8'],
   date: ['time', 'math', 'regexp', 'strings', 'strconv', 'fmt'],
   dynamic: ['math', 'math/big', 'strings', 'fmt', 'sort', 'reflect', 'strconv', 'regexp', 'unsafe', 'time', 'sync', 'sync/atomic', 'weak', 'runtime'],
   classes: ['reflect'],
@@ -34304,7 +34564,7 @@ const helperPackages: Record<string, string[]> = {
   regexReplaceFunc: ['regexp', 'strings', 'strconv', 'unicode/utf8'],
   replaceAny: ['regexp'],
   jsSpace: [],
-  jsCase: ['strings', 'unicode'],
+  jsCase: ['strings', 'unicode', 'unsafe'],
   regexObject: ['regexp', 'reflect'],
   pathToFileURL: ['net/url', 'path/filepath', 'strings'],
   osPlatform: ['runtime'],
@@ -34335,11 +34595,12 @@ const helperPackages: Record<string, string[]> = {
   decorators: [],
   jsx: ['strings', 'html', 'reflect', 'strconv', 'fmt'],
   objectIntegrity: ['sync', 'reflect'],
-  structuredClone: ['reflect', 'unsafe'],
+  structuredClone: ['reflect', 'unsafe', 'sync'],
   structuredCloneTransfer: ['reflect'],
   globalThis: [],
   getenv: ['os'],
   strAppend: ['sync', 'unsafe'],
+  strAcc: ['strconv', 'unsafe'],
 };
 
 // Go helper sources emitted (once) into the main output file when used.
@@ -35299,6 +35560,35 @@ func tnCollationUnits(s string, numeric bool, ignorePunctuation bool) []tnCollat
 	return units
 }
 
+// The next unit of s from byte i (non-numeric collation): its class (0 at the
+// end), its primary key (a digit compares as itself) and the next byte
+func tnCollationNext(s string, i int, ignorePunctuation bool) (int, rune, int) {
+	for i < len(s) {
+		r, size := rune(s[i]), 1
+		if r >= 0x80 {
+			r, size = utf8.DecodeRuneInString(s[i:])
+		}
+		i += size
+		base := r
+		if r >= 0xc0 && r <= 0x17f {
+			if b := tnLatinBase[r-0xc0]; b != '.' {
+				base = rune(b)
+			}
+		}
+		switch {
+		case unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
+			if ignorePunctuation {
+				continue
+			}
+			return 1, unicode.ToLower(base), i
+		case unicode.IsDigit(r):
+			return 2, r, i
+		}
+		return 3, unicode.ToLower(base), i
+	}
+	return 0, 0, i
+}
+
 func tnCollationSign(n int) float64 {
 	if n < 0 {
 		return -1
@@ -35322,6 +35612,28 @@ func TnLocaleCompare(a string, b string, options interface{}) float64 {
 		}
 		numeric = TnTruthy(TnGetValue(options, "numeric"))
 		ignorePunctuation = TnTruthy(TnGetValue(options, "ignorePunctuation"))
+	}
+	// (the primary level, read off both strings as they go: most pairs differ
+	// there, and then no units are built)
+	if !numeric {
+		i, j := 0, 0
+		for {
+			ca, ka, ni := tnCollationNext(a, i, ignorePunctuation)
+			cb, kb, nj := tnCollationNext(b, j, ignorePunctuation)
+			if ca == 0 || cb == 0 {
+				if ca != cb {
+					return tnCollationSign(ca - cb)
+				}
+				break
+			}
+			if ca != cb {
+				return tnCollationSign(ca - cb)
+			}
+			if ka != kb {
+				return tnCollationSign(int(ka) - int(kb))
+			}
+			i, j = ni, nj
+		}
 	}
 	ua := tnCollationUnits(a, numeric, ignorePunctuation)
 	ub := tnCollationUnits(b, numeric, ignorePunctuation)
@@ -36338,6 +36650,9 @@ func tnHitSetFloat(obj interface{}, val float64, ic *tnPIC) bool {
 func tnHitLen(obj interface{}, ic *tnPIC) (float64, bool) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 		if s := ic.s0.Load(); s != nil && m.shape == s.shape && s.mask != 0 {
+			if m.isASCII&s.mask != 0 && m.isNum&s.mask == 0 {
+				return m.nums[s.idx], true
+			}
 			v := m.vals[s.idx]
 			if t, ok := v.(string); ok {
 				if m.isASCII&s.mask != 0 {
@@ -36506,6 +36821,10 @@ func tnHitObjFieldsAny(obj interface{}, sh *tnShape, idx uint16, mask uint32) (i
 
 func tnHitObjFieldsLen(obj interface{}, sh *tnShape, idx uint16, mask uint32) (float64, bool) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh && mask != 0 {
+		// (a short ASCII string's length is kept in nums)
+		if m.isASCII&mask != 0 && m.isNum&mask == 0 {
+			return m.nums[idx], true
+		}
 		if t, ok := m.vals[idx].(string); ok {
 			if m.isASCII&mask != 0 {
 				return float64(len(t)), true
@@ -39960,6 +40279,10 @@ func TnNumStr(f float64) string {
 	if f == math.Trunc(f) && f < 9007199254740992 && f > -9007199254740992 && (f != 0 || !math.Signbit(f)) {
 		return strconv.FormatInt(int64(f), 10)
 	}
+	if f == 0 {
+		// (-0 prints as 0)
+		return "0"
+	}
 	switch {
 	case math.IsNaN(f):
 		return "NaN"
@@ -39977,6 +40300,74 @@ func TnNumStr(f float64) string {
 		s = s[:n-2] + s[n-1:]
 	}
 	return s
+}
+
+// arr.sort(cmp): a stable merge sort (runs of 16 by insertion, then merged
+// through a buffer), taking b before a only when cmp(a, b) > 0 — NaN and
+// equal keep the order, as JS does
+func TnStableSort[T any](s []T, cmp func(a, b T) float64) {
+	n := len(s)
+	if n < 2 {
+		return
+	}
+	const run = 16
+	for lo := 0; lo < n; lo += run {
+		r := s[lo:min(lo+run, n)]
+		for i := 1; i < len(r); i++ {
+			v := r[i]
+			j := i
+			for j > 0 && cmp(r[j-1], v) > 0 {
+				r[j] = r[j-1]
+				j--
+			}
+			r[j] = v
+		}
+	}
+	if n <= run {
+		return
+	}
+	src, dst := s, make([]T, n)
+	for width := run; width < n; width *= 2 {
+		for lo := 0; lo < n; lo += 2 * width {
+			mid := min(lo+width, n)
+			hi := min(lo+2*width, n)
+			if mid >= hi || !(cmp(src[mid-1], src[mid]) > 0) {
+				copy(dst[lo:hi], src[lo:hi])
+				continue
+			}
+			i, j, k := lo, mid, lo
+			for i < mid && j < hi {
+				if cmp(src[i], src[j]) > 0 {
+					dst[k] = src[j]
+					j++
+				} else {
+					dst[k] = src[i]
+					i++
+				}
+				k++
+			}
+			k += copy(dst[k:], src[i:mid])
+			copy(dst[k:], src[j:hi])
+		}
+		src, dst = dst, src
+	}
+	if &src[0] != &s[0] {
+		copy(s, src)
+	}
+}
+
+// b with TnNumStr(f) appended (a template's number, formatted in place)
+func tnAppendNum(b []byte, f float64) []byte {
+	if f == math.Trunc(f) && f < 9007199254740992 && f > -9007199254740992 && (f != 0 || !math.Signbit(f)) {
+		return strconv.AppendInt(b, int64(f), 10)
+	}
+	if f == 0 {
+		return append(b, '0')
+	}
+	if a := math.Abs(f); a >= 1e-6 && a < 1e21 {
+		return strconv.AppendFloat(b, f, 'f', -1, 64)
+	}
+	return append(b, TnNumStr(f)...)
 }
 
 // Number(x) like JS: "" → 0, invalid → NaN, booleans → 0/1
@@ -40281,17 +40672,45 @@ func TnFromEntries(entries interface{}) interface{} {
 	if m, ok := entries.(interface{ Entries() [][]interface{} }); ok {
 		entries = m.Entries()
 	}
-	list := reflect.ValueOf(entries)
-	if list.Kind() == reflect.Pointer && !list.IsNil() {
-		list = list.Elem()
+	// ([key, value] tuples: no reflection)
+	var pairs [][]interface{}
+	switch l := entries.(type) {
+	case [][]interface{}:
+		pairs = l
+	case *[][]interface{}:
+		if l != nil {
+			pairs = *l
+		}
+	default:
+		list := reflect.ValueOf(entries)
+		if list.Kind() == reflect.Pointer && !list.IsNil() {
+			list = list.Elem()
+		}
+		for i := 0; i < list.Len(); i++ {
+			pair := reflect.ValueOf(list.Index(i).Interface())
+			if pair.Kind() == reflect.Slice && pair.Len() >= 2 {
+				result.Set(tnFromEntriesKey(pair.Index(0).Interface()), pair.Index(1).Interface())
+			}
+		}
+		return result
 	}
-	for i := 0; i < list.Len(); i++ {
-		pair := reflect.ValueOf(list.Index(i).Interface())
-		if pair.Kind() == reflect.Slice && pair.Len() >= 2 {
-			result.Set(fmt.Sprint(pair.Index(0).Interface()), pair.Index(1).Interface())
+	for _, pair := range pairs {
+		if len(pair) >= 2 {
+			result.Set(tnFromEntriesKey(pair[0]), pair[1])
 		}
 	}
 	return result
+}
+
+// An entry's key as a property key
+func tnFromEntriesKey(k interface{}) string {
+	switch t := k.(type) {
+	case string:
+		return t
+	case float64:
+		return TnNumStr(t)
+	}
+	return fmt.Sprint(k)
 }
 
 func TnHas(obj interface{}, key interface{}) bool {
@@ -43218,6 +43637,10 @@ func (c *tnStrIdx) slice(p *byte, n int) *tnStrIdx {
 
 // The number of code points
 func tnStrCount(s string) int {
+	// (a short ASCII string — a match, a token —: scanning it beats a cache probe)
+	if len(s) < 64 && tnStrIsASCII(s) {
+		return len(s)
+	}
 	p := unsafe.StringData(s)
 	if c := tnStrIdxLast.Load(); c != nil && c.p == p && c.n == len(s) {
 		if c.ascii {
@@ -43236,9 +43659,6 @@ func tnStrCount(s string) int {
 		// Short uncached string (e.g. one-off s.slice(2, 9).length): count
 		// directly without allocating a tnStrIdx or []int offsets slice
 		if len(s) < 64 {
-			if tnStrIsASCII(s) {
-				return len(s)
-			}
 			return utf8.RuneCountInString(s)
 		}
 	}
@@ -43361,6 +43781,15 @@ func TnCharCodeAt(s string, i float64) float64 {
 	n := tnStrPos(i)
 	if i < 0 {
 		return math.NaN()
+	}
+	// (a short ASCII prefix: byte n is UTF-16 unit n, no index needed)
+	if n < 32 && n < len(s) {
+		j := 0
+		for ; j <= n && s[j] < 0x80; j++ {
+		}
+		if j > n {
+			return float64(s[n])
+		}
 	}
 	p := unsafe.StringData(s)
 	c := tnStrIdxLast.Load()
@@ -43497,6 +43926,20 @@ func TnStrPad(s string, length float64, pad string, atStart bool) string {
 	missing := tnStrPos(length) - tnStrCount(s)
 	if missing <= 0 || pad == "" {
 		return s
+	}
+	if len(pad) == 1 && pad[0] < 0x80 {
+		b := make([]byte, missing+len(s))
+		at := 0
+		if atStart {
+			copy(b[missing:], s)
+		} else {
+			copy(b, s)
+			at = len(s)
+		}
+		for k := at; k < at+missing; k++ {
+			b[k] = pad[0]
+		}
+		return unsafe.String(unsafe.SliceData(b), len(b))
 	}
 	unit := tnStrCount(pad)
 	fill := strings.Repeat(pad, missing/unit+1)
@@ -43958,8 +44401,88 @@ func (d *tnJTDecoder) value(p *tnJTPlan, at unsafe.Pointer) bool {
 	return false
 }
 
+// [a, b, …], each element read by elem
+func (d *tnJTDecoder) items(elem func() bool) bool {
+	if d.s[d.i] != '[' {
+		return false
+	}
+	d.i++
+	d.ws()
+	if d.i < len(d.s) && d.s[d.i] == ']' {
+		d.i++
+		return true
+	}
+	for {
+		if !elem() {
+			return false
+		}
+		d.ws()
+		if d.i >= len(d.s) {
+			return false
+		}
+		if d.s[d.i] == ',' {
+			d.i++
+			continue
+		}
+		if d.s[d.i] != ']' {
+			return false
+		}
+		d.i++
+		return true
+	}
+}
+
 // A JSON array into the slice sv (settable)
 func (d *tnJTDecoder) slice(p *tnJTPlan, sv reflect.Value) bool {
+	// (strings, numbers and objects: a plain Go slice, no reflection per element)
+	switch p.elem.kind {
+	case tnJTString:
+		out := make([]string, 0, 4)
+		if !d.items(func() bool {
+			var e string
+			if !d.value(p.elem, unsafe.Pointer(&e)) {
+				return false
+			}
+			out = append(out, e)
+			return true
+		}) {
+			return false
+		}
+		sv.Set(reflect.ValueOf(out).Convert(p.t))
+		return true
+	case tnJTFloat:
+		out := make([]float64, 0, 4)
+		if !d.items(func() bool {
+			var e float64
+			if !d.value(p.elem, unsafe.Pointer(&e)) {
+				return false
+			}
+			out = append(out, e)
+			return true
+		}) {
+			return false
+		}
+		sv.Set(reflect.ValueOf(out).Convert(p.t))
+		return true
+	case tnJTPtrStruct:
+		ptrs := make([]unsafe.Pointer, 0, 8)
+		if !d.items(func() bool {
+			var e unsafe.Pointer
+			if !d.value(p.elem, unsafe.Pointer(&e)) {
+				return false
+			}
+			ptrs = append(ptrs, e)
+			return true
+		}) {
+			return false
+		}
+		items := reflect.MakeSlice(p.t, len(ptrs), len(ptrs))
+		if len(ptrs) > 0 {
+			copy(unsafe.Slice((*unsafe.Pointer)(items.UnsafePointer()), len(ptrs)), ptrs)
+		}
+		sv.Set(items)
+		return true
+	}
 	if d.s[d.i] != '[' {
 		return false
 	}
@@ -44260,6 +44783,9 @@ func tnJSONAppendNum(buf []byte, f float64) []byte {
 	}
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return append(buf, "null"...)
+	}
+	if a := math.Abs(f); a >= 1e-6 && a < 1e21 {
+		return strconv.AppendFloat(buf, f, 'f', -1, 64)
 	}
 	return append(buf, TnNumStr(f)...)
 }
@@ -44801,6 +45327,7 @@ type tnJSONField struct {
 	key    string
 	kind   uint8
 	null   bool // (T | null: nil is null, not undefined)
+	sub    atomic.Pointer[tnJSONStructPlan] // (kind 6: the object's plan, once looked up)
 }
 
 type tnJSONStructPlan struct {
@@ -44856,7 +45383,15 @@ func tnJSONGetPlan(t reflect.Type) *tnJSONStructPlan {
 				kind = 2
 			case reflect.TypeOf(false):
 				kind = 3
+			case reflect.TypeOf([]string(nil)):
+				kind = 4
+			case reflect.TypeOf([]float64(nil)):
+				kind = 5
 			default:
+				// (an object field: written in place too, see fastStructPtr)
+				if f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct && f.Type.String() != "*big.Int" {
+					kind = 6
+				}
 				cycleFree = false
 			}
 			fields = append(fields, tnJSONField{offset: base + f.Offset, typ: f.Type, name: name, key: string(key), kind: kind, null: f.Tag.Get("tn") == "null"})
@@ -44898,13 +45433,14 @@ func (w *tnJSONWriter) fastStructPtr(base unsafe.Pointer, plan *tnJSONStructPlan
 		elem := reflect.NewAt(plan.typ, base).Elem()
 		return w.object(depth, func(emit func(string, interface{})) { w.structFields(elem, emit) })
 	}
+	// (left again at the end, not deferred: a throw abandons the writer anyway)
 	if !plan.cycleFree {
 		w.enter(uintptr(base))
-		defer w.leave()
 	}
 	w.buf = append(w.buf, '{')
 	wrote := false
-	for _, f := range plan.fields {
+	for fi := range plan.fields {
+		f := &plan.fields[fi]
 		mark := len(w.buf)
 		if wrote {
 			w.buf = append(w.buf, ',')
@@ -44926,7 +45462,52 @@ func (w *tnJSONWriter) fastStructPtr(base unsafe.Pointer, plan *tnJSONStructPlan
 			} else {
 				w.buf = append(w.buf, "false"...)
 			}
+		case 4, 5:
+			if *(*unsafe.Pointer)(p) == nil {
+				goto slow
+			}
+			w.buf = append(w.buf, '[')
+			if f.kind == 4 {
+				for i, e := range *(*[]string)(p) {
+					if i > 0 {
+						w.buf = append(w.buf, ',')
+					}
+					w.newline(depth + 2)
+					w.buf = tnJSONAppendQuote(w.buf, e)
+				}
+			} else {
+				for i, e := range *(*[]float64)(p) {
+					if i > 0 {
+						w.buf = append(w.buf, ',')
+					}
+					w.newline(depth + 2)
+					w.buf = tnJSONAppendNum(w.buf, e)
+				}
+			}
+			if len(w.buf) > 0 && w.buf[len(w.buf)-1] != '[' {
+				w.newline(depth + 1)
+			}
+			w.buf = append(w.buf, ']')
+		case 6:
+			if sp := *(*unsafe.Pointer)(p); sp != nil && tnExpandoTypes.slots.Load() == nil {
+				sub := f.sub.Load()
+				if sub == nil {
+					sub = tnJSONGetPlan(f.typ.Elem())
+					f.sub.Store(sub)
+				}
+				if !sub.hasCustom {
+					w.fastStructPtr(sp, sub, depth+1)
+					break
+				}
+			}
+			goto slow
 		default:
+			goto slow
+		}
+		wrote = true
+		continue
+	slow:
+		{
 			// (an unset field — a nil pointer or any — is undefined: no key, as in JS)
 			fv := reflect.NewAt(f.typ, p).Elem()
 			if (fv.Kind() == reflect.Pointer || fv.Kind() == reflect.Interface) && fv.IsNil() {
@@ -44949,6 +45530,9 @@ func (w *tnJSONWriter) fastStructPtr(base unsafe.Pointer, plan *tnJSONStructPlan
 		w.newline(depth)
 	}
 	w.buf = append(w.buf, '}')
+	if !plan.cycleFree {
+		w.leave()
+	}
 	return true
 }
 
@@ -44998,34 +45582,59 @@ func tnFastJSONWS(s string, i int) int {
 	return i
 }
 
+// The one-character ASCII strings, boxed as interface{} values once
+var tnASCIICharBoxes = func() (b [128]interface{}) {
+	for c := range b {
+		b[c] = string(rune(c))
+	}
+	return
+}()
+
 func tnFastJSONString(s string, i int) (string, int, bool) {
 	if i >= len(s) || s[i] != '"' {
 		return "", 0, false
 	}
 	i++
 	start := i
+	// (UTF-8 text is taken as it is when valid; anything else — invalid bytes,
+	// \\u escapes — leaves the whole document to the full parser)
+	ascii := true
 	for i < len(s) {
 		c := s[i]
 		if c == '"' {
-			return s[start:i], i + 1, true
+			out := s[start:i]
+			if !ascii && !utf8.ValidString(out) {
+				return "", 0, false
+			}
+			return out, i + 1, true
 		}
-		if c == '\\\\' || c < 0x20 || c >= 0x80 {
+		if c == '\\\\' || c < 0x20 {
 			break
+		}
+		if c >= 0x80 {
+			ascii = false
 		}
 		i++
 	}
 	if i >= len(s) || s[i] < 0x20 {
 		return "", 0, false
 	}
-	buf := make([]byte, 0, (len(s)-start)+8)
+	// (sized for this string: the rest of the document may be megabytes)
+	buf := make([]byte, 0, (i-start)+16)
 	buf = append(buf, s[start:i]...)
 	for i < len(s) {
 		c := s[i]
 		if c == '"' {
+			if !ascii && !utf8.Valid(buf) {
+				return "", 0, false
+			}
 			return string(buf), i + 1, true
 		}
-		if c < 0x20 || c >= 0x80 {
+		if c < 0x20 {
 			return "", 0, false
+		}
+		if c >= 0x80 {
+			ascii = false
 		}
 		if c != '\\\\' {
 			buf = append(buf, c)
@@ -45304,7 +45913,12 @@ func tnFastJSONValueH(s string, i int, depth int, hints *[4]*tnShape) (interface
 			}
 		}
 	case '"':
-		return tnFastJSONString(s, i)
+		str, next, ok := tnFastJSONString(s, i)
+		// (a one-character ASCII string — a tag, a flag —: boxed once for all)
+		if len(str) == 1 && str[0] < 0x80 {
+			return tnASCIICharBoxes[str[0]], next, ok
+		}
+		return str, next, ok
 	case 't':
 		if i+4 <= len(s) && s[i:i+4] == "true" {
 			return true, i + 4, true
@@ -45730,7 +46344,14 @@ type tnJSMapEntry[K comparable, V any] struct {
 
 type tnJSMapData[K comparable, V any] struct {
 	pos      map[K]int32
-	buckets  []int32 // open-addressed table: 0=empty, -1=tombstone, >0=entryIdx+1 (noscan!)
+	// open-addressed table (linear probing, no tombstones: deletes shift the
+	// run back): 0=empty, else hash<<32 | entryIdx+1 (noscan!). The hash's low
+	// 32 bits pick the home slot and skip other keys without loading them
+	buckets  []uint64
+	// the entries' hashes (tnJSHash's low bits) for string keys, which cost a
+	// pass over their bytes to hash and a compare to tell apart: other keys
+	// hash in a few instructions (nil for them; noscan)
+	hashes   []uint32
 	mask     uint32
 	used     int
 	keyKind  uint8 // 0=fallback pos map, 1=string, 2=float64, 3=pointer
@@ -45789,16 +46410,18 @@ func (j *tnJSMapData[K, V]) rehash(newCap int) {
 	if newCap < 16 {
 		newCap = 16
 	}
-	b := make([]int32, newCap)
+	b := make([]uint64, newCap)
 	mask := uint32(newCap - 1)
 	kind := j.keyKind
 	entries := j.entries
+	_ = kind
 	for idx := j.head; idx >= 0; idx = entries[idx].next {
-		slot := uint32(tnJSHash(entries[idx].key, kind)) & mask
+		h := j.hashOf(idx)
+		slot := h & mask
 		for b[slot] != 0 {
 			slot = (slot + 1) & mask
 		}
-		b[slot] = idx + 1
+		b[slot] = uint64(h)<<32 | uint64(uint32(idx+1))
 	}
 	j.buckets = b
 	j.mask = mask
@@ -45812,17 +46435,77 @@ func (j *tnJSMapData[K, V]) lookupFast(k K) int32 {
 	b := j.buckets
 	mask := j.mask
 	entries := j.entries
-	slot := uint32(tnJSHash(k, j.keyKind)) & mask
+	h := uint32(tnJSHash(k, j.keyKind))
+	slot := h & mask
 	for {
 		v := b[slot]
 		if v == 0 {
 			return -1
 		}
-		if v > 0 && entries[v-1].key == k {
-			return v - 1
+		if uint32(v>>32) == h {
+			if idx := int32(uint32(v)) - 1; entries[idx].key == k {
+				return idx
+			}
 		}
 		slot = (slot + 1) & mask
 	}
+}
+
+// The hash of entry idx: kept for string keys, computed for others
+func (j *tnJSMapData[K, V]) hashOf(idx int32) uint32 {
+	if j.hashes != nil {
+		return j.hashes[idx]
+	}
+	return uint32(tnJSHash(j.entries[idx].key, j.keyKind))
+}
+
+// lookupFast with k's hash already known (an entry of a table keyed the same way)
+func (j *tnJSMapData[K, V]) lookupH(k K, h uint32, kind uint8) int32 {
+	if kind != j.keyKind {
+		return j.lookupFast(k)
+	}
+	if len(j.buckets) == 0 {
+		return -1
+	}
+	b := j.buckets
+	mask := j.mask
+	entries := j.entries
+	for slot := h & mask; ; slot = (slot + 1) & mask {
+		v := b[slot]
+		if v == 0 {
+			return -1
+		}
+		if uint32(v>>32) == h {
+			if idx := int32(uint32(v)) - 1; entries[idx].key == k {
+				return idx
+			}
+		}
+	}
+}
+
+// Empties slot i of the table, moving later entries of its run back so that
+// every key stays reachable from its home slot without tombstones
+func (j *tnJSMapData[K, V]) unslot(i uint32) {
+	b := j.buckets
+	mask := j.mask
+	for k := (i + 1) & mask; ; k = (k + 1) & mask {
+		v := b[k]
+		if v == 0 {
+			break
+		}
+		home := uint32(v>>32) & mask
+		// (the entry stays when its home lies cyclically in (i, k])
+		if i < k {
+			if home > i && home <= k {
+				continue
+			}
+		} else if home > i || home <= k {
+			continue
+		}
+		b[i] = v
+		i = k
+	}
+	b[i] = 0
 }
 
 type TnMap[K comparable, V any] struct {
@@ -45986,6 +46669,26 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 }
 
 // Appends a new key (keeping pos / dead in step when a delete made them)
+// m[k] = (m[k] ?? 0) + x on a record of numbers: one map probe (an absent
+// key reads as 0 and is added to the key order)
+func TnMapAddFloat[K comparable](m *TnMap[K, float64], k K, x float64) {
+	if m.values != nil && m.js == nil && m.lazySet == 0 && m.keyMode == 1 && !m.view && (m.extra == nil || m.extra.accessors == nil) {
+		n := len(m.values)
+		m.values[k] += x
+		if len(m.values) != n {
+			m.pushKey(k)
+			if m.jsKind == 0 && !m.indexKeys {
+				if _, isIndex := tnIndexKey(any(k)); isIndex {
+					m.indexKeys = true
+				}
+			}
+		}
+		return
+	}
+	v, _ := m.Lookup(k)
+	m.Set(k, v+x)
+}
+
 func (m *TnMap[K, V]) pushKey(k K) {
 	m.listKeys()
 	m.keys = append(m.keys, k)
@@ -46180,6 +46883,9 @@ func TnJSCollection[K comparable, V any](m *TnMap[K, V], kind uint8) *TnMap[K, V
 		for _, k := range old {
 			v, _ := m.read(k)
 			idx := int32(len(j.entries))
+			if keyKind == 1 {
+				j.hashes = append(j.hashes, uint32(tnJSHash(k, keyKind)))
+			}
 			j.entries = append(j.entries, tnJSMapEntry[K, V]{key: k, val: v, prev: j.tail, next: -1})
 			if j.tail >= 0 {
 				j.entries[j.tail].next = idx
@@ -46289,11 +46995,11 @@ func (m *TnMap[K, V]) TnFill(entries [][]interface{}, convert func(interface{}, 
 func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 	if j := m.js; j != nil {
 		if j.keyKind != 0 {
-			if len(j.buckets) == 0 || (j.used+1)*10 >= len(j.buckets)*7 {
+			if len(j.buckets) == 0 || (j.size+1)*10 >= len(j.buckets)*7 {
 				newCap := len(j.buckets)
 				if newCap == 0 {
 					newCap = 16
-				} else if j.size*2 >= newCap {
+				} else {
 					newCap <<= 1
 				}
 				j.rehash(newCap)
@@ -46301,22 +47007,20 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 			b := j.buckets
 			mask := j.mask
 			entries := j.entries
-			slot := uint32(tnJSHash(k, j.keyKind)) & mask
-			firstTomb := -1
+			h := uint32(tnJSHash(k, j.keyKind))
+			slot := h & mask
 			for {
 				val := b[slot]
 				if val == 0 {
 					break
 				}
-				if val > 0 {
-					if entries[val-1].key == k {
+				if at := int32(uint32(val)) - 1; uint32(val>>32) == h {
+					if entries[at].key == k {
 						if m.jsKind != 2 {
-							entries[val-1].val = v
+							entries[at].val = v
 						}
 						return m
 					}
-				} else if firstTomb < 0 {
-					firstTomb = int(slot)
 				}
 				slot = (slot + 1) & mask
 			}
@@ -46327,6 +47031,12 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 			} else {
 				idx = int32(len(j.entries))
 				j.entries = append(j.entries, tnJSMapEntry[K, V]{})
+				if j.keyKind == 1 {
+					j.hashes = append(j.hashes, 0)
+				}
+			}
+			if j.keyKind == 1 {
+				j.hashes[idx] = h
 			}
 			e := &j.entries[idx]
 			e.key = k
@@ -46339,12 +47049,8 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 				j.head = idx
 			}
 			j.tail = idx
-			if firstTomb >= 0 {
-				j.buckets[firstTomb] = idx + 1
-			} else {
-				j.buckets[slot] = idx + 1
-				j.used++
-			}
+			b[slot] = uint64(h)<<32 | uint64(uint32(idx+1))
+			j.used++
 			j.size++
 			return m
 		}
@@ -46596,18 +47302,22 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 			b := j.buckets
 			mask := j.mask
 			entries := j.entries
-			slot := uint32(tnJSHash(k, j.keyKind)) & mask
+			h := uint32(tnJSHash(k, j.keyKind))
+			slot := h & mask
 			found := false
 			for {
 				val := b[slot]
 				if val == 0 {
 					return false
 				}
-				if val > 0 && entries[val-1].key == k {
-					idx = val - 1
-					b[slot] = -1
-					found = true
-					break
+				if at := int32(uint32(val)) - 1; uint32(val>>32) == h {
+					if entries[at].key == k {
+						idx = at
+						j.unslot(slot)
+						j.used--
+						found = true
+						break
+					}
 				}
 				slot = (slot + 1) & mask
 			}
@@ -46841,7 +47551,7 @@ func (m *TnMap[K, V]) Union(o *TnMap[K, V]) *TnMap[K, V] {
 			if mj := m.js; mj != nil && mj.keyKind != 0 {
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
-					if mj.lookupFast(k) < 0 {
+					if mj.lookupH(k, oj.hashOf(idx), oj.keyKind) < 0 {
 						r.keys = append(r.keys, k)
 					}
 				}
@@ -46946,7 +47656,7 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
-					if oj.lookupFast(k) >= 0 {
+					if oj.lookupH(k, mj.hashOf(idx), mj.keyKind) >= 0 {
 						r.keys = append(r.keys, k)
 					}
 				}
@@ -47042,7 +47752,7 @@ func (m *TnMap[K, V]) Difference(o *TnMap[K, V]) *TnMap[K, V] {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
-					if oj.lookupFast(k) < 0 {
+					if oj.lookupH(k, mj.hashOf(idx), mj.keyKind) < 0 {
 						r.keys = append(r.keys, k)
 					}
 				}
@@ -47134,7 +47844,7 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
-					if oj.lookupFast(k) < 0 {
+					if oj.lookupH(k, mj.hashOf(idx), mj.keyKind) < 0 {
 						r.keys = append(r.keys, k)
 					}
 				}
@@ -47196,7 +47906,7 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 			if mj := m.js; mj != nil && mj.keyKind != 0 {
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
-					if mj.lookupFast(k) < 0 {
+					if mj.lookupH(k, oj.hashOf(idx), oj.keyKind) < 0 {
 						r.keys = append(r.keys, k)
 					}
 				}
@@ -47363,6 +48073,7 @@ func (m *TnMap[K, V]) Clear() {
 	if j := m.js; j != nil {
 		j.pos = nil
 		j.buckets = nil
+		j.hashes = nil
 		j.mask = 0
 		j.used = 0
 		j.entries = nil
@@ -48966,9 +49677,39 @@ func tnIsASCII(s string) bool {
 	return true
 }
 
+// (ASCII in one pass: s itself when nothing changes, else one copy)
+func tnASCIICase(s string, lo, hi byte) (string, bool) {
+	i := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return "", false
+		}
+		if c >= lo && c <= hi {
+			break
+		}
+	}
+	if i == len(s) {
+		return s, true
+	}
+	b := make([]byte, len(s))
+	copy(b, s[:i])
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return "", false
+		}
+		if c >= lo && c <= hi {
+			c ^= 0x20
+		}
+		b[i] = c
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b)), true
+}
+
 func TnToUpperJS(s string) string {
-	if tnIsASCII(s) {
-		return strings.ToUpper(s)
+	if r, ok := tnASCIICase(s, 'a', 'z'); ok {
+		return r
 	}
 	var b strings.Builder
 	for _, r := range s {
@@ -48986,8 +49727,8 @@ func tnCased(r rune) bool {
 }
 
 func TnToLowerJS(s string) string {
-	if tnIsASCII(s) {
-		return strings.ToLower(s)
+	if r, ok := tnASCIICase(s, 'A', 'Z'); ok {
+		return r
 	}
 	runes := []rune(s)
 	var b strings.Builder
@@ -50820,6 +51561,50 @@ func tnCloneTransferable(t tnTransferable) interface{} {
 	return moved
 }
 
+// How a struct type clones: deep lists the fields holding references (the
+// others are copied with the struct)
+type tnClonePlan struct {
+	deep []int
+}
+
+var tnClonePlans sync.Map
+
+func tnClonePlanOf(t reflect.Type) *tnClonePlan {
+	if p, ok := tnClonePlans.Load(t); ok {
+		return p.(*tnClonePlan)
+	}
+	p := &tnClonePlan{}
+	for i := 0; i < t.NumField(); i++ {
+		if !tnCloneFlat(t.Field(i).Type) {
+			p.deep = append(p.deep, i)
+		}
+	}
+	tnClonePlans.Store(t, p)
+	return p
+}
+
+// Whether a value of type t is copied as it is: no pointers, slices, maps or
+// interfaces in it (a Date shares its location, as tnCloneValue does)
+func tnCloneFlat(t reflect.Type) bool {
+	switch k := t.Kind(); {
+	case k >= reflect.Bool && k <= reflect.Complex128, k == reflect.String:
+		return true
+	case k == reflect.Array:
+		return tnCloneFlat(t.Elem())
+	case k == reflect.Struct:
+		if t.PkgPath() == "time" && t.Name() == "Time" {
+			return true
+		}
+		for i := 0; i < t.NumField(); i++ {
+			if !tnCloneFlat(t.Field(i).Type) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func tnCloneValue(v reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Pointer:
@@ -50847,8 +51632,11 @@ func tnCloneValue(v reflect.Value) reflect.Value {
 			tmp.Set(v)
 			v = tmp
 		}
+		// (the whole struct copied at once, then the fields holding references cloned)
+		plan := tnClonePlanOf(v.Type())
 		c := reflect.New(v.Type()).Elem()
-		for i := 0; i < v.NumField(); i++ {
+		reflect.NewAt(v.Type(), unsafe.Pointer(c.UnsafeAddr())).Elem().Set(reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem())
+		for _, i := range plan.deep {
 			// unexported fields are read and written through their addresses
 			src := reflect.NewAt(v.Field(i).Type(), unsafe.Pointer(v.Field(i).UnsafeAddr())).Elem()
 			dst := reflect.NewAt(c.Field(i).Type(), unsafe.Pointer(c.Field(i).UnsafeAddr())).Elem()
@@ -50860,8 +51648,7 @@ func tnCloneValue(v reflect.Value) reflect.Value {
 			return v
 		}
 		c := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-		ek := v.Type().Elem().Kind()
-		if (ek >= reflect.Bool && ek <= reflect.Complex128) || ek == reflect.String {
+		if tnCloneFlat(v.Type().Elem()) {
 			reflect.Copy(c, v)
 			return c
 		}
@@ -52178,11 +52965,12 @@ func TnAwaitAll[T any](chs []chan T) []T {
 // (sorted: a Go map keeps none), listed only when something first needs them
 // (a record read by key never does). Anything else converts as TnAsPtr does.
 func TnRecordOf(v interface{}) *TnMap[string, interface{}] {
-	if m, ok := v.(map[string]interface{}); ok && m != nil {
-		return &TnMap[string, interface{}]{values: m, keyMode: 1, view: true}
-	}
+	// (the common case first: an object already is one)
 	if m, ok := v.(*TnMap[string, interface{}]); ok {
 		return m
+	}
+	if m, ok := v.(map[string]interface{}); ok && m != nil {
+		return &TnMap[string, interface{}]{values: m, keyMode: 1, view: true}
 	}
 	if v != nil {
 		rv := reflect.ValueOf(v)
@@ -52207,6 +52995,16 @@ func TnRecordOf(v interface{}) *TnMap[string, interface{}] {
 	}
 	return TnAsPtr[TnMap[string, interface{}]](v)
 }`,
+  strAcc: `// A string accumulator (let out = ''; … out += s in a loop): its bytes,
+// appended in place. String() shares them: later appends write past the
+// used part, so no string it returned ever changes
+type tnStrAcc struct{ b []byte }
+
+func (a *tnStrAcc) WriteString(s string) { a.b = append(a.b, s...) }
+
+func (a *tnStrAcc) AppendInt(i int64) { a.b = strconv.AppendInt(a.b, i, 10) }
+
+func (a *tnStrAcc) String() string { return unsafe.String(unsafe.SliceData(a.b), len(a.b)) }`,
   strAppend: `// s += part on a string field or variable. Go copies all of s on each +=,
 // so a string built by many appends (an output buffer) costs time quadratic
 // in its length, where JS engines append in place. A long string made here
@@ -52592,27 +53390,31 @@ function visitNodeCall(node: AstNode): string | undefined {
       const le = leArg === 'true';
       const endian = le ? 'binary.LittleEndian' : 'binary.BigEndian';
       const o = call.args[0];
+      // (an exact integer offset or int32 value: used as one, no float round trip)
+      const oInt = int64SafeExpr(node.arguments[0]);
+      const at = oInt ? `uint(${oInt.code})` : `uint(int(${o}))`;
+      const vInt = isSet && (m === 'setInt32' || m === 'setUint32') ? int64SafeExpr(node.arguments[1]) : undefined;
       importedPackages.add('encoding/binary');
       if (m === 'getInt32') {
-        return `func() float64 { if __s := uint(int(${o})); __s < ${h.lim4Var} { return float64(int32(${endian}.Uint32(${h.bufVar}[__s:]))) }; return ${call.recv}.getInt32Slow(${o}, ${le}) }()`;
+        return `func() float64 { if __s := ${at}; __s < ${h.lim4Var} { return float64(int32(${endian}.Uint32(${h.bufVar}[__s:]))) }; return ${call.recv}.getInt32Slow(${o}, ${le}) }()`;
       }
       if (m === 'getUint32') {
-        return `func() float64 { if __s := uint(int(${o})); __s < ${h.lim4Var} { return float64(${endian}.Uint32(${h.bufVar}[__s:])) }; return ${call.recv}.getUint32Slow(${o}, ${le}) }()`;
+        return `func() float64 { if __s := ${at}; __s < ${h.lim4Var} { return float64(${endian}.Uint32(${h.bufVar}[__s:])) }; return ${call.recv}.getUint32Slow(${o}, ${le}) }()`;
       }
       if (m === 'getFloat64') {
         importedPackages.add('math');
-        return `func() float64 { if __s := uint(int(${o})); __s < ${h.lim8Var} { return math.Float64frombits(${endian}.Uint64(${h.bufVar}[__s:])) }; return ${call.recv}.getFloat64Slow(${o}, ${le}) }()`;
+        return `func() float64 { if __s := ${at}; __s < ${h.lim8Var} { return math.Float64frombits(${endian}.Uint64(${h.bufVar}[__s:])) }; return ${call.recv}.getFloat64Slow(${o}, ${le}) }()`;
       }
       const v = call.args[1];
       if (m === 'setInt32') {
-        return `if __s := uint(int(${o})); __s < ${h.lim4Var} { ${endian}.PutUint32(${h.bufVar}[__s:], uint32(int64(${v}))) } else { ${call.recv}.setInt32Slow(${o}, ${v}, ${le}) }`;
+        return `if __s := ${at}; __s < ${h.lim4Var} { ${endian}.PutUint32(${h.bufVar}[__s:], ${vInt ? `uint32(${vInt.code})` : `uint32(int64(${v}))`}) } else { ${call.recv}.setInt32Slow(${o}, ${v}, ${le}) }`;
       }
       if (m === 'setUint32') {
-        return `if __s := uint(int(${o})); __s < ${h.lim4Var} { ${endian}.PutUint32(${h.bufVar}[__s:], uint32(int64(${v}))) } else { ${call.recv}.setUint32Slow(${o}, ${v}, ${le}) }`;
+        return `if __s := ${at}; __s < ${h.lim4Var} { ${endian}.PutUint32(${h.bufVar}[__s:], ${vInt ? `uint32(${vInt.code})` : `uint32(int64(${v}))`}) } else { ${call.recv}.setUint32Slow(${o}, ${v}, ${le}) }`;
       }
       if (m === 'setFloat64') {
         importedPackages.add('math');
-        return `if __s := uint(int(${o})); __s < ${h.lim8Var} { ${endian}.PutUint64(${h.bufVar}[__s:], math.Float64bits(${v})) } else { ${call.recv}.setFloat64Slow(${o}, ${v}, ${le}) }`;
+        return `if __s := ${at}; __s < ${h.lim8Var} { ${endian}.PutUint64(${h.bufVar}[__s:], math.Float64bits(${v})) } else { ${call.recv}.setFloat64Slow(${o}, ${v}, ${le}) }`;
       }
     }
   }
@@ -53702,20 +54504,99 @@ function tryAwareReturn(value: string): string {
 
 const emittedTryDualFns = new Set<string>();
 
+// A function whose throws can be returned as values (its error-return twin,
+// emitTryDualFn): every throw and return sits in the body's top-level
+// statements or their if/else branches (where the twin rewrites them), and
+// it calls only other such functions, as whole statements (return f(x) + 1,
+// const y = f(x), total += f(x)) whose failures the twin passes on
+const tryDualFnCache = new Map<AstNode, boolean>();
+const dualCallSubst = new Map<AstNode, string>();
+const ERROR_CONSTRUCTORS = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError']);
+
 function tryDualFnEligible(fn: AstNode): boolean {
+  const cached = tryDualFnCache.get(fn);
+  if (cached !== undefined) return cached;
+  // (recursion through itself: not eligible)
+  tryDualFnCache.set(fn, false);
+  const ok = tryDualFnEligibleUncached(fn);
+  tryDualFnCache.set(fn, ok);
+  return ok;
+}
+
+// Whether a statement is one the error-return twin rewrites: a top-level
+// statement of the body, or one in an if/else branch of such a statement
+function isDualStructured(st: AstNode, body: AstNode): boolean {
+  let n = st;
+  while (n.parent && n.parent !== body) {
+    const p = n.parent;
+    if (isIfStatement(p) && (p.thenStatement === n || p.elseStatement === n)) {
+      n = p;
+      continue;
+    }
+    if (isBlock(p) && p.parent && isIfStatement(p.parent) && (p.parent.thenStatement === p || p.parent.elseStatement === p)) {
+      n = p;
+      continue;
+    }
+    return false;
+  }
+  return n.parent === body;
+}
+
+// The call a twin can make as a twin call: f(a, b) on an eligible function
+// declaration, with call-free arguments
+function dualCallee(n: AstNode): AstNode | undefined {
+  if (!isCallExpression(n) || n.questionDotToken || !isIdentifier(n.expression)) return undefined;
+  const decl = declaredFunctions.get(n.expression.text);
+  if (!decl || (n.arguments ?? []).length !== (decl.parameters ?? []).length) return undefined;
+  if ((n.arguments ?? []).some((a: AstNode) => isSpreadElement(a) || containsNode({ kind: 'Wrapper', a }, (x) => isCallExpression(x) || isNewExpression(x)))) return undefined;
+  if (!decl.type && !inferFunctionBodyReturnType(decl)) return undefined;
+  return tryDualFnEligible(decl) ? decl : undefined;
+}
+
+function tryDualFnEligibleUncached(fn: AstNode): boolean {
   if (!isFunctionDeclaration(fn) || !fn.body || !isBlock(fn.body)) return false;
   if (fn.parent?.kind !== 'SourceFile') return false;
   if (fn.asteriskToken || (fn.modifiers ?? []).some((m: AstNode) => m.kind === 'AsyncKeyword')) return false;
   if ((fn.typeParameters ?? []).length > 0) return false;
   if ((fn.parameters ?? []).some((p: AstNode) => !isIdentifier(p.name) || p.dotDotDotToken || p.initializer)) return false;
-  let hasThrow = false;
-  const blocked = containsNode(fn.body, (n) => {
-    if (n.kind === 'TryStatement' || isFunctionDeclaration(n) || isFunctionExpression(n) || isArrowFunction(n) || n.kind === 'ClassDeclaration') return true;
-    if (isCallExpression(n)) return true;
-    if (n.kind === 'ThrowStatement') { hasThrow = true; return false; }
+  const body = fn.body;
+  let mayThrow = false;
+  const blocked = containsNode(body, (n) => {
+    if (n.kind === 'TryStatement' || isFunctionDeclaration(n) || isFunctionExpression(n) || isArrowFunction(n) || n.kind === 'ClassDeclaration' ||
+      n.kind === 'ClassExpression' || n.kind === 'YieldExpression' || n.kind === 'AwaitExpression') return true;
+    if (n.kind === 'ThrowStatement') {
+      mayThrow = true;
+      return !isDualStructured(n, body);
+    }
+    if (isReturnStatement(n)) return !isDualStructured(n, body);
+    // (a constructor other than an error's may throw past the twin)
+    if (isNewExpression(n)) return !(isIdentifier(n.expression) && ERROR_CONSTRUCTORS.has(n.expression.text));
+    if (isCallExpression(n)) {
+      if (!dualCallee(n)) return true;
+      // (in a statement of its own, evaluated unconditionally, with no other calls)
+      let up: AstNode = n.parent;
+      while (up && !isReturnStatement(up) && up.kind !== 'ExpressionStatement' && up.kind !== 'VariableStatement') {
+        if (isConditionalExpression(up) || (isBinaryExpression(up) && ['AmpersandAmpersandToken', 'BarBarToken', 'QuestionQuestionToken', 'CommaToken'].includes(up.operatorToken.kind))) return true;
+        if (FUNCTION_LIKE_KINDS.has(up.kind) || up.kind === 'IfStatement' || up.kind === 'Block') return true;
+        up = up.parent;
+      }
+      if (!up || !isDualStructured(up, body)) return true;
+      if (up.kind === 'VariableStatement' && ((up.declarationList?.declarations ?? []).length !== 1 || !isIdentifier(up.declarationList.declarations[0].name))) return true;
+      if (containsNode(up, (x) => (isCallExpression(x) && !dualCallee(x)) || isPrefixUnaryExpression(x) && ['PlusPlusToken', 'MinusMinusToken'].includes(x.operator) || isPostfixUnaryExpression(x))) return true;
+      // (the calls run first: nothing else in the statement may assign, or
+      // read a variable a call could change — only the function's own locals)
+      const statementExpr = up.kind === 'ExpressionStatement' ? unwrapParentheses(up.expression) : undefined;
+      if (containsNode(up, (x) => isBinaryExpression(x) && isAssignmentOperatorKind(x.operatorToken.kind) && x !== statementExpr)) return true;
+      const locals = new Set<string>((fn.parameters ?? []).map((p: AstNode) => p.name.text));
+      containsNode(body, (x) => { if (x.kind === 'VariableDeclaration' && isIdentifier(x.name)) locals.add(x.name.text); return false; });
+      if (containsNode(up, (x) => isIdentifier(x) && !isFieldNameIdentifier(x) && !(isCallExpression(x.parent) && x.parent.expression === x) &&
+        !(x.parent?.kind === 'VariableDeclaration' && x.parent.name === x) && !locals.has(x.text) && x.text !== 'undefined')) return true;
+      mayThrow = true;
+      return false;
+    }
     return false;
   });
-  return !blocked && hasThrow;
+  return !blocked && mayThrow;
 }
 
 function emitTryDualFn(fn: AstNode, goFnName: string, retType: string, needStack: boolean): string {
@@ -53734,6 +54615,31 @@ function emitTryDualFn(fn: AstNode, goFnName: string, retType: string, needStack
   }
   const zeroRet = retType === 'float64' ? '0' : retType === 'string' ? '""' : retType === 'bool' ? 'false' : `*new(${retType})`;
   const emitStmt = (st: AstNode): string => {
+    // (calls to other twins first, in order: a failure returns at once)
+    if (isReturnStatement(st) || st.kind === 'ExpressionStatement' || st.kind === 'VariableStatement') {
+      const calls: AstNode[] = [];
+      containsNode(st, (x) => { if (isCallExpression(x)) calls.push(x); return false; });
+      if (calls.length > 0) {
+        const prelude: string[] = [];
+        for (const call of calls) {
+          const decl = dualCallee(call)!;
+          const calleeRet = decl.type ? getType(decl.type) : (inferFunctionBodyReturnType(decl) ?? 'interface{}');
+          const calleeDual = emitTryDualFn(decl, getSafeName(call.expression.text), calleeRet, needStack);
+          const args = (call.arguments ?? []).map((a: AstNode, idx: number) => toGoValueOfType(a, getParameterGoType(decl.parameters[idx]))).join(', ');
+          const v = getTempName('dv');
+          const e = getTempName('de');
+          const k = getTempName('dk');
+          prelude.push(`${v}, ${e}, ${k} := ${calleeDual}(${args}); if !${k} { return ${zeroRet}, ${e}, false }`);
+          dualCallSubst.set(call, v);
+        }
+        try {
+          const rest = isReturnStatement(st) ? `return ${st.expression ? toGoValueOfType(st.expression, retType) : zeroRet}, nil, true` : visit(st);
+          return `${prelude.join('\n\t\t')}\n\t\t${rest}`;
+        } finally {
+          for (const call of calls) dualCallSubst.delete(call);
+        }
+      }
+    }
     if (st.kind === 'ThrowStatement') {
       const exprU = st.expression ? unwrapParentheses(st.expression) : undefined;
       if (!needStack && exprU && isNewExpression(exprU) && isIdentifier(exprU.expression) && exprU.expression.text === 'Error' && (exprU.arguments ?? []).length <= 1) {

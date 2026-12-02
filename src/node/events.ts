@@ -155,7 +155,7 @@ func (e *TnEventEmitter) removeListener(event string, fn interface{}) *TnEventEm
 		}
 		id := tnFuncID(fn)
 		for i := e.inlineN - 1; i >= 0; i-- {
-			if e.inlineEv[i] == event && tnFuncID(e.inlineFn[i]) == id {
+			if tnSameEvent(e.inlineEv[i], event) && tnFuncID(e.inlineFn[i]) == id {
 				for j := i; j < e.inlineN-1; j++ {
 					e.inlineEv[j], e.inlineFn[j] = e.inlineEv[j+1], e.inlineFn[j+1]
 				}
@@ -246,7 +246,7 @@ func TnEmit0(e *TnEventEmitter, event string) bool {
 		var matched [4]interface{}
 		mn := 0
 		for i := 0; i < e.inlineN; i++ {
-			if e.inlineEv[i] == event {
+			if tnSameEvent(e.inlineEv[i], event) {
 				matched[mn] = e.inlineFn[i]
 				mn++
 			}
@@ -266,12 +266,18 @@ func TnEmit0(e *TnEventEmitter, event string) bool {
 	return e.emit(event)
 }
 
+// Whether a listener's event name is event: the same literal is the same
+// bytes, so most lookups end at the pointer comparison
+func tnSameEvent(a, b string) bool {
+	return len(a) == len(b) && (unsafe.StringData(a) == unsafe.StringData(b) || a == b)
+}
+
 func TnEmit1[A any](e *TnEventEmitter, event string, a0 A) bool {
 	if e.state == nil && event != "error" {
 		var matched [4]interface{}
 		mn := 0
 		for i := 0; i < e.inlineN; i++ {
-			if e.inlineEv[i] == event {
+			if tnSameEvent(e.inlineEv[i], event) {
 				matched[mn] = e.inlineFn[i]
 				mn++
 			}
@@ -299,7 +305,7 @@ func TnEmit2[A, B any](e *TnEventEmitter, event string, a0 A, a1 B) bool {
 		var matched [4]interface{}
 		mn := 0
 		for i := 0; i < e.inlineN; i++ {
-			if e.inlineEv[i] == event {
+			if tnSameEvent(e.inlineEv[i], event) {
 				matched[mn] = e.inlineFn[i]
 				mn++
 			}
@@ -329,7 +335,7 @@ func (e *TnEventEmitter) emit(event string, args ...interface{}) bool {
 		var matched [4]interface{}
 		mn := 0
 		for i := 0; i < e.inlineN; i++ {
-			if e.inlineEv[i] == event {
+			if tnSameEvent(e.inlineEv[i], event) {
 				matched[mn] = e.inlineFn[i]
 				mn++
 			}
@@ -499,7 +505,7 @@ func (e *TnEventEmitter) listeners(event string) []interface{} {
 	if e.state == nil {
 		out := []interface{}{}
 		for i := 0; i < e.inlineN; i++ {
-			if e.inlineEv[i] == event {
+			if tnSameEvent(e.inlineEv[i], event) {
 				out = append(out, e.inlineFn[i])
 			}
 		}
@@ -526,7 +532,7 @@ func (e *TnEventEmitter) listenerCount(event string, fn ...interface{}) float64 
 			wantID = tnFuncID(fn[0])
 		}
 		for i := 0; i < e.inlineN; i++ {
-			if e.inlineEv[i] == event && (!wantFilter || tnFuncID(e.inlineFn[i]) == wantID) {
+			if tnSameEvent(e.inlineEv[i], event) && (!wantFilter || tnFuncID(e.inlineFn[i]) == wantID) {
 				n++
 			}
 		}
