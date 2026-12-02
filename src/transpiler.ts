@@ -50226,6 +50226,9 @@ func TnModuleURL() string {
 	if os.Getenv("TYPENATIVE_ANDROID_BRIDGE") != "" {
 		return "android"
 	}
+	if os.Getenv("TYPENATIVE_IOS_BRIDGE") != "" {
+		return "ios"
+	}
 	if runtime.GOOS == "windows" {
 		return "win32"
 	}

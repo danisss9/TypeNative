@@ -88,7 +88,7 @@ module.enableCompileCache?.();
       type: 'input',
       name: 'output',
       message: 'Enter Output Path:',
-      when: !scriptMode && !output && !args.emitGo && !args.emitAndroid,
+      when: !scriptMode && !output && !args.emitGo && !args.emitAndroid && !args.emitIos,
       validate: (input: string) => input.trim() !== ''
     },
     {
@@ -129,6 +129,11 @@ module.enableCompileCache?.();
     androidName: args.androidName,
     androidIcon: args.androidIcon,
     androidConfig: args.androidConfig,
+    emitIos: args.emitIos,
+    iosId: args.iosId,
+    iosName: args.iosName,
+    iosIcon: args.iosIcon,
+    iosConfig: args.iosConfig,
     seaConfig: args.seaConfig,
     skipChecks: args.skipChecks
   });

@@ -16,7 +16,7 @@ Every option accepts both `--flag value` and `--flag=value`. The entry file can 
 | `--new` | scaffold | Create a new TypeNative project directory, check Node.js and Go versions (warning and asking to continue if missing or outdated), and automatically run `npm install`. Pass a positional name or omit it to be prompted. |
 | `--skip-checks` | scaffold / build | Skip Node.js and Go version checks. |
 | `--skip-install` | scaffold | Skip running `npm install` after scaffolding a new project (`--new`). |
-| `--target <os/arch>` | build | Cross-compile for another OS and architecture (e.g., `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`). Run `go tool dist list` for all valid pairs. Not supported with `--script` unless matching the host. |
+| `--target <os/arch>` | build | Cross-compile for another OS and architecture (e.g., `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`, `ios`, `ios/arm64`). Run `go tool dist list` for all valid pairs. Not supported with `--script` unless matching the host. |
 | `--release` | build / script | Produce a smaller binary by stripping debug symbols and file paths (`-trimpath -ldflags="-s -w"`). |
 | `--gui` | build / script | Build as a windowed application on Windows with no console window (`-ldflags=-H=windowsgui`). Ignored on non-Windows targets. |
 | `--emit-go <dir>` | build | Write generated Go source files, `go.mod`, embedded assets, and vendored modules to `<dir>` instead of invoking `go build`. You can build manually with `go build -C <dir>`. |
@@ -25,6 +25,11 @@ Every option accepts both `--flag value` and `--flag=value`. The entry file can 
 | `--android-name <name>` | build | Android display name shown in the launcher. |
 | `--android-icon <png>` | build | Path to a PNG launcher icon for Android builds. |
 | `--android-config <file>` | build | Path to an `android.json` file configuring `appId`, `appName`, `abis`, `permissions`, `minSdk`/`targetSdk`, and release `signing`. |
+| `--emit-ios <dir>` | build | Generate an iOS Xcode project (`*.xcodeproj`, Swift `WKWebView` host, `GoRuntime/` + `build-go.sh`) offline on Windows, Linux, or macOS. |
+| `--ios-id <bundleId>` | build | Reverse-DNS iOS bundle identifier (e.g., `com.example.myapp`). |
+| `--ios-name <name>` | build | iOS display name shown on the Home Screen. |
+| `--ios-icon <png>` | build | Path to a PNG app icon for iOS builds (1024x1024 recommended). |
+| `--ios-config <file>` | build | Path to an `ios.json` file configuring `bundleId`, `appName`, `deploymentTarget`, `sdk`, `archs`, `orientations`, and `signing`. |
 | `--sea-config <file>` | build / script | Embed `node:sea` assets defined in a JSON config file (`{ "assets": { "key": "path" } }`, paths relative to the config file). |
 | `--cover` | build / script | Build with Go coverage instrumentation (`-cover -covermode=atomic`) for use with `go:runtime/coverage`. Set `GOCOVERDIR` at runtime to write coverage data on exit. |
 | `--profile` | build / script | Instrument the binary to write a Go CPU profile (`runtime/pprof`) on exit to `$TYPENATIVE_CPUPROFILE` (default: `cpu.pprof`). Inspect with `go tool pprof`. |
@@ -112,6 +117,19 @@ npx typenative --source app.ts --output ./app.apk --android-id com.example.app -
 ```
 
 See [Android WebView Apps (`@webviewjs/webview`)](android-webview.md) for details.
+
+### iOS WebView Applications (`--emit-ios` / `--output app.ipa`)
+
+```sh
+# Emit an Xcode project (works on Windows, Linux, and macOS — no Xcode required)
+npx typenative --source app.ts --emit-ios ./ios-app --ios-id com.example.app
+
+# Build a .app (Simulator) or .ipa (Device) directly (requires macOS + Xcode)
+npx typenative --source app.ts --output ./app.app --ios-id com.example.app
+npx typenative --source app.ts --output ./app.ipa --ios-id com.example.app --release
+```
+
+See [iOS WebView Apps (`@webviewjs/webview`)](ios-webview.md) for details.
 
 ## Diagnostics, Line Directives, and Exit Codes
 

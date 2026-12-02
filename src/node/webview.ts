@@ -3533,74 +3533,75 @@ func tnWebviewWatchPages(cmd *exec.Cmd, toBrowser *os.File, fromBrowser *os.File
 	}
 }`;
 
-// Android native implementation: connects over an authenticated loopback TCP
-// NDJSON bridge (TYPENATIVE_ANDROID_BRIDGE + TYPENATIVE_ANDROID_TOKEN) to the
-// host Java MainActivity running android.webkit.WebView.
-const webviewAndroidHelper = `type tnWebviewAndroidNoopTray struct{}
+// Mobile (Android / iOS) native implementation: connects over an authenticated
+// loopback TCP NDJSON bridge (TYPENATIVE_<OS>_BRIDGE + TYPENATIVE_<OS>_TOKEN)
+// to the host native WebView (Android android.webkit.WebView / iOS WKWebView).
+function makeMobileWebviewHelper(platformLabel: string, envPrefix: string): string {
+  return `type tnWebviewMobileNoopTray struct{}
 
-func (t *tnWebviewAndroidNoopTray) setIcon(data []byte, width int, height int) {}
-func (t *tnWebviewAndroidNoopTray) removeIcon()                                {}
-func (t *tnWebviewAndroidNoopTray) setMenu(items []*TnWebviewMenuItem)         {}
-func (t *tnWebviewAndroidNoopTray) setTooltip(tooltip string)                  {}
-func (t *tnWebviewAndroidNoopTray) setTitle(title string)                      {}
-func (t *tnWebviewAndroidNoopTray) setVisible(visible bool)                    {}
-func (t *tnWebviewAndroidNoopTray) rect() *TnWebviewTrayRect                   { return nil }
-func (t *tnWebviewAndroidNoopTray) showMenu()                                  {}
-func (t *tnWebviewAndroidNoopTray) dispose()                                   {}
+func (t *tnWebviewMobileNoopTray) setIcon(data []byte, width int, height int) {}
+func (t *tnWebviewMobileNoopTray) removeIcon()                                {}
+func (t *tnWebviewMobileNoopTray) setMenu(items []*TnWebviewMenuItem)         {}
+func (t *tnWebviewMobileNoopTray) setTooltip(tooltip string)                  {}
+func (t *tnWebviewMobileNoopTray) setTitle(title string)                      {}
+func (t *tnWebviewMobileNoopTray) setVisible(visible bool)                    {}
+func (t *tnWebviewMobileNoopTray) rect() *TnWebviewTrayRect                   { return nil }
+func (t *tnWebviewMobileNoopTray) showMenu()                                  {}
+func (t *tnWebviewMobileNoopTray) dispose()                                   {}
 
 func tnWebviewOpenTray(t *TnWebviewTrayIcon) tnWebviewTrayBackend {
-	return &tnWebviewAndroidNoopTray{}
+	return &tnWebviewMobileNoopTray{}
 }
 
 func tnWebviewStartBrowser(cmd *exec.Cmd) (func(), func(), error) {
-	return nil, nil, errors.New("browser app mode is not supported on Android")
+	return nil, nil, errors.New("browser app mode is not supported on ${platformLabel}")
 }
 
-type tnAndroidBridge struct {
+type tnMobileBridge struct {
 	mu           sync.Mutex
 	writeMu      sync.Mutex
 	conn         net.Conn
-	windows      map[float64]*tnWebviewAndroid
+	windows      map[float64]*tnWebviewMobile
 	notifs       map[int64]*TnWebviewNotification
 	fileWaiters  map[int64]chan []string
 	nextReqId    atomic.Int64
 	started      bool
 }
 
-var tnAndroidBridgeInst = &tnAndroidBridge{
-	windows:     map[float64]*tnWebviewAndroid{},
+var tnMobileBridgeInst = &tnMobileBridge{
+	windows:     map[float64]*tnWebviewMobile{},
 	notifs:      map[int64]*TnWebviewNotification{},
 	fileWaiters: map[int64]chan []string{},
 }
 
-func (br *tnAndroidBridge) ensureConnected() error {
+func (br *tnMobileBridge) ensureConnected() error {
 	br.mu.Lock()
 	defer br.mu.Unlock()
 	if br.started {
 		if br.conn == nil {
-			return errors.New("Android WebView bridge disconnected")
+			return errors.New("${platformLabel} WebView bridge disconnected")
 		}
 		return nil
 	}
-	addr := os.Getenv("TYPENATIVE_ANDROID_BRIDGE")
+	addr := os.Getenv("${envPrefix}_BRIDGE")
 	if addr == "" {
-		return errors.New("Android WebView host bridge not found (run inside the TypeNative Android app)")
+		return errors.New("${platformLabel} WebView host bridge not found (run inside the TypeNative ${platformLabel} app)")
 	}
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("failed to connect to Android WebView bridge: %w", err)
+		return fmt.Errorf("failed to connect to ${platformLabel} WebView bridge: %w", err)
 	}
 	br.conn = conn
 	br.started = true
-	token := os.Getenv("TYPENATIVE_ANDROID_TOKEN")
+	token := os.Getenv("${envPrefix}_TOKEN")
 	_ = br.sendLocked(map[string]interface{}{"type": "auth", "token": token})
 	go br.readLoop(conn)
 	return nil
 }
 
-func (br *tnAndroidBridge) sendLocked(msg map[string]interface{}) error {
+func (br *tnMobileBridge) sendLocked(msg map[string]interface{}) error {
 	if br.conn == nil {
-		return errors.New("Android bridge not connected")
+		return errors.New("${platformLabel} bridge not connected")
 	}
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -3613,12 +3614,12 @@ func (br *tnAndroidBridge) sendLocked(msg map[string]interface{}) error {
 	return err
 }
 
-func (br *tnAndroidBridge) send(msg map[string]interface{}) error {
+func (br *tnMobileBridge) send(msg map[string]interface{}) error {
 	br.mu.Lock()
 	conn := br.conn
 	br.mu.Unlock()
 	if conn == nil {
-		return errors.New("Android bridge not connected")
+		return errors.New("${platformLabel} bridge not connected")
 	}
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -3631,7 +3632,7 @@ func (br *tnAndroidBridge) send(msg map[string]interface{}) error {
 	return err
 }
 
-func (br *tnAndroidBridge) readLoop(conn net.Conn) {
+func (br *tnMobileBridge) readLoop(conn net.Conn) {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
@@ -3648,11 +3649,11 @@ func (br *tnAndroidBridge) readLoop(conn net.Conn) {
 	// Connection closed: notify all open windows that the host went away
 	br.mu.Lock()
 	br.conn = nil
-	wins := make([]*tnWebviewAndroid, 0, len(br.windows))
+	wins := make([]*tnWebviewMobile, 0, len(br.windows))
 	for _, w := range br.windows {
 		wins = append(wins, w)
 	}
-	br.windows = map[float64]*tnWebviewAndroid{}
+	br.windows = map[float64]*tnWebviewMobile{}
 	waiters := br.fileWaiters
 	br.fileWaiters = map[int64]chan []string{}
 	br.mu.Unlock()
@@ -3667,7 +3668,7 @@ func (br *tnAndroidBridge) readLoop(conn net.Conn) {
 	}
 }
 
-func (br *tnAndroidBridge) dispatch(msg map[string]interface{}) {
+func (br *tnMobileBridge) dispatch(msg map[string]interface{}) {
 	kind, _ := msg["type"].(string)
 	winId, _ := msg["windowId"].(float64)
 	switch kind {
@@ -3807,7 +3808,7 @@ func (br *tnAndroidBridge) dispatch(msg map[string]interface{}) {
 	}
 }
 
-type tnWebviewAndroid struct {
+type tnWebviewMobile struct {
 	w         *TnWebviewWindow
 	closedCb  func()
 	closeOnce sync.Once
@@ -3817,7 +3818,7 @@ type tnWebviewAndroid struct {
 	density   float64
 }
 
-func (a *tnWebviewAndroid) notifyClosed() {
+func (a *tnWebviewMobile) notifyClosed() {
 	a.closeOnce.Do(func() {
 		if a.closedCb != nil {
 			a.closedCb()
@@ -3825,55 +3826,55 @@ func (a *tnWebviewAndroid) notifyClosed() {
 	})
 }
 
-func (a *tnWebviewAndroid) navigate(url string) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "navigate", "windowId": a.w.windowId, "url": url})
+func (a *tnWebviewMobile) navigate(url string) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "navigate", "windowId": a.w.windowId, "url": url})
 }
-func (a *tnWebviewAndroid) setHtml(html string) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setHtml", "windowId": a.w.windowId, "html": html})
+func (a *tnWebviewMobile) setHtml(html string) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setHtml", "windowId": a.w.windowId, "html": html})
 }
-func (a *tnWebviewAndroid) eval(js string) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "eval", "windowId": a.w.windowId, "js": js})
+func (a *tnWebviewMobile) eval(js string) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "eval", "windowId": a.w.windowId, "js": js})
 }
-func (a *tnWebviewAndroid) initScript(js string) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "initScript", "windowId": a.w.windowId, "js": js})
+func (a *tnWebviewMobile) initScript(js string) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "initScript", "windowId": a.w.windowId, "js": js})
 }
-func (a *tnWebviewAndroid) reload() {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "reload", "windowId": a.w.windowId})
+func (a *tnWebviewMobile) reload() {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "reload", "windowId": a.w.windowId})
 }
-func (a *tnWebviewAndroid) setTitle(title string) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setTitle", "windowId": a.w.windowId, "title": title})
+func (a *tnWebviewMobile) setTitle(title string) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setTitle", "windowId": a.w.windowId, "title": title})
 }
-func (a *tnWebviewAndroid) setMenu(items []*TnWebviewMenuItem) {}
-func (a *tnWebviewAndroid) registerProtocol(scheme string) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "registerProtocol", "windowId": a.w.windowId, "scheme": scheme})
+func (a *tnWebviewMobile) setMenu(items []*TnWebviewMenuItem) {}
+func (a *tnWebviewMobile) registerProtocol(scheme string) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "registerProtocol", "windowId": a.w.windowId, "scheme": scheme})
 }
-func (a *tnWebviewAndroid) setVisible(visible bool) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setVisible", "windowId": a.w.windowId, "visible": visible})
+func (a *tnWebviewMobile) setVisible(visible bool) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setVisible", "windowId": a.w.windowId, "visible": visible})
 }
-func (a *tnWebviewAndroid) focus() {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "focus", "windowId": a.w.windowId})
+func (a *tnWebviewMobile) focus() {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "focus", "windowId": a.w.windowId})
 }
-func (a *tnWebviewAndroid) setMaximized(v bool)         {}
-func (a *tnWebviewAndroid) setMinimized(v bool)         {}
-func (a *tnWebviewAndroid) setResizable(v bool)         {}
-func (a *tnWebviewAndroid) setDecorations(v bool)       {}
-func (a *tnWebviewAndroid) setClosable(v bool)          {}
-func (a *tnWebviewAndroid) setMaximizable(v bool)       {}
-func (a *tnWebviewAndroid) setMinimizable(v bool)       {}
-func (a *tnWebviewAndroid) setAlwaysOnTop(v bool)       {}
-func (a *tnWebviewAndroid) setAlwaysOnBottom(v bool)    {}
-func (a *tnWebviewAndroid) setContentProtection(v bool) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setContentProtection", "windowId": a.w.windowId, "enabled": v})
+func (a *tnWebviewMobile) setMaximized(v bool)         {}
+func (a *tnWebviewMobile) setMinimized(v bool)         {}
+func (a *tnWebviewMobile) setResizable(v bool)         {}
+func (a *tnWebviewMobile) setDecorations(v bool)       {}
+func (a *tnWebviewMobile) setClosable(v bool)          {}
+func (a *tnWebviewMobile) setMaximizable(v bool)       {}
+func (a *tnWebviewMobile) setMinimizable(v bool)       {}
+func (a *tnWebviewMobile) setAlwaysOnTop(v bool)       {}
+func (a *tnWebviewMobile) setAlwaysOnBottom(v bool)    {}
+func (a *tnWebviewMobile) setContentProtection(v bool) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setContentProtection", "windowId": a.w.windowId, "enabled": v})
 }
-func (a *tnWebviewAndroid) setSkipTaskbar(v bool) {}
-func (a *tnWebviewAndroid) setEnable(v bool)      {}
-func (a *tnWebviewAndroid) setFullscreen(ft int) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setFullscreen", "windowId": a.w.windowId, "fullscreen": ft >= 0})
+func (a *tnWebviewMobile) setSkipTaskbar(v bool) {}
+func (a *tnWebviewMobile) setEnable(v bool)      {}
+func (a *tnWebviewMobile) setFullscreen(ft int) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setFullscreen", "windowId": a.w.windowId, "fullscreen": ft >= 0})
 }
-func (a *tnWebviewAndroid) setSize(width, height uint, _ bool)    {}
-func (a *tnWebviewAndroid) setMinSize(width, height uint, _ bool) {}
-func (a *tnWebviewAndroid) setMaxSize(width, height uint, _ bool) {}
-func (a *tnWebviewAndroid) getInnerSize(logical bool) (float64, float64) {
+func (a *tnWebviewMobile) setSize(width, height uint, _ bool)    {}
+func (a *tnWebviewMobile) setMinSize(width, height uint, _ bool) {}
+func (a *tnWebviewMobile) setMaxSize(width, height uint, _ bool) {}
+func (a *tnWebviewMobile) getInnerSize(logical bool) (float64, float64) {
 	a.mu.Lock()
 	w, h, d := a.width, a.height, a.density
 	a.mu.Unlock()
@@ -3885,13 +3886,13 @@ func (a *tnWebviewAndroid) getInnerSize(logical bool) (float64, float64) {
 	}
 	return w, h
 }
-func (a *tnWebviewAndroid) getOuterSize(logical bool) (float64, float64) {
+func (a *tnWebviewMobile) getOuterSize(logical bool) (float64, float64) {
 	return a.getInnerSize(logical)
 }
-func (a *tnWebviewAndroid) setPosition(x, y int, _ bool)          {}
-func (a *tnWebviewAndroid) getPosition(_ bool) (float64, float64) { return 0, 0 }
-func (a *tnWebviewAndroid) center()                               {}
-func (a *tnWebviewAndroid) scaleFactor() float64 {
+func (a *tnWebviewMobile) setPosition(x, y int, _ bool)          {}
+func (a *tnWebviewMobile) getPosition(_ bool) (float64, float64) { return 0, 0 }
+func (a *tnWebviewMobile) center()                               {}
+func (a *tnWebviewMobile) scaleFactor() float64 {
 	a.mu.Lock()
 	d := a.density
 	a.mu.Unlock()
@@ -3900,37 +3901,37 @@ func (a *tnWebviewAndroid) scaleFactor() float64 {
 	}
 	return d
 }
-func (a *tnWebviewAndroid) startDragging() {}
-func (a *tnWebviewAndroid) requestRedraw() {}
-func (a *tnWebviewAndroid) setZoom(scale float64) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setZoom", "windowId": a.w.windowId, "scale": scale})
+func (a *tnWebviewMobile) startDragging() {}
+func (a *tnWebviewMobile) requestRedraw() {}
+func (a *tnWebviewMobile) setZoom(scale float64) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setZoom", "windowId": a.w.windowId, "scale": scale})
 }
-func (a *tnWebviewAndroid) setWebviewVisibility(visible bool) {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "setWebviewVisibility", "windowId": a.w.windowId, "visible": visible})
+func (a *tnWebviewMobile) setWebviewVisibility(visible bool) {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "setWebviewVisibility", "windowId": a.w.windowId, "visible": visible})
 }
-func (a *tnWebviewAndroid) focusWebview() {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "focusWebview", "windowId": a.w.windowId})
+func (a *tnWebviewMobile) focusWebview() {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "focusWebview", "windowId": a.w.windowId})
 }
-func (a *tnWebviewAndroid) openFileDialog(opts interface{}) []string {
+func (a *tnWebviewMobile) openFileDialog(opts interface{}) []string {
 	return tnWebviewOpenFileDialog(0, opts)
 }
-func (a *tnWebviewAndroid) close() {
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{"type": "close", "windowId": a.w.windowId})
+func (a *tnWebviewMobile) close() {
+	_ = tnMobileBridgeInst.send(map[string]interface{}{"type": "close", "windowId": a.w.windowId})
 	a.notifyClosed()
 }
 
 func tnWebviewOpenFileDialog(_ uintptr, opts interface{}) []string {
-	if err := tnAndroidBridgeInst.ensureConnected(); err != nil {
+	if err := tnMobileBridgeInst.ensureConnected(); err != nil {
 		return []string{}
 	}
-	reqId := tnAndroidBridgeInst.nextReqId.Add(1)
+	reqId := tnMobileBridgeInst.nextReqId.Add(1)
 	ch := make(chan []string, 1)
-	tnAndroidBridgeInst.mu.Lock()
-	tnAndroidBridgeInst.fileWaiters[reqId] = ch
-	tnAndroidBridgeInst.mu.Unlock()
+	tnMobileBridgeInst.mu.Lock()
+	tnMobileBridgeInst.fileWaiters[reqId] = ch
+	tnMobileBridgeInst.mu.Unlock()
 	multiple := tnWebviewBool(opts, "multiple", false)
 	title := tnWebviewString(opts, "title")
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{
+	_ = tnMobileBridgeInst.send(map[string]interface{}{
 		"type":     "openFileDialog",
 		"reqId":    reqId,
 		"multiple": multiple,
@@ -3940,24 +3941,24 @@ func tnWebviewOpenFileDialog(_ uintptr, opts interface{}) []string {
 }
 
 func tnWebviewShowNotification(n *TnWebviewNotification) func() {
-	if err := tnAndroidBridgeInst.ensureConnected(); err != nil {
+	if err := tnMobileBridgeInst.ensureConnected(); err != nil {
 		return func() {}
 	}
-	id := tnAndroidBridgeInst.nextReqId.Add(1)
-	tnAndroidBridgeInst.mu.Lock()
-	tnAndroidBridgeInst.notifs[id] = n
-	tnAndroidBridgeInst.mu.Unlock()
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{
+	id := tnMobileBridgeInst.nextReqId.Add(1)
+	tnMobileBridgeInst.mu.Lock()
+	tnMobileBridgeInst.notifs[id] = n
+	tnMobileBridgeInst.mu.Unlock()
+	_ = tnMobileBridgeInst.send(map[string]interface{}{
 		"type":  "notification",
 		"id":    id,
 		"title": n.title,
 		"body":  n.body,
 	})
 	return func() {
-		tnAndroidBridgeInst.mu.Lock()
-		delete(tnAndroidBridgeInst.notifs, id)
-		tnAndroidBridgeInst.mu.Unlock()
-		_ = tnAndroidBridgeInst.send(map[string]interface{}{
+		tnMobileBridgeInst.mu.Lock()
+		delete(tnMobileBridgeInst.notifs, id)
+		tnMobileBridgeInst.mu.Unlock()
+		_ = tnMobileBridgeInst.send(map[string]interface{}{
 			"type": "notificationClose",
 			"id":   id,
 		})
@@ -3965,17 +3966,17 @@ func tnWebviewShowNotification(n *TnWebviewNotification) func() {
 }
 
 func tnWebviewOpen(w *TnWebviewWindow, closed func()) tnWebviewBackend {
-	if err := tnAndroidBridgeInst.ensureConnected(); err != nil {
+	if err := tnMobileBridgeInst.ensureConnected(); err != nil {
 		panic(TnNodeError("Error", "ERR_WEBVIEW_NO_HOST", err.Error()))
 	}
-	aw := &tnWebviewAndroid{
+	aw := &tnWebviewMobile{
 		w:        w,
 		closedCb: closed,
 		density:  1,
 	}
-	tnAndroidBridgeInst.mu.Lock()
-	tnAndroidBridgeInst.windows[w.windowId] = aw
-	tnAndroidBridgeInst.mu.Unlock()
+	tnMobileBridgeInst.mu.Lock()
+	tnMobileBridgeInst.windows[w.windowId] = aw
+	tnMobileBridgeInst.mu.Unlock()
 
 	protocols := make([]string, 0, len(w.protocols))
 	for proto := range w.protocols {
@@ -3991,7 +3992,7 @@ func tnWebviewOpen(w *TnWebviewWindow, closed func()) tnWebviewBackend {
 	if w.webview.url != "" {
 		targetUrl = w.normalizeUrl(w.webview.url)
 	}
-	_ = tnAndroidBridgeInst.send(map[string]interface{}{
+	_ = tnMobileBridgeInst.send(map[string]interface{}{
 		"type":              "open",
 		"windowId":          w.windowId,
 		"title":             w.title,
@@ -4006,6 +4007,10 @@ func tnWebviewOpen(w *TnWebviewWindow, closed func()) tnWebviewBackend {
 	})
 	return aw
 }`;
+}
+
+const webviewAndroidHelper = makeMobileWebviewHelper('Android', 'TYPENATIVE_ANDROID');
+const webviewIosHelper = makeMobileWebviewHelper('iOS', 'TYPENATIVE_IOS');
 
 const WEBVIEW_EMITTER =
   'on=*TnEventEmitter; once=*TnEventEmitter; addListener=*TnEventEmitter; off=*TnEventEmitter; removeListener=*TnEventEmitter; removeAllListeners=*TnEventEmitter; emit=bool; listenerCount=float64';
@@ -4038,25 +4043,21 @@ export function registerWebview(r: NodeRegistry): void {
     [],
     webviewWindowsHelper
   );
-  defineHelper(
-    r,
-    'nodeWebviewOS@android',
-    [
-      'bufio',
-      'encoding/base64',
-      'encoding/json',
-      'errors',
-      'fmt',
-      'net',
-      'os',
-      'os/exec',
-      'strings',
-      'sync',
-      'sync/atomic'
-    ],
-    [],
-    webviewAndroidHelper
-  );
+  const mobileWebviewImports = [
+    'bufio',
+    'encoding/base64',
+    'encoding/json',
+    'errors',
+    'fmt',
+    'net',
+    'os',
+    'os/exec',
+    'strings',
+    'sync',
+    'sync/atomic'
+  ];
+  defineHelper(r, 'nodeWebviewOS@android', mobileWebviewImports, [], webviewAndroidHelper);
+  defineHelper(r, 'nodeWebviewOS@ios', mobileWebviewImports, [], webviewIosHelper);
   defineHelper(r, 'nodeWebviewOS@other', ['bufio', 'encoding/json', 'fmt', 'io', 'os', 'os/exec', 'runtime'], [], webviewOtherHelper);
   defineHelper(
     r,

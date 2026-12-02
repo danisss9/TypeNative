@@ -1,0 +1,12 @@
+{
+  "bundleId": "dev.typenative.hello",
+  "appName": "Hello TypeNative",
+  "version": "1.0.0",
+  "buildNumber": "1",
+  "deploymentTarget": "15.0",
+  "sdk": "iphoneos",
+  "archs": ["arm64"],
+  "deviceFamily": ["iphone", "ipad"],
+  "orientations": ["portrait", "landscapeLeft", "landscapeRight"],
+  "allowsArbitraryLoads": true
+}

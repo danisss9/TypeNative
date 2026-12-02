@@ -18,6 +18,12 @@ import {
   emitAndroidProject,
   resolveAndroidConfig
 } from './android.js';
+import {
+  buildIosOutput,
+  emitIosProject,
+  resolveIosConfig,
+  sanitizeProductName
+} from './ios.js';
 
 // A type error; file is absolute or relative to the working directory, line
 // and column are 1-based (0 for errors without a position)
@@ -63,6 +69,13 @@ export interface RunOptions {
   androidName?: string | null;
   androidIcon?: string | null;
   androidConfig?: string | null;
+  // --emit-ios <dir>: write an Xcode iOS WebView project
+  emitIos?: string | null;
+  // --ios-id / --ios-name / --ios-icon / --ios-config
+  iosId?: string | null;
+  iosName?: string | null;
+  iosIcon?: string | null;
+  iosConfig?: string | null;
   // --sea-config <file>: node:sea's assets ({ assets: { key: path } }) to
   // embed in the binary (node:sea getAsset / getRawAsset / getAssetAsBlob)
   seaConfig: string | null;
@@ -141,6 +154,11 @@ export interface CliArgs {
   androidName: string | null;
   androidIcon: string | null;
   androidConfig: string | null;
+  emitIos: string | null;
+  iosId: string | null;
+  iosName: string | null;
+  iosIcon: string | null;
+  iosConfig: string | null;
   // --sea-config <file>: node:sea assets to embed
   seaConfig: string | null;
   // '' when the command line is valid
@@ -154,13 +172,13 @@ Compiles a TypeScript program to a native executable (through Go).
 
 Options:
   --source <file>        The program's entry file (or pass it as the last argument)
-  --output <file>        Where to write the executable (or .apk for Android apps)
+  --output <file>        Where to write the executable (or .apk / .ipa / .app)
   --script               Build and run the program (prompts for code without --source)
   --new                  Create a new TypeNative project (checks Node.js/Go, runs npm install)
   --skip-checks          Skip Node.js and Go version checks
   --skip-install         Skip running npm install (for --new)
   --target <os/arch>     Cross-compile, e.g. linux/amd64, linux/arm64, darwin/arm64,
-                         windows/amd64, android, android/arm64 ('go tool dist list')
+                         windows/amd64, android, android/arm64, ios, ios/arm64
   --release              Smaller binary: drop symbols and file paths
   --gui                  Windowed app: no console window on Windows (ignored elsewhere)
   --cover                Build with coverage counters, for go:runtime/coverage
@@ -173,6 +191,11 @@ Options:
   --android-name <name>  Android display name shown in the launcher
   --android-icon <png>   Android launcher icon PNG file
   --android-config <f>   Android JSON config (appId, appName, abis, permissions, signing)
+  --emit-ios <dir>       Write an iOS WebView Xcode project (Swift + GoRuntime) to <dir>
+  --ios-id <bundleId>    iOS bundle identifier (e.g. com.example.myapp)
+  --ios-name <name>      iOS display name shown on the home screen
+  --ios-icon <png>       iOS app icon PNG file (1024x1024 recommended)
+  --ios-config <f>       iOS JSON config (bundleId, appName, deploymentTarget, signing)
   --sea-config <file>    Embed node:sea assets (a JSON: { "assets": { "key": "path" } })
   --no-typecheck         Skip type-checking
   -h, --help             Show this help
@@ -183,7 +206,9 @@ Examples:
   typenative main.ts --script
   typenative --source main.ts --output app-linux --target linux/arm64 --release
   typenative --source app.ts --emit-android ./android-app --android-id com.example.app
-  typenative --source app.ts --output app.apk --android-id com.example.app`;
+  typenative --source app.ts --output app.apk --android-id com.example.app
+  typenative --source app.ts --emit-ios ./ios-app --ios-id com.example.app
+  typenative --source app.ts --output app.ipa --ios-id com.example.app`;
 }
 
 // Parses argv (without the executable and script): --flag value and
@@ -210,6 +235,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
     androidName: null,
     androidIcon: null,
     androidConfig: null,
+    emitIos: null,
+    iosId: null,
+    iosName: null,
+    iosIcon: null,
+    iosConfig: null,
     seaConfig: null,
     error: ''
   };
@@ -242,6 +272,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
       arg === '--android-name' ||
       arg === '--android-icon' ||
       arg === '--android-config' ||
+      arg === '--emit-ios' ||
+      arg === '--ios-id' ||
+      arg === '--ios-name' ||
+      arg === '--ios-icon' ||
+      arg === '--ios-config' ||
       arg === '--sea-config'
     ) {
       if (value === null) {
@@ -261,6 +296,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
       else if (arg === '--android-name') args.androidName = value;
       else if (arg === '--android-icon') args.androidIcon = value;
       else if (arg === '--android-config') args.androidConfig = value;
+      else if (arg === '--emit-ios') args.emitIos = value;
+      else if (arg === '--ios-id') args.iosId = value;
+      else if (arg === '--ios-name') args.iosName = value;
+      else if (arg === '--ios-icon') args.iosIcon = value;
+      else if (arg === '--ios-config') args.iosConfig = value;
       else args.seaConfig = value;
     } else if (arg.startsWith('-')) {
       args.error = `Unknown option: ${arg}`;
@@ -274,8 +314,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
       return args;
     }
   }
-  if (args.target !== null && args.target !== 'android' && !/^[a-z0-9]+\/[a-z0-9]+$/.test(args.target)) {
-    args.error = `--target expects os/arch (like linux/arm64) or android, got '${args.target}'`;
+  if (
+    args.target !== null &&
+    args.target !== 'android' &&
+    args.target !== 'ios' &&
+    !/^[a-z0-9]+\/[a-z0-9]+$/.test(args.target)
+  ) {
+    args.error = `--target expects os/arch (like linux/arm64), android, or ios, got '${args.target}'`;
   }
   return args;
 }
@@ -306,7 +351,7 @@ export function checkGo(target: string | null): string {
     return `TypeNative needs Go ${MIN_GO_MAJOR}.${MIN_GO_MINOR} or newer; found go${major}.${minor} (https://go.dev/dl/)`;
   }
   if (target !== null) {
-    const checkTarget = target === 'android' ? 'android/arm64' : target;
+    const checkTarget = target === 'android' ? 'android/arm64' : target === 'ios' ? 'ios/arm64' : target;
     const list = runCommand('go', ['tool', 'dist', 'list']);
     const targets = (list.stdout ?? '').split('\n').map((line: string) => line.trim());
     if (!targets.includes(checkTarget)) {
@@ -591,8 +636,30 @@ export function run(opts: RunOptions): void {
     opts.target === 'android' ||
     (opts.target !== null && opts.target.startsWith('android/') && hasAndroidMeta);
 
+  const hasIosMeta = !!(
+    opts.emitIos ||
+    opts.iosId ||
+    opts.iosName ||
+    opts.iosIcon ||
+    opts.iosConfig
+  );
+  const isIosOutput =
+    !!opts.output &&
+    (opts.output.toLowerCase().endsWith('.ipa') || opts.output.toLowerCase().endsWith('.app'));
+  const isIosApp =
+    !!opts.emitIos ||
+    isIosOutput ||
+    opts.target === 'ios' ||
+    (opts.target !== null && opts.target.startsWith('ios/') && hasIosMeta);
+
+  if (isAndroidApp && isIosApp) {
+    console.error('error: cannot combine Android and iOS build options in the same invocation');
+    process.exit(1);
+  }
+
   if (!opts.skipChecks) {
-    const goError = checkGo(isAndroidApp && !opts.target ? 'android' : opts.target);
+    const checkTarget = isAndroidApp && !opts.target ? 'android' : isIosApp && !opts.target ? 'ios' : opts.target;
+    const goError = checkGo(checkTarget);
     if (goError) {
       console.error(`error: ${goError}`);
       process.exit(1);
@@ -600,6 +667,10 @@ export function run(opts: RunOptions): void {
   }
   if (isAndroidApp && opts.scriptMode) {
     console.error('error: --script is not supported for Android apps; use --output <file.apk> or --emit-android <dir>');
+    process.exit(1);
+  }
+  if (isIosApp && opts.scriptMode) {
+    console.error('error: --script is not supported for iOS apps; use --output <file.ipa|file.app> or --emit-ios <dir>');
     process.exit(1);
   }
   if (opts.target && opts.scriptMode && opts.target !== hostTarget()) {
@@ -620,6 +691,21 @@ export function run(opts: RunOptions): void {
     : null;
   if (androidResolved && androidResolved.error) {
     console.error(`error: ${androidResolved.error}`);
+    process.exit(1);
+  }
+  const iosResolved = isIosApp
+    ? resolveIosConfig({
+        bundleId: opts.iosId ?? null,
+        appName: opts.iosName ?? null,
+        icon: opts.iosIcon ?? null,
+        configPath: opts.iosConfig ?? null,
+        target: opts.target,
+        sourcePath,
+        outputPath: opts.output
+      })
+    : null;
+  if (iosResolved && iosResolved.error) {
+    console.error(`error: ${iosResolved.error}`);
     process.exit(1);
   }
   const tsCode: string = opts.tsCode ? opts.tsCode : fs.readFileSync(sourcePath!, 'utf-8');
@@ -645,7 +731,13 @@ export function run(opts: RunOptions): void {
   const goos: string = platform() === 'win32' ? 'windows' : platform();
   // (typed locals: the self-hosted build boxes them into the optional fields)
   const goFile: string = displayPath(path.join(opts.emitGo ?? 'dist', 'code.go'));
-  const targetOs: string = isAndroidApp ? 'android' : opts.target ? opts.target.split('/')[0] : goos;
+  const targetOs: string = isAndroidApp
+    ? 'android'
+    : isIosApp
+      ? 'ios'
+      : opts.target
+        ? opts.target.split('/')[0]
+        : goos;
   const transpileOptions: TranspileOptions = {
     parse: opts.parse,
     tsx: !!sourcePath && sourcePath.endsWith('.tsx'),
@@ -862,6 +954,30 @@ export function run(opts: RunOptions): void {
         process.exit(1);
       }
       console.log(`Created Android APK at: ${opts.output}`);
+    }
+    return;
+  }
+
+  if (isIosApp && iosResolved) {
+    const iosCfg = iosResolved.config;
+    const productName = sanitizeProductName(iosCfg.appName);
+    if (opts.emitIos) {
+      emitIosProject(opts.emitIos, iosCfg, outDir, goFiles, opts.release);
+      console.log(
+        `Created iOS Xcode project at: ${opts.emitIos} (open ${path.join(opts.emitIos, `${productName}.xcodeproj`)} in Xcode)`
+      );
+    }
+    if (opts.output) {
+      const stageDir = path.join('dist', 'ios');
+      fs.rmSync(stageDir, { recursive: true, force: true });
+      emitIosProject(stageDir, iosCfg, outDir, goFiles, opts.release);
+      const iosError = buildIosOutput(stageDir, opts.output, iosCfg, opts.release, runCommand);
+      if (iosError) {
+        console.error(`error: ${iosError}`);
+        process.exit(1);
+      }
+      const kind = opts.output.toLowerCase().endsWith('.ipa') ? 'IPA' : 'app bundle';
+      console.log(`Created iOS ${kind} at: ${opts.output}`);
     }
     return;
   }
