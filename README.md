@@ -25,6 +25,7 @@ npx typenative --source hello.ts --script
 - [CLI reference](#cli-reference)
 - [Writing TypeNative-compatible TypeScript](#writing-typenative-compatible-typescript)
 - [Examples](#examples)
+- [Desktop and Android GUI apps](#desktop-and-android-gui-apps)
 - [How it works](#how-it-works)
 - [Testing and conformance](#testing-and-conformance)
 - [Self-hosted native compiler](#self-hosted-native-compiler)
@@ -36,6 +37,7 @@ npx typenative --source hello.ts --script
 - **Start instantly.** There is no runtime to boot and no JIT to warm up: a hello world starts in ~5 ms vs ~45 ms under Node, which matters for CLI tools that run often.
 - **Run faster.** Code is compiled ahead of time to machine code through Go. CPU-bound work like recursive `fib(35)` runs ~2x faster than Node, and hashing a directory tree of files runs ~3x faster.
 - **Keep your TypeScript.** Same syntax, same types, and Node's own APIs (`node:fs`, `node:http`, `node:crypto`, …) with Node's signatures. The [examples](examples/) run unchanged under both `node` and TypeNative.
+- **Build GUI apps, desktop and Android.** One `@webviewjs/webview` source compiles to a windowed desktop app (`--gui`) or an Android app: a Gradle project with `--emit-android`, or a signed `.apk` with `--output app.apk`. No CGO, no C toolchain, no Android NDK.
 - **Reach into Go.** Import any Go package directly (`import { Println } from 'go:fmt'`) when you need something Node doesn't have.
 - **Know what works.** Type errors and unsupported syntax are reported against your `.ts` lines before anything builds, and every supported feature is backed by a runnable probe in [conformance.md](conformance.md).
 
@@ -45,6 +47,7 @@ Numbers are medians from the [examples/](examples/) benchmarks (Windows 11, Ryze
 
 - [Node.js v26](https://nodejs.org/en) or newer.
 - [Go 1.26](https://go.dev/doc/install) or newer
+- Android only, to build an `.apk` directly: JDK 11+ and the Android SDK (`ANDROID_HOME` or `ANDROID_SDK_ROOT`, with a platform and build-tools). Emitting a Gradle project with `--emit-android` needs only Go.
 
 ## Install
 
@@ -270,40 +273,8 @@ c.inc();
 console.log(`count=${c.count} seen=${seen.get('a')}`);
 ```
 
-A desktop app with a webview window:
-
-```ts
-import { Application } from '@webviewjs/webview';
-
-const app = new Application();
-const win = app.createBrowserWindow({ title: 'Hello', width: 800, height: 600, logical: true });
-win.createWebview({ html: '<h1>Hello from a native window</h1>' });
-app.run();
-```
-
-```sh
-npx typenative --source app.ts --output hello.exe --gui --release
-```
-
-The same source runs under Node.js with the
-[`@webviewjs/webview`](https://www.npmjs.com/package/@webviewjs/webview) npm
-package; compiled programs need neither the package nor a C toolchain. On
-Windows the window embeds the system WebView2. On macOS and Linux, and on
-Windows without the WebView2 runtime, it's Chrome, Edge or Chromium in app mode.
-[conformance.md](conformance.md#native-app-windows-webviewjswebview) lists the
-supported API, and [desktop-notes](examples/desktop-notes/) is a complete app.
-
-The exact same `@webviewjs/webview` source also compiles into an **Android WebView app** (pure Go, zero CGO, no Android NDK required):
-
-```sh
-# Emit a ready-to-open Android Studio / Gradle project (requires only Go)
-npx typenative --source app.ts --emit-android ./android-app --android-id com.example.hello --android-name "Hello"
-
-# Or build a signed APK directly (requires JDK + Android SDK / ANDROID_HOME)
-npx typenative --source app.ts --output hello.apk --android-id com.example.hello --android-name "Hello" --release
-```
-
-Multi-ABI packaging (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), permissions, custom icons, and release keystore signing can be configured via `--android-config android.json`. See [docs/android-webview.md](docs/android-webview.md) and [examples/android-hello/](examples/android-hello/) for full details.
+Desktop and Android GUI apps from one source are covered in
+[their own section](#desktop-and-android-gui-apps) below.
 
 Complete, runnable projects, including Node-vs-TypeNative benchmarks for
 each, live in [examples/](examples/). The flagships are
@@ -320,6 +291,49 @@ upstream TypeScript compiler (`tsc` v6.0.3, 81 files, ~178K lines) to a single
 native binary with 100% byte-for-byte parity across all 23 workloads (including
 incremental `.tsbuildinfo`, `--build` project references, `--watch`, and
 type-checking TypeNative's own `src/`), starting 12.9x faster than Node.
+
+## Desktop and Android GUI apps
+
+Programs written against [`@webviewjs/webview`](https://www.npmjs.com/package/@webviewjs/webview) compile into GUI apps: a native window on the desktop, or an Android app hosting the system WebView. The same source also runs under Node.js with the npm package; compiled programs need neither the package nor a C toolchain.
+
+```ts
+import { Application } from '@webviewjs/webview';
+
+const app = new Application();
+const win = app.createBrowserWindow({ title: 'Hello', width: 800, height: 600, logical: true });
+win.createWebview({ html: '<h1>Hello from a native window</h1>' });
+app.run();
+```
+
+### Desktop
+
+```sh
+npx typenative --source app.ts --output hello.exe --gui --release
+```
+
+`--gui` hides the console window on Windows. On Windows the window embeds the system WebView2. On macOS and Linux, and on Windows without the WebView2 runtime, it's Chrome, Edge or Chromium in app mode. [conformance.md](conformance.md#native-app-windows-webviewjswebview) lists the supported API, and [desktop-notes](examples/desktop-notes/) is a complete app.
+
+### Android
+
+The same source becomes an Android app. Your program is compiled as a pure-Go (`CGO_ENABLED=0`) binary, packaged as `lib/<abi>/libtnapp.so`, and launched by a small Java `MainActivity` that hosts `android.webkit.WebView`. No Android NDK is needed, and the direct APK build runs offline without Gradle.
+
+```sh
+# Emit an Android Studio / Gradle project (needs only Go)
+npx typenative --source app.ts --emit-android ./android-app --android-id com.example.hello --android-name "Hello"
+gradle -p ./android-app assembleDebug
+
+# Or build a signed APK directly (needs JDK 11+ and the Android SDK)
+npx typenative --source app.ts --output hello.apk --android-id com.example.hello --android-name "Hello" --release
+adb install -r hello.apk
+adb logcat -s TypeNative
+```
+
+- **Configuration:** `--android-id`, `--android-name` and `--android-icon` cover the basics. An `--android-config android.json` file also sets the version, `minSdk` / `targetSdk` / `compileSdk`, ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`; default `arm64-v8a`), permissions, orientation, cleartext traffic and release `signing`. CLI flags override the file. `--target android/<arch>` builds a single architecture.
+- **Signing:** without a `signing` block, a debug keystore is created once at `dist/android-debug.keystore` and reused, so the APK installs right away with `adb install`.
+- **Supported API:** windows and webviews, `loadUrl` / `loadHtml`, `evaluateScript`, IPC (`onIpcMessage`, `expose`), `registerProtocol`, notifications, `openFileDialog`, fullscreen, content protection and DevTools (`chrome://inspect`). Desktop-only features (menus, tray icons, window position and size) are safe no-ops.
+- **Runtime:** `node:fs`, `node:http` and `node:sqlite` work, so an app can serve its UI from a local `http://127.0.0.1` server. `os.homedir()` is the app's private files directory, `os.tmpdir()` its cache directory, and `console.log` / `console.error` go to Logcat under the `TypeNative` tag. Rotation keeps the process running and emits `resize`; the Back button walks WebView history first.
+
+[docs/android-webview.md](docs/android-webview.md) has the full reference, and [examples/android-hello/](examples/android-hello/) is a complete app that builds for both desktop and Android.
 
 ## How it works
 
