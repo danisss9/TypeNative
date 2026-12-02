@@ -55,7 +55,7 @@ export type AndroidRunCommand = (name: string, args: string[]) => AndroidCommand
 
 // Minimal valid 16x16 indigo PNG icon used when --android-icon is omitted.
 const DEFAULT_ICON_PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGN0i5vGQApgIkn1qIZRDQAAW+0B37l8hE0AAAAASUVORK5CYII=';
+  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mNITvtIEmIY1TCqYfhqAABsrLoQohLTXQAAAABJRU5ErkJggg==';
 
 export function abiToGoTarget(abi: string): AndroidAbiTarget | null {
   if (abi === 'arm64-v8a') return { abi: 'arm64-v8a', goarch: 'arm64', goarm: '' };
@@ -1322,7 +1322,7 @@ export function buildAndroidApk(
   // 2. Link resources + AndroidManifest.xml -> base APK + R.java
   r = invokeTool(
     tc.aapt2,
-    ['link', '-I', tc.androidJar, '--manifest', manifestPath, '-R', resZip, '--java', genDir, '-o', unalignedApk],
+    ['link', '-I', tc.androidJar, '--manifest', manifestPath, '-R', resZip, '--auto-add-overlay', '--java', genDir, '-o', unalignedApk],
     runCmd
   );
   if (r.status !== 0) return `aapt2 link failed:\n${(r.stderr || r.stdout).trim()}`;
