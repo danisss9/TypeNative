@@ -241,6 +241,89 @@ func (e *TnEventEmitter) removeAllListeners(event ...string) *TnEventEmitter {
 	return e
 }
 
+func TnEmit0(e *TnEventEmitter, event string) bool {
+	if e.state == nil && event != "error" {
+		var matched [4]interface{}
+		mn := 0
+		for i := 0; i < e.inlineN; i++ {
+			if e.inlineEv[i] == event {
+				matched[mn] = e.inlineFn[i]
+				mn++
+			}
+		}
+		if mn == 0 {
+			return false
+		}
+		for i := 0; i < mn; i++ {
+			if f, ok := matched[i].(func()); ok {
+				f()
+			} else {
+				TnInvoke(matched[i])
+			}
+		}
+		return true
+	}
+	return e.emit(event)
+}
+
+func TnEmit1[A any](e *TnEventEmitter, event string, a0 A) bool {
+	if e.state == nil && event != "error" {
+		var matched [4]interface{}
+		mn := 0
+		for i := 0; i < e.inlineN; i++ {
+			if e.inlineEv[i] == event {
+				matched[mn] = e.inlineFn[i]
+				mn++
+			}
+		}
+		if mn == 0 {
+			return false
+		}
+		for i := 0; i < mn; i++ {
+			switch f := matched[i].(type) {
+			case func(A):
+				f(a0)
+			case func():
+				f()
+			default:
+				TnInvoke(matched[i], a0)
+			}
+		}
+		return true
+	}
+	return e.emit(event, a0)
+}
+
+func TnEmit2[A, B any](e *TnEventEmitter, event string, a0 A, a1 B) bool {
+	if e.state == nil && event != "error" {
+		var matched [4]interface{}
+		mn := 0
+		for i := 0; i < e.inlineN; i++ {
+			if e.inlineEv[i] == event {
+				matched[mn] = e.inlineFn[i]
+				mn++
+			}
+		}
+		if mn == 0 {
+			return false
+		}
+		for i := 0; i < mn; i++ {
+			switch f := matched[i].(type) {
+			case func(A, B):
+				f(a0, a1)
+			case func(A):
+				f(a0)
+			case func():
+				f()
+			default:
+				TnInvoke(matched[i], a0, a1)
+			}
+		}
+		return true
+	}
+	return e.emit(event, a0, a1)
+}
+
 func (e *TnEventEmitter) emit(event string, args ...interface{}) bool {
 	if e.state == nil {
 		var matched [4]interface{}
@@ -1056,6 +1139,13 @@ export function registerEvents(r: NodeRegistry): void {
         if (args.length > 0 && c.types[0] !== 'string') {
           r.helper('nodeEventsSymbol');
           args[0] = `TnEventKey(${args[0]})`;
+        }
+        if (name === 'emit' && cls === 'events.EventEmitter' && !c.nodes.some((n: any) => n?.kind === 'SpreadElement')) {
+          if (args.length === 1) return `TnEmit0(${c.recv}.tnEmitter(), ${args[0]})`;
+          if (args.length === 2 && args[1] !== 'nil' && c.types[1] && c.types[1] !== 'nil') return `TnEmit1(${c.recv}.tnEmitter(), ${args[0]}, ${args[1]})`;
+          if (args.length === 3 && args[1] !== 'nil' && args[2] !== 'nil' && c.types[1] && c.types[1] !== 'nil' && c.types[2] && c.types[2] !== 'nil') {
+            return `TnEmit2(${c.recv}.tnEmitter(), ${args[0]}, ${args[1]}, ${args[2]})`;
+          }
         }
         return `${c.recv}.${name}(${args.join(', ')})`;
       };

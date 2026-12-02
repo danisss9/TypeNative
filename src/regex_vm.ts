@@ -65,14 +65,16 @@ type tnRxInst struct {
 }
 
 type tnRxProg struct {
-	insts      []tnRxInst
-	ncaps      int // capture slots
-	nslots     int // capture slots, then loop registers
-	first      *[256]bool // the bytes a match can start with (nil: it can be empty)
-	prefix     string     // the text every match starts with
-	anchored   bool       // it can only match at the input's start
-	contextual bool       // its ^, \\\\b or \\\\B see the text before the match
-	limit      int        // backtracks before RE2 takes over (0: RE2 can't run it)
+	insts        []tnRxInst
+	ncaps        int // capture slots
+	nslots       int // capture slots, then loop registers
+	first        *[256]bool // the bytes a match can start with (nil: it can be empty)
+	prefix       string     // the text every match starts with
+	behindPrefix string     // literal ASCII text required immediately before a match ((?<=lit))
+	wordStart    bool       // match starts with \b before a word byte
+	anchored     bool       // it can only match at the input's start
+	contextual   bool       // its ^, \\\\b or \\\\B see the text before the match
+	limit        int        // backtracks before RE2 takes over (0: RE2 can't run it)
 }
 
 type tnRxFrame struct {
@@ -140,6 +142,27 @@ func (p *tnRxProg) candidate(s string, pos int) int {
 			return -1
 		}
 		return pos + i
+	}
+	if p.behindPrefix != "" {
+		blen := len(p.behindPrefix)
+		from := pos - blen
+		if from < 0 {
+			from = 0
+		}
+		i := strings.Index(s[from:], p.behindPrefix)
+		if i < 0 {
+			return -1
+		}
+		return from + i + blen
+	}
+	if p.wordStart {
+		for pos < len(s) {
+			if p.first[s[pos]] && (pos == 0 || !tnRxWord[s[pos-1]]) {
+				return pos
+			}
+			pos++
+		}
+		return -1
 	}
 	if p.first != nil {
 		for pos < len(s) && !p.first[s[pos]] {
@@ -715,10 +738,45 @@ func tnRxCompile(source string, flags string) *tnRxProg {
 			p.prefix = string(rune(only))
 		}
 	}
+	if p.prefix == "" && !c.icase && bt.root.op == "cat" && len(bt.root.seq) > 0 {
+		if firstNode := bt.root.seq[0]; firstNode.op == "look" && firstNode.behind && !firstNode.negative && firstNode.child != nil {
+			if lit := tnRxAsciiLiteral(firstNode.child); lit != "" {
+				p.behindPrefix = lit
+			}
+		} else if firstNode.op == "anchor" && firstNode.anchor == 'b' && p.first != nil {
+			allWord := true
+			for b, on := range p.first {
+				if on && !tnRxWord[b] {
+					allWord = false
+					break
+				}
+			}
+			if allWord {
+				p.wordStart = true
+			}
+		}
+	}
 	if !tnBtNeedsBacktracking(bt.root) {
 		p.limit = 1 << 22
 	}
 	return p
+}
+
+func tnRxAsciiLiteral(n *tnBtNode) string {
+	if n.op == "char" && n.ch < utf8.RuneSelf {
+		return string(byte(n.ch))
+	}
+	if n.op == "cat" && len(n.seq) > 0 {
+		var b strings.Builder
+		for _, item := range n.seq {
+			if item.op != "char" || item.ch >= utf8.RuneSelf {
+				return ""
+			}
+			b.WriteByte(byte(item.ch))
+		}
+		return b.String()
+	}
+	return ""
 }
 
 // Whether a tree uses what only backtracking can run (RE2 can't take over)
@@ -913,7 +971,14 @@ func (c *tnRxCompiler) repHints(in *tnRxInst, tail []*tnBtNode, end bool) {
 	}
 	var first [256]bool
 	if c.firstOfSeq(tail, &first) {
-		return
+		if tail[0].op == "look" && !tail[0].behind && !tail[0].negative && tail[0].child != nil {
+			first = [256]bool{}
+			if c.firstOf(tail[0].child, &first) {
+				return
+			}
+		} else {
+			return
+		}
 	}
 	count, only, high := 0, 0, false
 	for b, on := range first {
@@ -925,7 +990,7 @@ func (c *tnRxCompiler) repHints(in *tnRxInst, tail []*tnBtNode, end bool) {
 	if count == 1 && !high {
 		in.next = int16(only)
 	}
-	if !in.greedy || high {
+	if !in.greedy || (high && in.set.high) {
 		return
 	}
 	for b, on := range in.set.ascii {

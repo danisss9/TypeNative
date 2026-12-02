@@ -5063,6 +5063,10 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         if (elementType === 'string') useHelper('regexMatch');
         return `TnPtrValue(${elementType === 'string' ? 'TnMatchGroup' : 'TnAtPtr'}(${visit(node.expression)}, ${numericIndex(node.argumentExpression)}))`;
       }
+      const intIdx = intIndexExpr(node.argumentExpression);
+      if (intIdx) {
+        return `TnAtInt(${visit(node.expression)}, ${intIdx})`;
+      }
       return `TnAt(${visit(node.expression)}, ${numericIndex(node.argumentExpression)})`;
     }
     const writeIdx = intIndexExpr(node.argumentExpression);
@@ -6691,10 +6695,46 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     // own override) uses that very method; methods aren't per-instance in Go
     const methodIdentity = methodIdentityComparison(node);
     if (methodIdentity !== undefined) return methodIdentity;
-    // out += s on a string accumulator: appended to its builder
-    if (node.operatorToken.kind === 'PlusEqualsToken' && isIdentifier(node.left) && isStringAccumulatorRef(node.left)) {
-      const rightType = inferExpressionType(node.right);
-      return `${getSafeName(node.left.text)}.WriteString(${rightType === 'string' ? visit(node.right) : jsStringOf(visit(node.right), rightType)})`;
+    // out += s or out = out + a + b on a string accumulator: appended piece-by-piece to its builder
+    if ((node.operatorToken.kind === 'PlusEqualsToken' || node.operatorToken.kind === 'EqualsToken') && isIdentifier(node.left) && isStringAccumulatorRef(node.left)) {
+      const builderName = getSafeName(node.left.text);
+      const parts: AstNode[] = [];
+      if (node.operatorToken.kind === 'PlusEqualsToken') {
+        const collectPlus = (e: AstNode): void => {
+          const u = unwrapParentheses(e);
+          if (isBinaryExpression(u) && u.operatorToken.kind === 'PlusToken' &&
+            (inferExpressionType(u.left) === 'string' || inferExpressionType(u.right) === 'string')) {
+            collectPlus(u.left);
+            collectPlus(u.right);
+            return;
+          }
+          parts.push(u);
+        };
+        collectPlus(node.right);
+      } else {
+        let leftmost = node.right;
+        while (isBinaryExpression(leftmost) && leftmost.operatorToken.kind === 'PlusToken') {
+          parts.unshift(leftmost.right);
+          leftmost = leftmost.left;
+        }
+      }
+      const writes: string[] = [];
+      let needsNumBuf = false;
+      for (const part of parts) {
+        const intIdx = intIndexExpr(part);
+        if (intIdx) {
+          importedPackages.add('strconv');
+          needsNumBuf = true;
+          writes.push(`${builderName}.Write(strconv.AppendInt(__snb[:0], int64(${intIdx}), 10))`);
+        } else {
+          const partType = inferExpressionType(part);
+          writes.push(`${builderName}.WriteString(${partType === 'string' ? visit(part) : jsStringOf(visit(part), partType)})`);
+        }
+      }
+      if (needsNumBuf) {
+        return `{ var __snb [24]byte; ${writes.join('; ')} }`;
+      }
+      return writes.join('; ');
     }
     if (isAssignmentOperatorKind(node.operatorToken.kind) && !isStatementPosition(node)) {
       return visitAssignmentValue(node);
@@ -7512,6 +7552,51 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         return `${target} = TnStrAppend(${target}, ${rightType === 'string' ? visit(node.right) : jsStringOf(visit(node.right), rightType)})`;
       }
       return `${target} += ${rightType === 'string' ? visit(node.right) : jsStringOf(visit(node.right), rightType)}`;
+    }
+    if (op === '==' || op === '!=') {
+      const asExactInt32Side = (side: AstNode): { code: string; isExpr: boolean } | undefined => {
+        const c = exactLiteralInt32(side);
+        if (c !== undefined) return { code: `int32(${c})`, isExpr: false };
+        const u = unwrapParentheses(side);
+        if (isIdentifier(u) && intLocalReads.has(u)) {
+          const info = intLocalReads.get(u)!;
+          return { code: info.kind === 'int32' ? info.name : `int32(${info.name})`, isExpr: true };
+        }
+        if (isBinaryExpression(u) && bitwiseOps[u.operatorToken.kind] && bitwiseOps[u.operatorToken.kind] !== '>>>' &&
+          inferExpressionType(u.left) !== '*tnbig.Int' && inferExpressionType(u.right) !== '*tnbig.Int') {
+          const b = bitwiseInt(u, bitwiseOps[u.operatorToken.kind]);
+          if (!b.unsigned) return { code: b.code, isExpr: true };
+        }
+        return undefined;
+      };
+      const li = asExactInt32Side(node.left);
+      const ri = asExactInt32Side(node.right);
+      if (li && ri && (li.isExpr || ri.isExpr)) {
+        return `(${li.code} ${op} ${ri.code})`;
+      }
+    }
+    if (op === '<' || op === '<=' || op === '>' || op === '>=') {
+      const asIntSide = (side: AstNode): { code: string; isVar: boolean } | undefined => {
+        const u = unwrapParentheses(side);
+        if (isIdentifier(u) && intLocalReads.has(u)) {
+          const info = intLocalReads.get(u)!;
+          return { code: info.kind === 'int' ? info.name : `int(${info.name})`, isVar: true };
+        }
+        const c = exactLiteralInt32(u);
+        if (c !== undefined) return { code: `${c}`, isVar: false };
+        if (isPropertyAccessExpression(u) && !hasQuestionDot(u) && isIdentifier(u.name) && u.name.text === 'length') {
+          const baseT = inferExpressionType(u.expression);
+          if (baseT?.startsWith('[]') || baseT === '[]byte') {
+            return { code: `len(${visit(u.expression)})`, isVar: false };
+          }
+        }
+        return undefined;
+      };
+      const li = asIntSide(node.left);
+      const ri = asIntSide(node.right);
+      if (li && ri && (li.isVar || ri.isVar)) {
+        return `(${li.code} ${op} ${ri.code})`;
+      }
     }
     return `${visit(node.left)} ${op} ${visit(node.right)}`;
   } else if (isParenthesizedExpression(node)) {
@@ -12341,10 +12426,14 @@ function visitSelfAppend(target: AstNode, sum: AstNode): string | undefined {
   return `${code} = TnStrAppend(${code}, ${rendered.join(' + ')})`;
 }
 
+// Compile-time int32 constants propagated from immutable `const` declarations
+const constInt32Values = new WeakMap<AstNode, number>();
+
 // A numeric literal (or a negated one, in parentheses or not) as JS ToInt32
 // sees it, or undefined for any other expression
 function literalInt32(node: AstNode): number | undefined {
   while (isParenthesizedExpression(node)) node = node.expression;
+  if (isIdentifier(node) && constInt32Values.has(node)) return constInt32Values.get(node);
   let sign = 1;
   if (isPrefixUnaryExpression(node) && (node.operator === 'MinusToken' || node.operator === 'PlusToken')) {
     if (node.operator === 'MinusToken') sign = -1;
@@ -12364,6 +12453,32 @@ function literalInt32(node: AstNode): number | undefined {
   const value = Number(String(node.text).replace(/_/g, ''));
   if (!Number.isFinite(value)) return undefined;
   return (sign * value) | 0;
+}
+
+// Like literalInt32, but only when the value is ALREADY an exact signed 32-bit
+// integer (never truncating floats like 0.1 or dropping -0).
+function exactLiteralInt32(node: AstNode): number | undefined {
+  while (isParenthesizedExpression(node)) node = node.expression;
+  if (isIdentifier(node) && constInt32Values.has(node)) return constInt32Values.get(node);
+  let sign = 1;
+  if (isPrefixUnaryExpression(node) && (node.operator === 'MinusToken' || node.operator === 'PlusToken')) {
+    if (node.operator === 'MinusToken') sign = -1;
+    node = node.operand;
+    while (isParenthesizedExpression(node)) node = node.expression;
+  }
+  if (sign === 1 && isBinaryExpression(node)) {
+    const op = bitwiseOps[node.operatorToken.kind];
+    if (!op || op === '>>>') return undefined;
+    const a = literalInt32(node.left);
+    const b = literalInt32(node.right);
+    if (a === undefined || b === undefined) return undefined;
+    const folded: Record<string, number> = { '&': a & b, '|': a | b, '^': a ^ b, '<<': a << b, '>>': a >> b };
+    return folded[op] | 0;
+  }
+  if (!isNumericLiteral(node)) return undefined;
+  const value = sign * Number(String(node.text).replace(/_/g, ''));
+  if (!Number.isInteger(value) || Object.is(value, -0) || value < -2147483648 || value > 2147483647) return undefined;
+  return value | 0;
 }
 
 function visitBitwise(node: AstNode, op: string): string | undefined {
@@ -12513,7 +12628,7 @@ function bitwiseMutVarIn(name: string, scopes: AstNode[]): { reads: AstNode[]; w
         child = up;
         up = up.parent;
       }
-      if (up && isBinaryExpression(up) && up.left === child) {
+      if (up && isBinaryExpression(up) && up.left === child && isAssignmentOperatorKind(up.operatorToken.kind)) {
         if (BITWISE_ASSIGN_KINDS.has(up.operatorToken.kind)) {
           // Statement-level compound assignment only (its value is not used as float64)
           if (up.parent && up.parent.kind === 'ExpressionStatement') {
@@ -12531,14 +12646,10 @@ function bitwiseMutVarIn(name: string, scopes: AstNode[]): { reads: AstNode[]; w
           ok = false;
           return;
         }
+        ok = false;
+        return;
       }
-      const isBitwiseRead = !!up && (
-        (isBinaryExpression(up) && !!bitwiseOps[up.operatorToken.kind]) ||
-        (isBinaryExpression(up) && BITWISE_ASSIGN_KINDS.has(up.operatorToken.kind) && up.right === child) ||
-        (isPrefixUnaryExpression(up) && up.operator === 'TildeToken') ||
-        (isMathImulCall(up) && (up.arguments?.[0] === child || up.arguments?.[1] === child))
-      );
-      if (!isBitwiseRead) {
+      if (up && (isPrefixUnaryExpression(up) || isPostfixUnaryExpression(up)) && (up.operator === 'PlusPlusToken' || up.operator === 'MinusMinusToken')) {
         ok = false;
         return;
       }
@@ -12573,14 +12684,16 @@ function int32Operand(node: AstNode): string {
   return `TnInt32(${asFloatOperand(node, visit(node))})`;
 }
 
-// Mutable int32 local: `let h = 0x811c9dc5;` in a block where every read/write is bitwise or Math.imul
+// Mutable int32 local: `let h = 0x811c9dc5;` in a block (or main top-level) where every write is bitwise or int32-producing
 function visitInt32MutLocal(node: AstNode): string | undefined {
   const list = node.declarationList;
   if (!list || list.declarationKind !== 'let' || (list.declarations ?? []).length !== 1) return undefined;
   const block = node.parent;
-  if (!block || (block.kind !== 'Block' && block.kind !== 'CaseClause' && block.kind !== 'DefaultClause')) return undefined;
+  const isMainSF = block?.kind === 'SourceFile' && !emittingModuleFile;
+  if (!block || (block.kind !== 'Block' && block.kind !== 'CaseClause' && block.kind !== 'DefaultClause' && !isMainSF)) return undefined;
   const decl = list.declarations[0];
   if (!isIdentifier(decl.name) || decl.type || !decl.initializer) return undefined;
+  if (isMainSF && (decl.tnForwardDeclared || mainGlobalVarNames.has(decl.name.text))) return undefined;
   const init = unwrapParentheses(decl.initializer);
   if (!isInt32ProducingExpr(init)) return undefined;
   const name: string = decl.name.text;
@@ -12695,39 +12808,45 @@ function visitIntCounterFor(node: AstNode): string | undefined {
   return `for ${goName} := ${value}; ${node.condition ? toGoCondition(node.condition) : ''}; ${step}${visitLoopBody(node.statement)}`;
 }
 
-// const x = <bitwise expression> in a block, x an integer local (int32): the
+// const x = <bitwise or int32 literal> in a block (or main top-level), x an integer local (int32): the
 // declaration with x a Go int32, or undefined
 function visitInt32Const(node: AstNode): string | undefined {
   const list = node.declarationList;
   if (!list || list.declarationKind !== 'const' || (list.declarations ?? []).length !== 1) return undefined;
   const block = node.parent;
-  if (!block || (block.kind !== 'Block' && block.kind !== 'CaseClause' && block.kind !== 'DefaultClause')) return undefined;
+  const isMainSF = block?.kind === 'SourceFile' && !emittingModuleFile;
+  if (!block || (block.kind !== 'Block' && block.kind !== 'CaseClause' && block.kind !== 'DefaultClause' && !isMainSF)) return undefined;
   const decl = list.declarations[0];
   if (!isIdentifier(decl.name) || decl.type || !decl.initializer) return undefined;
+  if (isMainSF && (decl.tnForwardDeclared || mainGlobalVarNames.has(decl.name.text))) return undefined;
   const init = unwrapParentheses(decl.initializer);
-  if (!isBinaryExpression(init)) return undefined;
-  const bitOp = bitwiseOps[init.operatorToken.kind];
-  if (!bitOp || bitOp === '>>>') return undefined;
-  if (inferExpressionType(init.left) === '*tnbig.Int' || inferExpressionType(init.right) === '*tnbig.Int') return undefined;
+  const litVal = exactLiteralInt32(init);
+  let valueCode: string | undefined;
+  if (litVal !== undefined) {
+    valueCode = String(litVal);
+  } else if (isBinaryExpression(init)) {
+    const bitOp = bitwiseOps[init.operatorToken.kind];
+    if (!bitOp || bitOp === '>>>') return undefined;
+    if (inferExpressionType(init.left) === '*tnbig.Int' || inferExpressionType(init.right) === '*tnbig.Int') return undefined;
+    const value = bitwiseInt(init, bitOp);
+    if (value.unsigned) return undefined;
+    valueCode = value.code;
+  } else {
+    return undefined;
+  }
   const name: string = decl.name.text;
   const statements: AstNode[] = block.statements ?? [];
   const at = statements.indexOf(node);
   const reads = intLocalReadsIn(name, statements.slice(at + 1));
   // (before it, in the same block: not ours to change)
   if (!reads || intLocalReadsIn(name, statements.slice(0, at)) === undefined) return undefined;
-  const code = visitNode(node);
   const goName = getSafeName(name);
-  const head = `${goName} := float64(`;
-  const trimmed = code.trimStart();
-  if (!trimmed.startsWith(head)) return undefined;
-  const close = goParenEnd(trimmed, head.length - 1);
-  if (close < 0 || variableGoTypes.get(name) !== 'float64') return undefined;
-  const rest = trimmed.slice(close + 1);
-  if (!/^\s*;?\s*(_ = [A-Za-z0-9_]+;?\s*)?$/.test(rest)) return undefined;
-  const value = bitwiseInt(init, bitOp);
-  if (value.unsigned) return undefined;
-  for (const r of reads) intLocalReads.set(r, { name: goName, kind: 'int32' });
-  return `${goName} := int32(${value.code})${rest}`;
+  variableGoTypes.set(name, 'float64');
+  for (const r of reads) {
+    intLocalReads.set(r, { name: goName, kind: 'int32' });
+    if (litVal !== undefined) constInt32Values.set(r, litVal);
+  }
+  return `${goName} := int32(${valueCode});\n\t_ = ${goName};\n\t`;
 }
 
 // A bitwise operand that is itself a (non-bigint) bitwise expression: its
@@ -14092,7 +14211,11 @@ function emitTypedDispatchers(): string {
     const mapFast = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tvar __fn interface{}\n\t\tvar __has bool\n\t\tif __s := ${icName}.find(__m.shape); __s != nil {\n\t\t\t__fn, __has = __m.vals[__s.idx], true\n\t\t} else {\n\t\t\t__fn, __has = tnMapGetStrIC(__m, ${toGoStringLiteral(d.method)}, &${icName})\n\t\t}\n\t\tif __has {\n\t\t\tif __f, __ok := __fn.(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
     const boxed = `TnCall_${dispatcherSuffix(d.method)}(${['__recv', ...argNames].join(', ')})`;
     const fallback = d.result === '' ? `\t${boxed}\n` : d.result === 'interface{}' ? `\treturn ${boxed}\n` : `\treturn TnAs[${d.result}](${boxed})\n`;
-    out.push(`var ${icName} tnPIC\nfunc TnCall_${name}(${['__recv interface{}', ...params].join(', ')})${d.result ? ` ${d.result}` : ''} {\n${body}${mapFast}${fallback}}`);
+    const sigArgs = ['__recv interface{}', ...params].join(', ');
+    const callArgs = ['__recv', ...argNames].join(', ');
+    const resStr = d.result ? ` ${d.result}` : '';
+    const slowCall = d.result ? `\treturn tnCallSlow_${name}(${callArgs})\n` : `\ttnCallSlow_${name}(${callArgs})\n`;
+    out.push(`var ${icName} tnPIC\nfunc TnCall_${name}(${sigArgs})${resStr} {\n${body}${slowCall}}\n\n//go:noinline\nfunc tnCallSlow_${name}(${sigArgs})${resStr} {\n${mapFast}${fallback}}`);
   }
   return out.join('\n\n');
 }
@@ -14184,7 +14307,7 @@ function emitTypedAccessors(): string {
       .join('\n');
     if (a.kind === 'get') {
       const fallback = a.goType === 'interface{}' ? `TnGetRef(__recv, ${propLit})` : `TnAs[${a.goType}](TnGetRef(__recv, ${propLit}))`;
-      out.push(`func TnAccGet_${name}(__recv interface{}) ${a.goType} {\n\tswitch o := __recv.(type) {\n${cases}\n\t}\n\treturn ${fallback}\n}`);
+      out.push(`func TnAccGet_${name}(__recv interface{}) ${a.goType} {\n\tswitch o := __recv.(type) {\n${cases}\n\t}\n\treturn tnAccGetSlow_${name}(__recv)\n}\n\n//go:noinline\nfunc tnAccGetSlow_${name}(__recv interface{}) ${a.goType} {\n\treturn ${fallback}\n}`);
     } else {
       out.push(`func TnAccSet_${name}(__recv interface{}, __v ${a.goType}) {\n\tswitch o := __recv.(type) {\n${cases}\n\t}\n\tTnSet(__recv, ${propLit}, __v)\n}`);
     }
@@ -15932,7 +16055,8 @@ function mergeObjectUnionMembers(members: AstNode[]): string {
     // member without the field reads the zero value, as the merged struct's
     // fields of the members' own types are shared — a narrowed member view
     // (Place | SpreadPattern as a Place) writes through to the original)
-    const primitiveShared = bare.size === 1 && ['bool', 'string', 'float64'].includes([...bare][0]) && presence.get(name)! < members.length;
+    const bareType = [...bare][0];
+    const primitiveShared = bare.size === 1 && (['bool', 'string', 'float64'].includes(bareType) || enumNames.has(bareType)) && presence.get(name)! < members.length;
     if (presence.get(name)! < members.length && !primitiveShared) goType = makeNullableType(goType);
     return `${goFieldName(name)} ${goType}`;
   });
@@ -18282,19 +18406,38 @@ function isInOwnInitializer(expr: AstNode): boolean {
   return true;
 }
 
-// Local strings built up with += in a loop (let out = ''; … out += s): a
+// Local strings built up with += or s = s + ... in a loop: a
 // strings.Builder, as each += on a Go string copies all of it
 const stringAccumulators = new Set<AstNode>();
+
+function selfPlusLeftmost(rhs: AstNode, name: string): AstNode | undefined {
+  if (!isBinaryExpression(rhs) || rhs.operatorToken.kind !== 'PlusToken') return undefined;
+  let cur = rhs;
+  while (isBinaryExpression(cur) && cur.operatorToken.kind === 'PlusToken') {
+    cur = cur.left;
+  }
+  return isIdentifier(cur) && cur.text === name ? cur : undefined;
+}
+
+function isInsideNode(n: AstNode, ancestor: AstNode): boolean {
+  for (let p: AstNode | undefined = n; p; p = p.parent) {
+    if (p === ancestor) return true;
+  }
+  return false;
+}
 
 function isStringAccumulator(decl: AstNode): boolean {
   if (!isIdentifier(decl.name) || !decl.initializer || decl.type && decl.type.kind !== 'StringKeyword') return false;
   const list = decl.parent;
   if (list?.declarationKind !== 'let' || (list.declarations ?? []).length !== 1) return false;
   const fn = getEnclosingFunction(decl);
-  if (!fn || !fn.body || !isBlock(fn.body) || inferExpressionType(decl.initializer) !== 'string') return false;
+  const scope = fn ? (fn.body && isBlock(fn.body) ? fn.body : undefined)
+    : (list.parent?.parent && isBlock(list.parent.parent) ? list.parent.parent : undefined);
+  if (!scope || inferExpressionType(decl.initializer) !== 'string') return false;
   const name: string = decl.name.text;
   let appendsInLoop = false;
   let other = false;
+  const allowedSelfReads = new Set<AstNode>();
   const loopKinds = new Set(['ForStatement', 'ForOfStatement', 'ForInStatement', 'WhileStatement', 'DoStatement']);
   const walk = (n: AstNode): void => {
     if (other) return;
@@ -18302,11 +18445,21 @@ function isStringAccumulator(decl: AstNode): boolean {
       const parent = n.parent;
       // (used in a closure — read or appended to there —: not an accumulator)
       if (getEnclosingFunction(n) !== fn) other = true;
-      else if (isBinaryExpression(parent) && parent.left === n && isAssignmentOperatorKind(parent.operatorToken.kind)) {
-        // (only `name += s;` as a statement)
-        if (parent.operatorToken.kind !== 'PlusEqualsToken' || !isExpressionStatement(parent.parent)) other = true;
-        else {
-          for (let a = parent.parent; a && a !== fn; a = a.parent) if (loopKinds.has(a.kind)) appendsInLoop = true;
+      else if (allowedSelfReads.has(n)) {
+        // leftmost `name` in `name = name + ...`
+      } else if (isBinaryExpression(parent) && parent.left === n && isAssignmentOperatorKind(parent.operatorToken.kind)) {
+        if (parent.operatorToken.kind === 'PlusEqualsToken' && isExpressionStatement(parent.parent)) {
+          for (let a = parent.parent; a && a !== scope; a = a.parent) if (loopKinds.has(a.kind)) appendsInLoop = true;
+        } else if (parent.operatorToken.kind === 'EqualsToken' && isExpressionStatement(parent.parent)) {
+          const selfLeft = selfPlusLeftmost(parent.right, name);
+          if (selfLeft) {
+            allowedSelfReads.add(selfLeft);
+            for (let a = parent.parent; a && a !== scope; a = a.parent) if (loopKinds.has(a.kind)) appendsInLoop = true;
+          } else {
+            other = true;
+          }
+        } else {
+          other = true;
         }
       } else if (isPrefixUnaryExpression(parent) || isPostfixUnaryExpression(parent)) {
         // (++: not an accumulator)
@@ -18317,16 +18470,20 @@ function isStringAccumulator(decl: AstNode): boolean {
     }
     for (const child of childNodes(n)) walk(child);
   };
-  walk(fn.body);
+  walk(scope);
   return appendsInLoop && !other;
 }
 
-// Whether an identifier names a string accumulator declared in its function
+// Whether an identifier names a string accumulator declared in its function or block
 function isStringAccumulatorRef(n: AstNode): boolean {
   if (stringAccumulators.size === 0 || !isIdentifier(n)) return false;
   const fn = getEnclosingFunction(n);
   for (const decl of stringAccumulators) {
-    if (decl.name.text === n.text && getEnclosingFunction(decl) === fn) return true;
+    if (decl.name.text === n.text && getEnclosingFunction(decl) === fn) {
+      if (fn) return true;
+      const scope = decl.parent?.parent?.parent;
+      if (scope && isInsideNode(n, scope)) return true;
+    }
   }
   return false;
 }
@@ -20356,6 +20513,7 @@ function hasShortCircuitOrClosure(code: string): boolean {
 // fast loop and unwraps immutable interface{} loop variables to *TnMap once per iteration
 interface LoopICEntry {
   icExpr: string;
+  keyLit: string;
   slotVar: string;
   shVar: string;
   idxVar: string;
@@ -20363,13 +20521,14 @@ interface LoopICEntry {
   onLoopVar: boolean;
   needsNum: boolean;
   needsAny: boolean;
+  needsLen: boolean;
 }
 interface LoopICScope {
   mapVars: Map<string, string>;
   usedMapVars: Set<string>;
   icByKey: Map<string, LoopICEntry>; // key = `${objVar}|${keyLit}` or icExpr
   icList: LoopICEntry[];
-  icOrder: LoopICEntry[];
+  icNonLoopOrder: LoopICEntry[];
   fastMode: boolean;
   shapeGuarded: boolean;
   replayIdx: number;
@@ -20378,30 +20537,42 @@ let activeLoopICScope: LoopICScope | undefined;
 
 function loopICEntry(icExpr: string, objVar: string, keyLit: string, kind: 'num' | 'any' | 'len'): LoopICEntry | undefined {
   if (!activeLoopICScope) return undefined;
-  if (!activeLoopICScope.fastMode) {
-    return activeLoopICScope.icOrder[activeLoopICScope.replayIdx++];
-  }
   const onLoopVar = activeLoopICScope.mapVars.has(objVar);
+  if (!activeLoopICScope.fastMode) {
+    if (onLoopVar) {
+      const e = activeLoopICScope.icByKey.get(`${objVar}|${keyLit}`);
+      return e && e.keyLit === keyLit ? e : undefined;
+    }
+    const e = activeLoopICScope.icNonLoopOrder[activeLoopICScope.replayIdx];
+    if (e && e.keyLit === keyLit) {
+      activeLoopICScope.replayIdx++;
+      return e;
+    }
+    return undefined;
+  }
   // Share a single IC slot for repeated accesses to the same (objVar, keyLit) on a loop-immutable var
   const dedupKey = onLoopVar ? `${objVar}|${keyLit}` : icExpr;
   let entry = activeLoopICScope.icByKey.get(dedupKey);
   if (!entry) {
     entry = {
       icExpr,
+      keyLit,
       slotVar: getTempName('ics'),
       shVar: getTempName('icsh'),
       idxVar: getTempName('icix'),
       maskVar: getTempName('icmk'),
       onLoopVar,
       needsNum: false,
-      needsAny: false
+      needsAny: false,
+      needsLen: false
     };
     activeLoopICScope.icByKey.set(dedupKey, entry);
     activeLoopICScope.icList.push(entry);
   }
   if (kind === 'num') entry.needsNum = true;
-  else if (kind === 'any' || kind === 'len') entry.needsAny = true;
-  activeLoopICScope.icOrder.push(entry);
+  else if (kind === 'len') entry.needsLen = true;
+  else if (kind === 'any') entry.needsAny = true;
+  if (!onLoopVar) activeLoopICScope.icNonLoopOrder.push(entry);
   return entry;
 }
 
@@ -20506,11 +20677,11 @@ function expandTopLevelIC(code: string): { pre: string[]; expr: string } {
                 }
               } else if (fn === 'TnGetLengthIC') {
                 if (directMap) {
-                  pre.push(`${vName}, ${okName} := tnLenOfVal(${mapVar}_vals[${icEnt!.idxVar}], ${mapVar}_asc&${icEnt!.maskVar} != 0); if !${okName} { ${vName} = tnGetLengthICSlow(${objVar}, ${keyExpr}, ${effIC}) }`);
+                  out += `${mapVar}_nums[${icEnt!.idxVar}]`;
                 } else {
                   pre.push(`${vName}, ${okName} := ${hitLen}; if !${okName} { ${vName} = tnGetLengthICSlow(${objVar}, ${keyExpr}, ${effIC}) }`);
+                  out += vName;
                 }
-                out += vName;
               }
               i = end + 1;
               continue;
@@ -21430,6 +21601,71 @@ function getNullishEmitType(node: AstNode): string | undefined {
   return (inChain ? undefined : inferExpectedTypeFromContext(node)) || getNullishResultType(node);
 }
 
+// Flattens a simple optional-chaining property chain (a?.b?.c) directly into
+// nested `if` guards inside visitNullishCoalescingExpression, avoiding nested
+// IIFEs and heap-escaped *T boxing for non-pointer terminal fields.
+function flattenOptionalChainInNullish(operand: AstNode, resultType: string): string | undefined {
+  let cur = unwrapParentheses(operand);
+  const segs: AstNode[] = [];
+  let hasOpt = false;
+  while (isPropertyAccessExpression(cur) && isIdentifier(cur.name)) {
+    if (isUndeclaredClassMember(cur)) return undefined;
+    if (hasQuestionDot(cur)) hasOpt = true;
+    segs.push(cur);
+    cur = unwrapParentheses(cur.expression);
+  }
+  if (!hasOpt || segs.length === 0) return undefined;
+  segs.reverse();
+  const rootNode = cur;
+  const rootType = inferExpressionType(rootNode);
+  if (!rootType || !rootType.startsWith('*') || rootType.startsWith('*TnMap[') || rootType.startsWith('*[]') ||
+    rootType === '*float64' || rootType === '*string' || rootType === '*bool') {
+    return undefined;
+  }
+  const fields: { propName: string; nameNode: AstNode; isGetter: boolean; className: string; fieldType: string }[] = [];
+  let baseType = rootType;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (!baseType.startsWith('*') || baseType.startsWith('*TnMap[') || baseType.startsWith('*[]') ||
+      baseType === '*float64' || baseType === '*string' || baseType === '*bool') {
+      return undefined;
+    }
+    const className = baseType.replace(/^\*/, '').replace(/\[.*\]$/, '');
+    const propName = seg.name.text;
+    const fieldType = declaredMemberType(className, propName) ?? getStructFieldGoType(className, propName);
+    if (!fieldType || fieldType === 'interface{}' || fieldType.startsWith('*[]')) return undefined;
+    const isGetter = classGetterMethods.has(`${className}.${propName}`);
+    fields.push({ propName, nameNode: seg.name, isGetter, className, fieldType });
+    baseType = fieldType;
+  }
+  const temps: string[] = [];
+  for (let i = 0; i < segs.length; i++) temps.push(getTempName('opt'));
+  const accessOf = (recv: string, f: { propName: string; nameNode: AstNode; isGetter: boolean; className: string }) => {
+    if (f.isGetter) {
+      useNodeHelperForGetter(f.className, f.propName);
+      return `${recv}.Get_${visit(f.nameNode)}()`;
+    }
+    return `${recv}.${visit(f.nameNode)}`;
+  };
+  let body: string;
+  const last = fields[fields.length - 1];
+  const lastRecv = temps[temps.length - 1];
+  const lastExpr = accessOf(lastRecv, last);
+  if (isNilableGoType(last.fieldType)) {
+    const leafTmp = getTempName('optv');
+    body = `if ${leafTmp} := ${lastExpr}; ${leafTmp} != nil { return ${convertGoValue(leafTmp, last.fieldType, resultType)} }`;
+  } else if (enumBaseTypes.get(last.fieldType) === 'string') {
+    const leafTmp = getTempName('optv');
+    body = `if ${leafTmp} := ${lastExpr}; ${leafTmp} != "" { return ${convertGoValue(leafTmp, last.fieldType, resultType)} }`;
+  } else {
+    body = `return ${convertGoValue(lastExpr, last.fieldType, resultType)}`;
+  }
+  for (let i = fields.length - 2; i >= 0; i--) {
+    body = `if ${temps[i + 1]} := ${accessOf(temps[i], fields[i])}; ${temps[i + 1]} != nil { ${body} }`;
+  }
+  return `if ${temps[0]} := ${visit(rootNode)}; ${temps[0]} != nil { ${body} }`;
+}
+
 // a ?? b ?? c: operands are tried in order; map lookups (comma-ok) and nil-able
 // values may be missing, anything else is always defined and ends the chain
 function visitNullishCoalescingExpression(node: AstNode): string {
@@ -21439,6 +21675,11 @@ function visitNullishCoalescingExpression(node: AstNode): string {
   for (let i = 0; i < operands.length; i++) {
     const operand = operands[i];
     const isLast = i === operands.length - 1;
+    const flatOpt = isLast ? undefined : flattenOptionalChainInNullish(operand, resultType);
+    if (flatOpt) {
+      steps.push(flatOpt);
+      continue;
+    }
     const tmp = getTempName('nullish');
     const lookup = isLast ? undefined : getMapLookup(operand);
     const operandType = inferExpressionType(operand);
@@ -34571,8 +34812,8 @@ func tnMapGetStr(m *TnMap[string, interface{}], key string) (interface{}, bool) 
 		}
 		return nil, false
 	}
-	if m.accessors != nil {
-		if a, ok := m.accessors[key]; ok {
+	if m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[key]; ok {
 			if a.Get == nil {
 				return nil, true
 			}
@@ -34619,6 +34860,10 @@ func tnMapEnsureNums(m *TnMap[string, interface{}], n int) {
 		m.nums = m.nums[:n]
 		return
 	}
+	if m.nums == nil && n <= len(m.inlineNums) {
+		m.nums = m.inlineNums[:n:len(m.inlineNums)]
+		return
+	}
 	c := cap(m.nums) * 2
 	if c < n {
 		c = n
@@ -34639,7 +34884,9 @@ func tnMapSetFloat(m *TnMap[string, interface{}], key string, val float64) {
 				tnMapEnsureNums(m, len(keys))
 				mask := uint32(1) << uint(i)
 				if m.isNum&mask == 0 {
-					m.vals[i] = nil
+					if i < len(m.vals) {
+						m.vals[i] = nil
+					}
 					m.isNum |= mask
 					m.isASCII &^= mask
 				}
@@ -34652,7 +34899,9 @@ func tnMapSetFloat(m *TnMap[string, interface{}], key string, val float64) {
 					tnMapEnsureNums(m, len(keys))
 					mask := uint32(1) << uint(i)
 					if m.isNum&mask == 0 {
-						m.vals[i] = nil
+						if i < len(m.vals) {
+							m.vals[i] = nil
+						}
 						m.isNum |= mask
 						m.isASCII &^= mask
 					}
@@ -34683,9 +34932,7 @@ func tnMapSetFloat(m *TnMap[string, interface{}], key string, val float64) {
 					m.indexKeys = true
 				}
 			}
-			if idx == 0 && cap(m.vals) == 0 {
-				m.vals = make([]interface{}, 1, 4)
-			} else {
+			if len(m.vals) > 0 {
 				m.vals = append(m.vals, nil)
 			}
 			tnMapEnsureNums(m, idx+1)
@@ -34696,8 +34943,8 @@ func tnMapSetFloat(m *TnMap[string, interface{}], key string, val float64) {
 		m.keyMode = 1
 		m.promote()
 	}
-	if m.accessors != nil {
-		if a, ok := m.accessors[key]; ok {
+	if m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[key]; ok {
 			if a.Set != nil {
 				a.Set(val)
 			}
@@ -34714,22 +34961,56 @@ func tnMapSetFloat(m *TnMap[string, interface{}], key string, val float64) {
 }
 
 func tnMapSetStr(m *TnMap[string, interface{}], key string, val interface{}) {
+	// Unwrap nullable primitive pointers (*string/*float64/*bool) stored into dynamic objects
+	switch p := val.(type) {
+	case *string:
+		if p == nil {
+			val = nil
+		} else {
+			val = *p
+		}
+	case *float64:
+		if p == nil {
+			val = nil
+		} else {
+			tnMapSetFloat(m, key, *p)
+			return
+		}
+	case *bool:
+		if p == nil {
+			val = nil
+		} else {
+			val = *p
+		}
+	}
 	if m.values == nil {
 		if f, ok := val.(float64); ok {
 			tnMapSetFloat(m, key, f)
 			return
 		}
 		isASCII := false
+		var cachedLen float64
 		if s, ok := val.(string); ok && len(s) < 64 && tnStrIsASCII(s) {
 			isASCII = true
+			cachedLen = float64(len(s))
+		} else if a, ok := val.([]string); ok {
+			isASCII = true
+			cachedLen = float64(len(a))
 		}
 		keys := m.keys
 		if m.shape != nil && m.shape.idxMap != nil {
 			if i, ok := m.shape.idxMap[key]; ok {
+				if len(m.vals) < len(keys) {
+					vs := make([]interface{}, len(keys), max(len(keys), 4))
+					copy(vs, m.vals)
+					m.vals = vs
+				}
 				m.vals[i] = val
 				mask := uint32(1) << uint(i)
 				m.isNum &^= mask
 				if isASCII {
+					tnMapEnsureNums(m, len(keys))
+					m.nums[i] = cachedLen
 					m.isASCII |= mask
 				} else {
 					m.isASCII &^= mask
@@ -34739,10 +35020,17 @@ func tnMapSetStr(m *TnMap[string, interface{}], key string, val interface{}) {
 		} else {
 			for i, k := range keys {
 				if k == key {
+					if len(m.vals) < len(keys) {
+						vs := make([]interface{}, len(keys), max(len(keys), 4))
+						copy(vs, m.vals)
+						m.vals = vs
+					}
 					m.vals[i] = val
 					mask := uint32(1) << uint(i)
 					m.isNum &^= mask
 					if isASCII {
+						tnMapEnsureNums(m, len(keys))
+						m.nums[i] = cachedLen
 						m.isASCII |= mask
 					} else {
 						m.isASCII &^= mask
@@ -34773,16 +35061,22 @@ func tnMapSetStr(m *TnMap[string, interface{}], key string, val interface{}) {
 					m.indexKeys = true
 				}
 			}
-			if idx == 0 && cap(m.vals) == 0 {
+			if len(m.vals) < idx {
+				vs := make([]interface{}, idx+1, max(idx+1, 4))
+				copy(vs, m.vals)
+				vs[idx] = val
+				m.vals = vs
+			} else if idx == 0 && cap(m.vals) == 0 {
 				m.vals = make([]interface{}, 1, 4)
 				m.vals[0] = val
 			} else {
 				m.vals = append(m.vals, val)
 			}
 			if isASCII {
+				tnMapEnsureNums(m, idx+1)
+				m.nums[idx] = cachedLen
 				m.isASCII |= uint32(1) << uint(idx)
-			}
-			if m.nums != nil {
+			} else if m.nums != nil {
 				tnMapEnsureNums(m, idx+1)
 			}
 			return
@@ -34790,8 +35084,8 @@ func tnMapSetStr(m *TnMap[string, interface{}], key string, val interface{}) {
 		m.keyMode = 1
 		m.promote()
 	}
-	if m.accessors != nil {
-		if a, ok := m.accessors[key]; ok {
+	if m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[key]; ok {
 			if a.Set != nil {
 				a.Set(val)
 			}
@@ -34957,8 +35251,8 @@ func tnHitMapFieldsAny(m *TnMap[string, interface{}], sh *tnShape, idx uint16, m
 }
 
 func tnLenOfVal(v interface{}, isASCII bool) (float64, bool) {
-	if s, ok := v.(string); ok {
-		if isASCII {
+	if isASCII {
+		if s, ok := v.(string); ok {
 			return float64(len(s)), true
 		}
 		return 0, false
@@ -35159,6 +35453,7 @@ func tnGetRefICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 				}
 				if box, boxed := tnBoxSliceRef(v); boxed {
 					m.vals[idx] = box
+					m.isASCII &^= uint32(1) << uint(idx)
 					return box
 				}
 				return v
@@ -35166,7 +35461,7 @@ func tnGetRefICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 			if cacheMissing {
 				return nil
 			}
-		} else if m.values != nil && m.accessors == nil && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+		} else if m.values != nil && (m.extra == nil || m.extra.accessors == nil) && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
 			if v, present := m.values[key]; present {
 				switch v.(type) {
 				case nil, float64, string, bool, *TnMap[string, interface{}], *[]interface{}:
@@ -35215,7 +35510,7 @@ func tnGetPeekICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 			if cacheMissing {
 				return nil
 			}
-		} else if m.values != nil && m.accessors == nil && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+		} else if m.values != nil && (m.extra == nil || m.extra.accessors == nil) && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
 			if v, present := m.values[key]; present {
 				return v
 			}
@@ -35399,25 +35694,31 @@ func TnSetIC(obj interface{}, key string, val interface{}, ic *tnPIC) {
 						return
 					}
 				case string:
-					m.isNum &^= s.mask
-					if len(v) < 64 && tnStrIsASCII(v) {
-						m.isASCII |= s.mask
-					} else {
-						m.isASCII &^= s.mask
+					if len(m.vals) > int(s.idx) {
+						m.isNum &^= s.mask
+						if len(v) < 64 && tnStrIsASCII(v) {
+							tnMapEnsureNums(m, int(s.idx)+1)
+							m.nums[s.idx] = float64(len(v))
+							m.isASCII |= s.mask
+						} else {
+							m.isASCII &^= s.mask
+						}
+						m.vals[s.idx] = v
+						return
 					}
-					m.vals[s.idx] = v
-					return
 				case nil, bool, *TnMap[string, interface{}], *[]interface{}:
-					m.isNum &^= s.mask
-					m.isASCII &^= s.mask
-					m.vals[s.idx] = val
-					return
+					if len(m.vals) > int(s.idx) {
+						m.isNum &^= s.mask
+						m.isASCII &^= s.mask
+						m.vals[s.idx] = val
+						return
+					}
 				}
 			}
 		}
 		// a learned add transition: append the value and take the child shape
 		// without the shape.transition lookup (constructor property adds)
-		if m.values == nil && m.jsKind == 0 && m.accessors == nil && len(m.keys) < 32 {
+		if m.values == nil && m.jsKind == 0 && (m.extra == nil || m.extra.accessors == nil) && len(m.keys) < 32 {
 			if t := ic.t0.Load(); t != nil && t.key == key && len(m.keys) == int(t.idx) &&
 				((m.shape != nil && m.shape == t.from) || (m.shape == nil && t.from == tnRootShape && len(m.keys) == 0)) {
 				tnAppendTransition(m, t, val)
@@ -35439,19 +35740,43 @@ func tnAppendTransition(m *TnMap[string, interface{}], t *tnTransition, val inte
 	m.keyMode = 1
 	switch v := val.(type) {
 	case float64:
-		m.vals = append(m.vals, nil)
+		if len(m.vals) > 0 {
+			m.vals = append(m.vals, nil)
+		}
 		tnMapEnsureNums(m, idx+1)
 		m.nums[idx] = v
 		m.isNum |= mask
 		return
 	case string:
-		m.vals = append(m.vals, v)
+		if len(m.vals) < idx {
+			vs := make([]interface{}, idx+1, max(idx+1, 4))
+			copy(vs, m.vals)
+			vs[idx] = v
+			m.vals = vs
+		} else {
+			m.vals = append(m.vals, v)
+		}
 		if len(v) < 64 && tnStrIsASCII(v) {
+			tnMapEnsureNums(m, idx+1)
+			m.nums[idx] = float64(len(v))
 			m.isASCII |= mask
+			return
 		}
 	case nil, bool, *TnMap[string, interface{}], *[]interface{}:
-		m.vals = append(m.vals, val)
+		if len(m.vals) < idx {
+			vs := make([]interface{}, idx+1, max(idx+1, 4))
+			copy(vs, m.vals)
+			vs[idx] = val
+			m.vals = vs
+		} else {
+			m.vals = append(m.vals, val)
+		}
 	default:
+		if len(m.vals) < idx {
+			vs := make([]interface{}, idx+1, max(idx+1, 4))
+			copy(vs, m.vals)
+			m.vals = vs[:idx]
+		}
 		if box, boxed := tnBoxSliceRef(val); boxed {
 			m.vals = append(m.vals, box)
 		} else {
@@ -41196,9 +41521,9 @@ func TnDefineProperty(obj interface{}, key string, descriptor interface{}) {
 }
 
 func TnOwnPropertyDescriptor(obj interface{}, key string) interface{} {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m.accessors != nil {
-		if a, ok := m.accessors[key]; ok {
-			d := map[string]interface{}{"enumerable": !m.hidden[key], "configurable": true}
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[key]; ok {
+			d := map[string]interface{}{"enumerable": !m.extra.hidden[key], "configurable": true}
 			if a.Get != nil {
 				d["get"] = a.Get
 			} else {
@@ -42026,8 +42351,13 @@ func TnDeref[T any](p *T) T {
 		return true
 	case *float64:
 		return t != nil
+	case nil, string, *string, bool, *bool, *tnbig.Int:
+		return false
+	case interface{ TnClassInstance() }:
+		return false
 	}
-	return false
+	k := reflect.ValueOf(v).Kind()
+	return k == reflect.Float64 || k == reflect.Float32 || k == reflect.Int || k == reflect.Int64 || k == reflect.Int32
 }
 
 func TnIsString(v interface{}) bool {
@@ -42036,8 +42366,12 @@ func TnIsString(v interface{}) bool {
 		return true
 	case *string:
 		return t != nil
+	case nil, float64, *float64, bool, *bool, *tnbig.Int:
+		return false
+	case interface{ TnClassInstance() }:
+		return false
 	}
-	return false
+	return reflect.ValueOf(v).Kind() == reflect.String
 }
 
 func TnIsBool(v interface{}) bool {
@@ -43753,33 +44087,51 @@ func (sh *tnShape) transition(key string) *tnShape {
 	return child
 }
 
-type TnMap[K comparable, V any] struct {
-	// Hot IC fields packed into the first 64-byte cache line (8+4+4+24+24 = 64 B)
-	shape     *tnShape
-	isNum     uint32
-	isASCII   uint32
-	nums      []float64
-	vals      []V
-	keys      []K
-	values    map[K]V
-	// O(1) delete: once a key is deleted from a map that isn't tiny, pos
-	// holds each live key's index in keys and the deleted ones stay in keys,
-	// marked dead, until compact drops them (before any read of keys).
-	// For JS Map/Set (jsKind != 0), values is dropped and vals[] holds the
-	// values parallel to keys[], cutting hash-map operations in half.
+type tnMapExtra[K comparable] struct {
 	pos       map[K]int
 	dead      []bool
 	deadN     int
-	// a plain object's accessor properties ({ get x() {} }, defineProperty
-	// with get/set), and its non-enumerable keys (defineProperty's default)
 	accessors map[K]*TnAccessor
 	hidden    map[K]bool
-	jsKind    uint8 // 1: made by new Map(), 2: by new Set() (instanceof)
-	keyMode   uint8 // hk: 0 not known yet, 1 keys are stored as they are, 2 K is an interface
-	indexKeys bool  // some key is an array index ("2"): see orderedKeys
+}
+
+type TnMap[K comparable, V any] struct {
+	// Hot IC fields packed into the first 64-byte cache line (8+4+4+24+24 = 64 B)
+	shape      *tnShape
+	isNum      uint32
+	isASCII    uint32
+	nums       []float64
+	vals       []V
+	inlineNums [4]float64
+	keys       []K
+	values     map[K]V
+	extra      *tnMapExtra[K]
+	jsKind     uint8 // 1: made by new Map(), 2: by new Set() (instanceof)
+	keyMode    uint8 // hk: 0 not known yet, 1 keys are stored as they are, 2 K is an interface
+	lazySet    uint8 // 1: unique Set keys without values map; 2: queried once, materialize on next Has
+	indexKeys  bool  // some key is an array index ("2"): see orderedKeys
 	// keys not listed yet: values is an any object's map, viewed as a record
 	// (TnRecordOf), and listKeys lists them when something first needs keys
-	view      bool
+	view       bool
+}
+
+func (m *TnMap[K, V]) ex() *tnMapExtra[K] {
+	if m.extra == nil {
+		m.extra = &tnMapExtra[K]{}
+	}
+	return m.extra
+}
+
+func (m *TnMap[K, V]) materializeSet() {
+	m.lazySet = 0
+	if m.values != nil || len(m.keys) == 0 {
+		return
+	}
+	var zero V
+	m.values = make(map[K]V, len(m.keys))
+	for _, k := range m.keys {
+		m.values[k] = zero
+	}
 }
 
 func (m *TnMap[K, V]) promote() {
@@ -43800,7 +44152,7 @@ func (m *TnMap[K, V]) promote() {
 	for i, k := range m.keys {
 		if m.isNum&(uint32(1)<<uint(i)) != 0 {
 			m.values[m.hk(k)] = any(m.nums[i]).(V)
-		} else {
+		} else if i < len(m.vals) {
 			m.values[m.hk(k)] = m.vals[i]
 		}
 	}
@@ -43843,8 +44195,8 @@ type TnAccessor struct {
 // k's value: an accessor's getter result, else the stored value
 func (m *TnMap[K, V]) read(k K) (V, bool) {
 	if m.values == nil {
-		if m.pos != nil {
-			if i, ok := m.pos[m.hk(k)]; ok {
+		if m.extra != nil && m.extra.pos != nil {
+			if i, ok := m.extra.pos[m.hk(k)]; ok {
 				return m.vals[i], true
 			}
 			var zero V
@@ -43865,8 +44217,8 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	if m.accessors != nil {
-		if a, ok := m.accessors[m.hk(k)]; ok {
+	if m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[m.hk(k)]; ok {
 			var zero V
 			if a.Get == nil {
 				return zero, true
@@ -43885,29 +44237,30 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 func (m *TnMap[K, V]) pushKey(k K) {
 	m.listKeys()
 	m.keys = append(m.keys, k)
-	if m.pos != nil {
-		m.pos[m.hk(k)] = len(m.keys) - 1
-		m.dead = append(m.dead, false)
+	if m.extra != nil && m.extra.pos != nil {
+		m.extra.pos[m.hk(k)] = len(m.keys) - 1
+		m.extra.dead = append(m.extra.dead, false)
 	}
 }
 
 // Drops deleted keys from keys: every reader of keys calls it first
 func (m *TnMap[K, V]) compact() {
 	m.listKeys()
-	if m.deadN == 0 {
+	if m.extra == nil || m.extra.deadN == 0 {
 		return
 	}
-	if m.values == nil && m.pos != nil {
+	ex := m.extra
+	if m.values == nil && ex.pos != nil {
 		// Indexed Map/Set mode: compact keys & vals in-place and update pos without reallocating the map
 		w := 0
 		for i, k := range m.keys {
-			if !m.dead[i] {
+			if !ex.dead[i] {
 				if w != i {
 					m.keys[w] = k
 					m.vals[w] = m.vals[i]
-					m.pos[m.hk(k)] = w
+					ex.pos[m.hk(k)] = w
 				}
-				m.dead[w] = false
+				ex.dead[w] = false
 				w++
 			}
 		}
@@ -43915,17 +44268,17 @@ func (m *TnMap[K, V]) compact() {
 		clear(m.vals[w:])
 		m.keys = m.keys[:w]
 		m.vals = m.vals[:w]
-		m.dead = m.dead[:w]
-		m.deadN = 0
+		ex.dead = ex.dead[:w]
+		ex.deadN = 0
 		return
 	}
-	live := make([]K, 0, len(m.keys)-m.deadN)
+	live := make([]K, 0, len(m.keys)-ex.deadN)
 	for i, k := range m.keys {
-		if !m.dead[i] {
+		if !ex.dead[i] {
 			live = append(live, k)
 		}
 	}
-	m.keys, m.pos, m.dead, m.deadN = live, nil, nil, 0
+	m.keys, ex.pos, ex.dead, ex.deadN = live, nil, nil, 0
 }
 
 // The live keys in insertion order (no copy: callers must not change it)
@@ -43948,12 +44301,13 @@ func (m *TnMap[K, V]) addKey(k K) {
 
 func (m *TnMap[K, V]) setHidden(k K, hidden bool) {
 	if hidden {
-		if m.hidden == nil {
-			m.hidden = map[K]bool{}
+		ex := m.ex()
+		if ex.hidden == nil {
+			ex.hidden = map[K]bool{}
 		}
-		m.hidden[m.hk(k)] = true
-	} else if m.hidden != nil {
-		delete(m.hidden, m.hk(k))
+		ex.hidden[m.hk(k)] = true
+	} else if m.extra != nil && m.extra.hidden != nil {
+		delete(m.extra.hidden, m.hk(k))
 	}
 }
 
@@ -43964,10 +44318,11 @@ func (m *TnMap[K, V]) TnDefineAccessor(k K, get func() interface{}, set func(int
 	m.promote()
 	_, existed := m.values[m.hk(k)]
 	m.addKey(k)
-	if m.accessors == nil {
-		m.accessors = map[K]*TnAccessor{}
+	ex := m.ex()
+	if ex.accessors == nil {
+		ex.accessors = map[K]*TnAccessor{}
 	}
-	m.accessors[m.hk(k)] = &TnAccessor{Get: get, Set: set}
+	ex.accessors[m.hk(k)] = &TnAccessor{Get: get, Set: set}
 	if !existed || enumerable {
 		m.setHidden(k, !enumerable)
 	}
@@ -43977,8 +44332,8 @@ func (m *TnMap[K, V]) TnDefineAccessor(k K, get func() interface{}, set func(int
 // each of its functions set as the literal defines it
 func (m *TnMap[K, V]) TnAddAccessor(k K, get func() interface{}, set func(interface{})) {
 	m.promote()
-	if m.accessors != nil {
-		if a, ok := m.accessors[m.hk(k)]; ok {
+	if m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[m.hk(k)]; ok {
 			if get != nil {
 				a.Get = get
 			}
@@ -43995,8 +44350,8 @@ func (m *TnMap[K, V]) TnAddAccessor(k K, get func() interface{}, set func(interf
 func (m *TnMap[K, V]) TnDefineValue(k K, v V, enumerable bool, explicit bool) {
 	m.promote()
 	_, existed := m.values[m.hk(k)]
-	if m.accessors != nil {
-		delete(m.accessors, m.hk(k))
+	if m.extra != nil && m.extra.accessors != nil {
+		delete(m.extra.accessors, m.hk(k))
 	}
 	m.addKey(k)
 	m.values[m.hk(k)] = v
@@ -44006,12 +44361,12 @@ func (m *TnMap[K, V]) TnDefineValue(k K, v V, enumerable bool, explicit bool) {
 }
 
 func (m *TnMap[K, V]) visibleKeys(keys []K) []K {
-	if len(m.hidden) == 0 {
+	if m.extra == nil || len(m.extra.hidden) == 0 {
 		return keys
 	}
 	out := make([]K, 0, len(keys))
 	for _, k := range keys {
-		if !m.hidden[m.hk(k)] {
+		if !m.extra.hidden[m.hk(k)] {
 			out = append(out, k)
 		}
 	}
@@ -44121,18 +44476,22 @@ func (m *TnMap[K, V]) TnFill(entries [][]interface{}, convert func(interface{}, 
 }
 
 func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
+	if m.lazySet != 0 {
+		m.materializeSet()
+	}
 	if m.values == nil {
-		if m.pos != nil {
+		if m.extra != nil && m.extra.pos != nil {
+			ex := m.extra
 			h := m.hk(k)
-			if i, ok := m.pos[h]; ok {
+			if i, ok := ex.pos[h]; ok {
 				m.vals[i] = v
 				return m
 			}
 			idx := len(m.keys)
 			m.keys = append(m.keys, k)
 			m.vals = append(m.vals, v)
-			m.dead = append(m.dead, false)
-			m.pos[h] = idx
+			ex.dead = append(ex.dead, false)
+			ex.pos[h] = idx
 			return m
 		}
 		if mm, ok := any(m).(*TnMap[string, interface{}]); ok && m.jsKind == 0 {
@@ -44164,8 +44523,8 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 		}
 		m.promote()
 	}
-	if m.accessors != nil {
-		if a, ok := m.accessors[m.hk(k)]; ok {
+	if m.extra != nil && m.extra.accessors != nil {
+		if a, ok := m.extra.accessors[m.hk(k)]; ok {
 			if a.Set != nil {
 				a.Set(any(v))
 			}
@@ -44280,12 +44639,20 @@ func (m *TnMap[K, V]) Has(k K) bool {
 		return false
 	}
 	if m.values == nil {
-		if m.pos != nil {
-			_, ok := m.pos[m.hk(k)]
+		if m.extra != nil && m.extra.pos != nil {
+			_, ok := m.extra.pos[m.hk(k)]
 			return ok
 		}
 		if m.keyMode == 2 {
 			return false
+		}
+		if m.lazySet != 0 && len(m.keys) > 16 {
+			if m.lazySet >= 2 {
+				m.materializeSet()
+				_, ok := m.values[k]
+				return ok
+			}
+			m.lazySet = 2
 		}
 		for i := 0; i < len(m.keys); i++ {
 			if m.keys[i] == k {
@@ -44299,20 +44666,24 @@ func (m *TnMap[K, V]) Has(k K) bool {
 }
 
 func (m *TnMap[K, V]) Delete(k K) bool {
+	if m.lazySet != 0 {
+		m.materializeSet()
+	}
 	if m.values == nil {
-		if m.pos != nil {
+		if m.extra != nil && m.extra.pos != nil {
+			ex := m.extra
 			h := m.hk(k)
-			i, ok := m.pos[h]
+			i, ok := ex.pos[h]
 			if !ok {
 				return false
 			}
-			delete(m.pos, h)
-			m.dead[i] = true
+			delete(ex.pos, h)
+			ex.dead[i] = true
 			var zeroK K
 			var zeroV V
 			m.keys[i], m.vals[i] = zeroK, zeroV
-			m.deadN++
-			if m.deadN > 32 && m.deadN*2 > len(m.keys) {
+			ex.deadN++
+			if ex.deadN > 32 && ex.deadN*2 > len(m.keys) {
 				m.compact()
 			}
 			return true
@@ -44329,8 +44700,10 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 					m.shape = nil
 				}
 				m.keys = append(m.keys[:i], m.keys[i+1:]...)
-				m.vals = append(m.vals[:i], m.vals[i+1:]...)
-				if m.nums != nil {
+				if i < len(m.vals) {
+					m.vals = append(m.vals[:i], m.vals[i+1:]...)
+				}
+				if i < len(m.nums) {
 					m.nums = append(m.nums[:i], m.nums[i+1:]...)
 				}
 				if m.isNum != 0 {
@@ -44355,11 +44728,12 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 	// For JS Map/Set (jsKind != 0) on first non-tail delete of a non-tiny map,
 	// switch to single-map indexed mode (pos + vals, dropping values) to cut
 	// hash-map operations in half on insert/delete churn.
-	if m.jsKind != 0 && !m.view && m.pos == nil && len(m.keys) > 16 {
+	if m.jsKind != 0 && !m.view && (m.extra == nil || m.extra.pos == nil) && len(m.keys) > 16 {
 		n := len(m.keys)
-		m.pos = make(map[K]int, n)
+		ex := m.ex()
+		ex.pos = make(map[K]int, n)
 		m.vals = make([]V, n)
-		m.dead = make([]bool, n)
+		ex.dead = make([]bool, n)
 		delIdx := -1
 		for i, key := range m.keys {
 			hk := m.hk(key)
@@ -44367,24 +44741,26 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 				delIdx = i
 				continue
 			}
-			m.pos[hk] = i
+			ex.pos[hk] = i
 			m.vals[i] = m.values[hk]
 		}
 		m.values = nil
 		if delIdx >= 0 {
-			m.dead[delIdx] = true
+			ex.dead[delIdx] = true
 			var zeroK K
 			m.keys[delIdx] = zeroK
-			m.deadN = 1
+			ex.deadN = 1
 		}
 		return true
 	}
 	delete(m.values, h)
-	if m.accessors != nil {
-		delete(m.accessors, h)
-	}
-	if m.hidden != nil {
-		delete(m.hidden, h)
+	if m.extra != nil {
+		if m.extra.accessors != nil {
+			delete(m.extra.accessors, h)
+		}
+		if m.extra.hidden != nil {
+			delete(m.extra.hidden, h)
+		}
 	}
 	if m.view {
 		// (a view's keys are listed now, without the deleted one)
@@ -44393,15 +44769,15 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 	}
 	n := len(m.keys)
 	// the newest key (a stack), or a small map: removed from keys right away
-	if m.deadN == 0 && n > 0 && m.hk(m.keys[n-1]) == h {
+	if (m.extra == nil || m.extra.deadN == 0) && n > 0 && m.hk(m.keys[n-1]) == h {
 		m.keys = m.keys[:n-1]
-		if m.pos != nil {
-			delete(m.pos, h)
-			m.dead = m.dead[:n-1]
+		if m.extra != nil && m.extra.pos != nil {
+			delete(m.extra.pos, h)
+			m.extra.dead = m.extra.dead[:n-1]
 		}
 		return true
 	}
-	if m.pos == nil && n <= 16 {
+	if (m.extra == nil || m.extra.pos == nil) && n <= 16 {
 		for i, key := range m.keys {
 			if m.hk(key) == h {
 				m.keys = append(m.keys[:i], m.keys[i+1:]...)
@@ -44411,26 +44787,27 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 		return true
 	}
 	// otherwise the key's slot is marked dead: O(1), where a splice is O(n)
-	if m.pos == nil {
-		m.pos = make(map[K]int, n)
+	ex := m.ex()
+	if ex.pos == nil {
+		ex.pos = make(map[K]int, n)
 		for i, key := range m.keys {
-			m.pos[m.hk(key)] = i
+			ex.pos[m.hk(key)] = i
 		}
-		m.dead = make([]bool, n)
+		ex.dead = make([]bool, n)
 	}
-	if i, ok := m.pos[h]; ok {
-		delete(m.pos, h)
-		m.dead[i] = true
-		m.deadN++
+	if i, ok := ex.pos[h]; ok {
+		delete(ex.pos, h)
+		ex.dead[i] = true
+		ex.deadN++
 	}
 	// (mostly dead: compact, and index the live keys again)
-	if m.deadN > 32 && m.deadN*2 > n {
+	if ex.deadN > 32 && ex.deadN*2 > n {
 		m.compact()
-		m.pos = make(map[K]int, len(m.keys))
+		ex.pos = make(map[K]int, len(m.keys))
 		for i, key := range m.keys {
-			m.pos[m.hk(key)] = i
+			ex.pos[m.hk(key)] = i
 		}
-		m.dead = make([]bool, len(m.keys))
+		ex.dead = make([]bool, len(m.keys))
 	}
 	return true
 }
@@ -44464,6 +44841,29 @@ func (m *TnMap[K, V]) rawVal(k K) V {
 func (m *TnMap[K, V]) Union(o *TnMap[K, V]) *TnMap[K, V] {
 	mk := m.liveKeys()
 	ok := o.liveKeys()
+	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
+		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+		if len(mk)+len(ok) == 0 {
+			return r
+		}
+		r.keys = make([]K, len(mk), len(mk)+len(ok))
+		copy(r.keys, mk)
+		if m.values != nil && m.keyMode == 1 {
+			mv := m.values
+			for _, k := range ok {
+				if _, exists := mv[k]; !exists {
+					r.keys = append(r.keys, k)
+				}
+			}
+		} else {
+			for _, k := range ok {
+				if !m.Has(k) {
+					r.keys = append(r.keys, k)
+				}
+			}
+		}
+		return r
+	}
 	r := tnSetResultCap[K, V](len(mk)+len(ok), m.jsKind, m.keyMode)
 	if len(mk)+len(ok) == 0 {
 		return r
@@ -44498,6 +44898,28 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 	if ol := o.Len(); ol < capHint {
 		capHint = ol
 	}
+	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
+		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+		if capHint == 0 {
+			return r
+		}
+		r.keys = make([]K, 0, capHint)
+		if o.values != nil && o.keyMode == 1 {
+			ov := o.values
+			for _, k := range mk {
+				if _, exists := ov[k]; exists {
+					r.keys = append(r.keys, k)
+				}
+			}
+		} else {
+			for _, k := range mk {
+				if o.Has(k) {
+					r.keys = append(r.keys, k)
+				}
+			}
+		}
+		return r
+	}
 	r := tnSetResultCap[K, V](capHint, m.jsKind, m.keyMode)
 	if capHint == 0 {
 		return r
@@ -44519,6 +44941,28 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 
 func (m *TnMap[K, V]) Difference(o *TnMap[K, V]) *TnMap[K, V] {
 	mk := m.liveKeys()
+	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
+		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+		if len(mk) == 0 {
+			return r
+		}
+		r.keys = make([]K, 0, len(mk))
+		if o.values != nil && o.keyMode == 1 {
+			ov := o.values
+			for _, k := range mk {
+				if _, exists := ov[k]; !exists {
+					r.keys = append(r.keys, k)
+				}
+			}
+		} else {
+			for _, k := range mk {
+				if !o.Has(k) {
+					r.keys = append(r.keys, k)
+				}
+			}
+		}
+		return r
+	}
 	r := tnSetResultCap[K, V](len(mk), m.jsKind, m.keyMode)
 	if len(mk) == 0 {
 		return r
@@ -44541,6 +44985,42 @@ func (m *TnMap[K, V]) Difference(o *TnMap[K, V]) *TnMap[K, V] {
 func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 	mk := m.liveKeys()
 	ok := o.liveKeys()
+	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
+		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+		if len(mk)+len(ok) == 0 {
+			return r
+		}
+		r.keys = make([]K, 0, len(mk)+len(ok))
+		if o.values != nil && o.keyMode == 1 {
+			ov := o.values
+			for _, k := range mk {
+				if _, exists := ov[k]; !exists {
+					r.keys = append(r.keys, k)
+				}
+			}
+		} else {
+			for _, k := range mk {
+				if !o.Has(k) {
+					r.keys = append(r.keys, k)
+				}
+			}
+		}
+		if m.values != nil && m.keyMode == 1 {
+			mv := m.values
+			for _, k := range ok {
+				if _, exists := mv[k]; !exists {
+					r.keys = append(r.keys, k)
+				}
+			}
+		} else {
+			for _, k := range ok {
+				if !m.Has(k) {
+					r.keys = append(r.keys, k)
+				}
+			}
+		}
+		return r
+	}
 	r := tnSetResultCap[K, V](len(mk)+len(ok), m.jsKind, m.keyMode)
 	if len(mk)+len(ok) == 0 {
 		return r
@@ -44571,6 +45051,15 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 }
 
 func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
+	if o.values != nil && o.keyMode == 1 {
+		ov := o.values
+		for _, k := range m.liveKeys() {
+			if _, exists := ov[k]; !exists {
+				return false
+			}
+		}
+		return true
+	}
 	for _, k := range m.liveKeys() {
 		if !o.Has(k) {
 			return false
@@ -44580,10 +45069,8 @@ func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
 }
 
 func (m *TnMap[K, V]) Clear() {
-	m.keys, m.vals, m.nums, m.shape, m.isNum, m.isASCII, m.pos, m.dead, m.deadN, m.view = nil, nil, nil, nil, 0, 0, nil, nil, 0, false
+	m.keys, m.vals, m.nums, m.shape, m.isNum, m.isASCII, m.extra, m.view, m.lazySet = nil, nil, nil, nil, 0, 0, nil, false, 0
 	m.values = nil
-	m.accessors = nil
-	m.hidden = nil
 }
 
 func (m *TnMap[K, V]) Len() int {
@@ -44591,7 +45078,10 @@ func (m *TnMap[K, V]) Len() int {
 		return 0
 	}
 	m.listKeys()
-	return len(m.keys) - m.deadN - len(m.hidden)
+	if m.extra != nil {
+		return len(m.keys) - m.extra.deadN - len(m.extra.hidden)
+	}
+	return len(m.keys)
 }
 
 func (m *TnMap[K, V]) Keys() []K {
@@ -44642,7 +45132,7 @@ func (m *TnMap[K, V]) UnmarshalJSON(data []byte) error {
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return fmt.Errorf("json: cannot unmarshal %v into an object", tok)
 	}
-	m.keys, m.vals, m.nums, m.shape, m.isNum, m.isASCII, m.pos, m.dead, m.deadN, m.view = nil, nil, nil, nil, 0, 0, nil, nil, 0, false
+	m.keys, m.vals, m.nums, m.shape, m.isNum, m.isASCII, m.extra, m.view, m.lazySet = nil, nil, nil, nil, 0, 0, nil, false, 0
 	m.values = nil
 	for dec.More() {
 		tok, err := dec.Token()
@@ -50190,21 +50680,27 @@ function visitForOfSequence(node: AstNode, iterExpr: string, iterType: string | 
     isIdentifier(binding) &&
     iterType !== 'string' &&
     (node.parent?.kind === 'Block' || node.parent?.kind === 'SourceFile' || node.parent?.kind === 'CaseClause' || node.parent?.kind === 'DefaultClause') &&
-    !containsNode(node.statement, (n) => isIdentifier(n) && n.text === binding.text && isAssignmentTarget(n));
+    !containsNode(
+      node.statement,
+      (n) =>
+        (isIdentifier(n) && n.text === binding.text && isAssignmentTarget(n)) ||
+        isCallExpression(n) ||
+        isForOfStatement(n) ||
+        isForStatement(n) ||
+        isWhileStatement(n) ||
+        n.kind === 'DoStatement' ||
+        n.kind === 'DeleteExpression' ||
+        (isElementAccessExpression(n) && isAssignmentTarget(n))
+    );
   if (canHoistIC) {
     const mapVar = getTempName('icm');
-    // Shape-guarded direct slot access is sound when nothing in the loop body
-    // can mutate the loop variable's shape/type-bits (no calls, no delete, no dynamic bracket writes)
-    const canShapeGuard = !containsNode(
-      node.statement,
-      (n) => isCallExpression(n) || n.kind === 'DeleteExpression' || (isElementAccessExpression(n) && isAssignmentTarget(n))
-    );
+    const canShapeGuard = true;
     const scope: LoopICScope = {
       mapVars: new Map([[loopVar, mapVar]]),
       usedMapVars: new Set<string>(),
       icByKey: new Map<string, LoopICEntry>(),
       icList: [],
-      icOrder: [],
+      icNonLoopOrder: [],
       fastMode: true,
       shapeGuarded: canShapeGuard,
       replayIdx: 0
@@ -50243,15 +50739,25 @@ function visitForOfSequence(node: AstNode, iterExpr: string, iterType: string | 
     }
     if (canShapeGuard && scope.usedMapVars.has(loopVar) && loopEntries.length > 0) {
       const numEntries = loopEntries.filter((e) => e.needsNum);
+      const lenEntries = loopEntries.filter((e) => e.needsLen);
+      const numOrLenEntries = loopEntries.filter((e) => e.needsNum || e.needsLen);
       const anyEntries = loopEntries.filter((e) => e.needsAny);
       const guardChecks = [`${mapVar} != nil`, `${mapVar}.shape == ${loopEntries[0].shVar}`];
       const extraPre: string[] = [];
       if (numEntries.length > 0) {
         const nmVar = getTempName('icnm');
-        const mxVar = getTempName('icmx');
         extraPre.push(`${nmVar} := ${numEntries.map((e) => e.maskVar).join(' | ')}`);
-        extraPre.push(`${mxVar} := int(${numEntries[0].idxVar}); ${numEntries.slice(1).map((e) => `if int(${e.idxVar}) > ${mxVar} { ${mxVar} = int(${e.idxVar}) }`).join('; ')}`);
-        guardChecks.push(`${mapVar}.isNum&${nmVar} == ${nmVar}`, `len(${mapVar}.nums) > ${mxVar}`);
+        guardChecks.push(`${mapVar}.isNum&${nmVar} == ${nmVar}`);
+      }
+      if (lenEntries.length > 0) {
+        const lmVar = getTempName('iclm');
+        extraPre.push(`${lmVar} := ${lenEntries.map((e) => e.maskVar).join(' | ')}`);
+        guardChecks.push(`${mapVar}.isASCII&${lmVar} == ${lmVar}`);
+      }
+      if (numOrLenEntries.length > 0) {
+        const mxVar = getTempName('icmx');
+        extraPre.push(`${mxVar} := int(${numOrLenEntries[0].idxVar}); ${numOrLenEntries.slice(1).map((e) => `if int(${e.idxVar}) > ${mxVar} { ${mxVar} = int(${e.idxVar}) }`).join('; ')}`);
+        guardChecks.push(`len(${mapVar}.nums) > ${mxVar}`);
       }
       if (anyEntries.length > 0) {
         const amVar = getTempName('icam');
@@ -50261,8 +50767,8 @@ function visitForOfSequence(node: AstNode, iterExpr: string, iterType: string | 
         guardChecks.push(`${mapVar}.isNum&${amVar} == 0`, `len(${mapVar}.vals) > ${vxVar}`);
       }
       const localSlices: string[] = [];
-      if (numEntries.length > 0) localSlices.push(`${mapVar}_nums := ${mapVar}.nums; _ = ${mapVar}_nums`);
-      if (anyEntries.length > 0) localSlices.push(`${mapVar}_vals := ${mapVar}.vals; ${mapVar}_asc := ${mapVar}.isASCII; _, _ = ${mapVar}_vals, ${mapVar}_asc`);
+      if (numOrLenEntries.length > 0) localSlices.push(`${mapVar}_nums := ${mapVar}.nums; _ = ${mapVar}_nums`);
+      if (anyEntries.length > 0) localSlices.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
       const fastInner = localSlices.length > 0 ? `{\n\t\t\t${localSlices.join(';\n\t\t\t')}\n\t\t\t${body.trimStart().slice(1).trimEnd()}` : body.trimEnd();
       const guardedBody = `{\n\t\t${prefix}${mapVar}, _ := ${loopVar}.(*TnMap[string, interface{}])\n\t\tif ${guardChecks.join(' && ')} ${fastInner} else ${slowBody.trimEnd()}\n\t}`;
       const slowLoopBody = `{\n\t\t${prefix}${slowBody.trimStart().slice(1)}`;
