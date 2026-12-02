@@ -15,11 +15,13 @@ import { VERSION } from './version.js';
 import {
   abiToGoTarget,
   buildAndroidApk,
+  createAndroidConfigFile,
   emitAndroidProject,
   resolveAndroidConfig
 } from './android.js';
 import {
   buildIosOutput,
+  createIosConfigFile,
   emitIosProject,
   resolveIosConfig,
   sanitizeProductName
@@ -137,6 +139,7 @@ export interface CliArgs {
   help: boolean;
   version: boolean;
   newProject: boolean;
+  addTarget: string | null;
   skipChecks: boolean;
   skipInstall: boolean;
   script: boolean;
@@ -167,8 +170,13 @@ export interface CliArgs {
 
 export function usage(): string {
   return `Usage: typenative [options] [file.ts]
+       typenative add <android|ios> [options]
 
 Compiles a TypeScript program to a native executable (through Go).
+
+Commands:
+  add android            Create an android.json configuration file in the current directory
+  add ios                Create an ios.json configuration file in the current directory
 
 Options:
   --source <file>        The program's entry file (or pass it as the last argument)
@@ -205,6 +213,8 @@ Examples:
   typenative --source main.ts --output bin/app
   typenative main.ts --script
   typenative --source main.ts --output app-linux --target linux/arm64 --release
+  typenative add android
+  typenative add ios
   typenative --source app.ts --emit-android ./android-app --android-id com.example.app
   typenative --source app.ts --output app.apk --android-id com.example.app
   typenative --source app.ts --emit-ios ./ios-app --ios-id com.example.app
@@ -218,6 +228,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     help: false,
     version: false,
     newProject: false,
+    addTarget: null,
     skipChecks: false,
     skipInstall: false,
     script: false,
@@ -243,7 +254,26 @@ export function parseCliArgs(argv: string[]): CliArgs {
     seaConfig: null,
     error: ''
   };
-  for (let i = 0; i < argv.length; i++) {
+  let startIdx = 0;
+  if (argv.length > 0 && argv[0] === 'add') {
+    if (argv.length > 1 && (argv[1] === '-h' || argv[1] === '--help')) {
+      args.help = true;
+      return args;
+    }
+    if (argv.length < 2 || argv[1].startsWith('-')) {
+      args.error = `add expects a target ('android' or 'ios')`;
+      return args;
+    }
+    const targetName = argv[1].toLowerCase();
+    if (targetName !== 'android' && targetName !== 'ios') {
+      args.error = `Unknown add target '${argv[1]}' (expected 'android' or 'ios')`;
+      return args;
+    }
+    const addTarget: string | null = targetName;
+    args.addTarget = addTarget;
+    startIdx = 2;
+  }
+  for (let i = startIdx; i < argv.length; i++) {
     let arg = argv[i];
     let value: string | null = null;
     const eq = arg.indexOf('=');
@@ -508,6 +538,45 @@ export function runCommand(name: string, args: string[]): CommandResult {
 export function runInherit(name: string, args: string[] = []): number {
   const result = (childProcess as any).spawnSync(name, args, { stdio: 'inherit' });
   return result.status ?? 1;
+}
+
+export function addPlatformConfig(args: CliArgs): void {
+  if (args.addTarget === 'android') {
+    const result = createAndroidConfigFile({
+      appId: args.androidId,
+      appName: args.androidName,
+      icon: args.androidIcon,
+      outputPath: args.output
+    });
+    if (result.error) {
+      console.error(`error: ${result.error}`);
+      process.exit(1);
+    }
+    console.log(`Created ${result.filePath}`);
+    console.log(
+      `Use it with: typenative --source main.ts --emit-android ./android-app --android-config ${result.filePath}`
+    );
+    return;
+  }
+  if (args.addTarget === 'ios') {
+    const result = createIosConfigFile({
+      bundleId: args.iosId,
+      appName: args.iosName,
+      icon: args.iosIcon,
+      outputPath: args.output
+    });
+    if (result.error) {
+      console.error(`error: ${result.error}`);
+      process.exit(1);
+    }
+    console.log(`Created ${result.filePath}`);
+    console.log(
+      `Use it with: typenative --source main.ts --emit-ios ./ios-app --ios-config ${result.filePath}`
+    );
+    return;
+  }
+  console.error(`error: Unknown add target '${args.addTarget ?? ''}' (expected 'android' or 'ios')`);
+  process.exit(2);
 }
 
 export function createProject(projectName: string, installDependencies: boolean = true): void {

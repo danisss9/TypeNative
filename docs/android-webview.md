@@ -36,6 +36,14 @@ adb logcat -s TypeNative
 
 ## Configuration (`android.json` & CLI Flags)
 
+You can generate a starter `android.json` in your project directory with `typenative add android`:
+
+```sh
+npx typenative add android
+# Or customize defaults:
+npx typenative add android --android-id com.example.notes --android-name "Notes"
+```
+
 You can configure Android metadata via CLI flags, an `--android-config <file>` JSON file, or both (CLI flags override config values):
 
 ```json

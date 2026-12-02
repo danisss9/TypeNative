@@ -343,4 +343,61 @@ step('5. Clean error when building IPA without macOS / Xcode');
   }
 }
 
+// 6. Verify `typenative add ios` command
+step('6. `typenative add ios` scaffolding');
+{
+  const parsedAdd = parseCliArgs(['add', 'ios', '--ios-id', 'com.example.added', '--ios-name', 'Added App']);
+  assert.equal(parsedAdd.error, '');
+  assert.equal(parsedAdd.addTarget, 'ios');
+  assert.equal(parsedAdd.iosId, 'com.example.added');
+  assert.equal(parsedAdd.iosName, 'Added App');
+
+  assert.match(parseCliArgs(['add']).error, /add expects a target/);
+  assert.match(parseCliArgs(['add', 'linux']).error, /Unknown add target/);
+
+  const addDir = path.join(TMP, 'add-ios-proj');
+  fs.mkdirSync(addDir, { recursive: true });
+  fs.writeFileSync(path.join(addDir, 'package.json'), JSON.stringify({ name: '@acme/cool-app' }));
+
+  execFileSync(process.execPath, [CLI, 'add', 'ios'], { cwd: addDir, stdio: 'inherit' });
+  const cfgPath = path.join(addDir, 'ios.json');
+  assert.ok(fs.existsSync(cfgPath), 'ios.json should be created');
+  const generated = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+  assert.equal(generated.appName, 'cool-app');
+  assert.equal(generated.bundleId, 'dev.typenative.cool-app');
+  assert.deepEqual(generated.archs, ['arm64']);
+
+  const resolved = resolveIosConfig({
+    bundleId: null,
+    appName: null,
+    icon: null,
+    configPath: cfgPath,
+    target: 'ios',
+    sourcePath: null,
+    outputPath: null
+  });
+  assert.equal(resolved.error, '');
+
+  // Second run must not overwrite existing ios.json
+  let dupErr = '';
+  try {
+    execFileSync(process.execPath, [CLI, 'add', 'ios'], { cwd: addDir, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    dupErr = String(err.stderr ?? '');
+  }
+  assert.match(dupErr, /already exists/);
+
+  // Custom output path & metadata overrides
+  const customPath = path.join(addDir, 'custom', 'my-ios.json');
+  execFileSync(
+    process.execPath,
+    [CLI, 'add', 'ios', '--ios-id', 'com.acme.custom', '--ios-name', 'Custom App', '--output', customPath],
+    { cwd: addDir, stdio: 'inherit' }
+  );
+  const customCfg = JSON.parse(fs.readFileSync(customPath, 'utf-8'));
+  assert.equal(customCfg.bundleId, 'com.acme.custom');
+  assert.equal(customCfg.appName, 'Custom App');
+  console.log('PASS: `typenative add ios` created and validated ios.json');
+}
+
 console.log('\nAll iOS WebView tests passed!');

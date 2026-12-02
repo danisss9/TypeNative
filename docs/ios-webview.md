@@ -36,6 +36,14 @@ npx typenative --source examples/ios-hello/main.ts \
 
 ## Configuration (`ios.json` & CLI Flags)
 
+You can generate a starter `ios.json` in your project directory with `typenative add ios`:
+
+```sh
+npx typenative add ios
+# Or customize defaults:
+npx typenative add ios --ios-id com.example.notes --ios-name "Notes"
+```
+
 You can configure iOS metadata via CLI flags, an `--ios-config <file>` JSON file, or both (CLI flags override config values):
 
 ```json

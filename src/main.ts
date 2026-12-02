@@ -3,7 +3,7 @@
 // prompt module (sync stdin) instead of inquirer.
 
 import path from 'node:path';
-import { run, createProject, parseCliArgs, usage, checkEnvironment } from './index.js';
+import { run, createProject, addPlatformConfig, parseCliArgs, usage, checkEnvironment } from './index.js';
 import { ask, askMultiline, confirm } from './prompt.js';
 import { parseAstJsonNative, typeCheckNative } from './parse-native.js';
 import { VERSION } from './version.js';
@@ -20,6 +20,10 @@ import { VERSION } from './version.js';
   }
   if (args.version) {
     console.log(VERSION);
+    return;
+  }
+  if (args.addTarget) {
+    addPlatformConfig(args);
     return;
   }
   const scriptMode = args.script;

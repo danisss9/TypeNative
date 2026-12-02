@@ -322,4 +322,61 @@ step('5. Clean error when building APK without Android SDK');
   }
 }
 
+// 6. Verify `typenative add android` command
+step('6. `typenative add android` scaffolding');
+{
+  const parsedAdd = parseCliArgs(['add', 'android', '--android-id', 'com.example.added', '--android-name', 'Added App']);
+  assert.equal(parsedAdd.error, '');
+  assert.equal(parsedAdd.addTarget, 'android');
+  assert.equal(parsedAdd.androidId, 'com.example.added');
+  assert.equal(parsedAdd.androidName, 'Added App');
+
+  assert.match(parseCliArgs(['add']).error, /add expects a target/);
+  assert.match(parseCliArgs(['add', 'windows']).error, /Unknown add target/);
+
+  const addDir = path.join(TMP, 'add-android-proj');
+  fs.mkdirSync(addDir, { recursive: true });
+  fs.writeFileSync(path.join(addDir, 'package.json'), JSON.stringify({ name: '@acme/cool-app' }));
+
+  execFileSync(process.execPath, [CLI, 'add', 'android'], { cwd: addDir, stdio: 'inherit' });
+  const cfgPath = path.join(addDir, 'android.json');
+  assert.ok(fs.existsSync(cfgPath), 'android.json should be created');
+  const generated = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+  assert.equal(generated.appName, 'cool-app');
+  assert.equal(generated.appId, 'dev.typenative.coolapp');
+  assert.deepEqual(generated.abis, ['arm64-v8a']);
+
+  const resolved = resolveAndroidConfig({
+    appId: null,
+    appName: null,
+    icon: null,
+    configPath: cfgPath,
+    target: 'android',
+    sourcePath: null,
+    outputPath: null
+  });
+  assert.equal(resolved.error, '');
+
+  // Second run must not overwrite existing android.json
+  let dupErr = '';
+  try {
+    execFileSync(process.execPath, [CLI, 'add', 'android'], { cwd: addDir, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    dupErr = String(err.stderr ?? '');
+  }
+  assert.match(dupErr, /already exists/);
+
+  // Custom output path & metadata overrides
+  const customPath = path.join(addDir, 'custom', 'my-android.json');
+  execFileSync(
+    process.execPath,
+    [CLI, 'add', 'android', '--android-id', 'com.acme.custom', '--android-name', 'Custom App', '--output', customPath],
+    { cwd: addDir, stdio: 'inherit' }
+  );
+  const customCfg = JSON.parse(fs.readFileSync(customPath, 'utf-8'));
+  assert.equal(customCfg.appId, 'com.acme.custom');
+  assert.equal(customCfg.appName, 'Custom App');
+  console.log('PASS: `typenative add android` created and validated android.json');
+}
+
 console.log('\nAll Android WebView tests passed!');

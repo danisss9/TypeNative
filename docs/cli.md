@@ -2,9 +2,17 @@
 
 ```sh
 typenative [options] [file.ts]
+typenative add <android|ios> [options]
 ```
 
 Every option accepts both `--flag value` and `--flag=value`. The entry file can be passed with `--source <file>` or as a single bare positional argument (`typenative main.ts --script`). Unknown options exit with code `2`.
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `add android` | Create an `android.json` configuration file in the current directory (or at `--output <file>`), inferring the default `appName` and `appId` from `package.json` or the directory name. Accepts `--android-id`, `--android-name`, `--android-icon`, and `--output`. Exits with an error if the target file already exists. |
+| `add ios` | Create an `ios.json` configuration file in the current directory (or at `--output <file>`), inferring the default `appName` and `bundleId` from `package.json` or the directory name. Accepts `--ios-id`, `--ios-name`, `--ios-icon`, and `--output`. Exits with an error if the target file already exists. |
 
 ## Options
 
@@ -105,6 +113,26 @@ npx typenative --source app.ts --output ./app.exe --gui --release
 ```
 
 See [Desktop Apps (`@webviewjs/webview`)](desktop-webview.md) for details.
+
+### Adding Mobile Configuration (`add android` / `add ios`)
+
+Scaffold a starter `android.json` or `ios.json` in your project directory:
+
+```sh
+# Create android.json (infers appName and appId from package.json or folder name)
+npx typenative add android
+
+# Or specify metadata / custom path
+npx typenative add android --android-id com.example.app --android-name "My App"
+
+# Create ios.json (infers appName and bundleId from package.json or folder name)
+npx typenative add ios
+
+# Or specify metadata / custom path
+npx typenative add ios --ios-id com.example.app --ios-name "My App" --output config/ios.json
+```
+
+If the target file already exists, `typenative add` exits with an error instead of overwriting it.
 
 ### Android WebView Applications (`--emit-android` / `--output app.apk`)
 

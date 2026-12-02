@@ -40,6 +40,13 @@ export interface IosCliOverrides {
   outputPath: string | null;
 }
 
+export interface IosConfigFileOptions {
+  bundleId: string | null;
+  appName: string | null;
+  icon: string | null;
+  outputPath: string | null;
+}
+
 export interface IosCommandResult {
   stdout: string;
   stderr: string;
@@ -265,6 +272,67 @@ export function resolveIosConfig(overrides: IosCliOverrides): { config: IosConfi
   }
 
   return { config, error: '' };
+}
+
+function inferProjectName(targetDir: string): string {
+  const pkgPath = path.join(targetDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as Record<string, any>;
+      if (typeof raw.name === 'string' && raw.name.trim()) {
+        const trimmed = raw.name.trim();
+        const slash = trimmed.lastIndexOf('/');
+        const name = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+        if (name) return name;
+      }
+    } catch {
+      /* ignore unreadable package.json */
+    }
+  }
+  const dirName = path.basename(targetDir);
+  return dirName || 'TypeNativeApp';
+}
+
+export function createIosConfigFile(opts: IosConfigFileOptions): { filePath: string; error: string } {
+  const filePath = opts.outputPath && opts.outputPath.trim() ? opts.outputPath.trim() : 'ios.json';
+  if (fs.existsSync(filePath)) {
+    return { filePath, error: `${filePath} already exists` };
+  }
+  const targetDir = path.dirname(path.resolve(filePath));
+  const baseName = inferProjectName(targetDir);
+  const appName = opts.appName && opts.appName.trim() ? opts.appName.trim() : baseName;
+  const bundleId =
+    opts.bundleId && opts.bundleId.trim()
+      ? opts.bundleId.trim()
+      : `dev.typenative.${sanitizeBundleSegment(baseName)}`;
+
+  if (!isValidBundleId(bundleId)) {
+    return {
+      filePath,
+      error: `Invalid iOS bundle ID '${bundleId}' (expected reverse-DNS like com.example.myapp)`
+    };
+  }
+
+  const icon = opts.icon && opts.icon.trim() ? opts.icon.trim() : null;
+  const base = {
+    bundleId,
+    appName,
+    version: '1.0.0',
+    buildNumber: '1',
+    deploymentTarget: '15.0',
+    sdk: 'iphoneos',
+    archs: ['arm64'],
+    deviceFamily: ['iphone', 'ipad'],
+    orientations: ['portrait', 'landscapeLeft', 'landscapeRight'],
+    allowsArbitraryLoads: true
+  };
+  const content = icon
+    ? JSON.stringify({ ...base, icon }, null, 2) + '\n'
+    : JSON.stringify(base, null, 2) + '\n';
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(filePath, content);
+  return { filePath, error: '' };
 }
 
 function generateIosEntryGo(): string {
