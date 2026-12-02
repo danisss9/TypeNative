@@ -25,7 +25,7 @@ npx typenative --source hello.ts --script
 - [CLI reference](#cli-reference)
 - [Writing TypeNative-compatible TypeScript](#writing-typenative-compatible-typescript)
 - [Examples](#examples)
-- [Desktop and Android GUI apps](#desktop-and-android-gui-apps)
+- [Desktop, Android and iOS GUI apps](#desktop-android-and-ios-gui-apps)
 - [How it works](#how-it-works)
 - [Testing and conformance](#testing-and-conformance)
 - [Self-hosted native compiler](#self-hosted-native-compiler)
@@ -37,7 +37,7 @@ npx typenative --source hello.ts --script
 - **Start instantly.** There is no runtime to boot and no JIT to warm up: a hello world starts in ~5 ms vs ~45 ms under Node, which matters for CLI tools that run often.
 - **Run faster.** Code is compiled ahead of time to machine code through Go. CPU-bound work like recursive `fib(35)` runs ~2x faster than Node, and hashing a directory tree of files runs ~3x faster.
 - **Keep your TypeScript.** Same syntax, same types, and Node's own APIs (`node:fs`, `node:http`, `node:crypto`, …) with Node's signatures. The [examples](examples/) run unchanged under both `node` and TypeNative.
-- **Build GUI apps, desktop and Android.** One `@webviewjs/webview` source compiles to a windowed desktop app (`--gui`) or an Android app: a Gradle project with `--emit-android`, or a signed `.apk` with `--output app.apk`. No CGO, no C toolchain, no Android NDK.
+- **Build GUI apps for desktop, Android and iOS.** One `@webviewjs/webview` source compiles to a windowed desktop app (`--gui`), an Android app (a Gradle project with `--emit-android`, or a signed `.apk` with `--output app.apk`) or an iOS app (an Xcode project with `--emit-ios`, or a `.app` / `.ipa` with `--output`). No Android NDK, and the Xcode project can be generated from Windows or Linux.
 - **Reach into Go.** Import any Go package directly (`import { Println } from 'go:fmt'`) when you need something Node doesn't have.
 - **Know what works.** Type errors and unsupported syntax are reported against your `.ts` lines before anything builds, and every supported feature is backed by a runnable probe in [conformance.md](conformance.md).
 
@@ -48,6 +48,7 @@ Numbers are medians from the [examples/](examples/) benchmarks (Windows 11, Ryze
 - [Node.js v26](https://nodejs.org/en) or newer.
 - [Go 1.26](https://go.dev/doc/install) or newer
 - Android only, to build an `.apk` directly: JDK 11+ and the Android SDK (`ANDROID_HOME` or `ANDROID_SDK_ROOT`, with a platform and build-tools). Emitting a Gradle project with `--emit-android` needs only Go.
+- iOS only, to build a `.app` or `.ipa` directly: macOS with Xcode and its command line tools (`xcodebuild`, `xcrun`). Emitting an Xcode project with `--emit-ios` needs only Go, on any OS.
 
 ## Install
 
@@ -137,13 +138,13 @@ Scaffolded `tsconfig.json` targets the TypeNative type surface:
 | Flag                 | Mode           | Description                                                                                                                                                                   |
 | -------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--source <file>`      | build / script | TypeScript entry file. Relative imports (`./util`) and npm packages are resolved from its directory.                                                                                    |
-| `--output <path>`      | build          | Where to copy the compiled binary (or `.apk` for Android WebView apps). If omitted with `--script`, the temp binary in `dist/` is executed and kept there.                              |
+| `--output <path>`      | build          | Where to copy the compiled binary (or `.apk` for Android, `.app` / `.ipa` for iOS WebView apps). If omitted with `--script`, the temp binary in `dist/` is executed and kept there.        |
 | `--script`             | run            | Build to `dist/native(.exe)` and execute immediately with inherited stdio. Combine with `--source`, or omit `--source` to type code into the prompt.                                    |
 | `--new`                | scaffold       | Create a new project directory (`main.ts`, `package.json`, `tsconfig.json`, `README.md`, `.gitignore`), check Node.js and Go versions, and run `npm install`.                           |
 | `--skip-checks`        | scaffold/build | Skip the Node.js and Go version checks.                                                                                                                                                 |
 | `--skip-install`       | scaffold       | Skip running `npm install` after creating a new project (`--new`).                                                                                                                      |
 | `--no-typecheck`       | build / script | Skip the type-check that runs before transpiling.                                                                                                                                       |
-| `--target <os/arch>`   | build          | Cross-compile for another platform (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`, … `go tool dist list` shows every pair). `--script` only runs host builds. |
+| `--target <os/arch>`   | build          | Cross-compile for another platform (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`, `ios`, `ios/arm64`, … `go tool dist list` shows every pair). `--script` only runs host builds. |
 | `--release`            | build / script | Smaller binary: strips symbols and file paths (`-trimpath -ldflags="-s -w"`).                                                                                                           |
 | `--gui`                | build / script | A windowed app: no console window on Windows (`-ldflags=-H=windowsgui`). Ignored for other targets.                                                                                     |
 | `--emit-go <dir>`      | build          | Write the generated Go (`code.go`, `go.mod`, vendored modules) to `<dir>` instead of building; `go build -C <dir>` builds it.                                                           |
@@ -152,6 +153,11 @@ Scaffolded `tsconfig.json` targets the TypeNative type surface:
 | `--android-name <name>` | build         | Android display name shown in the launcher.                                                                                                                                             |
 | `--android-icon <png>` | build          | Path to a PNG launcher icon for Android builds.                                                                                                                                         |
 | `--android-config <f>` | build          | Path to an `android.json` file configuring `appId`, `appName`, `abis`, `permissions`, `minSdk`/`targetSdk`, and release `signing`.                                                      |
+| `--emit-ios <dir>`     | build          | Generate an Xcode iOS WebView project (Swift `WKWebView` host + `GoRuntime/`), on any OS. Xcode builds the Go runtime as `libtnapp.a`.                                                  |
+| `--ios-id <bundleId>`  | build          | Reverse-DNS iOS bundle identifier (e.g. `com.example.myapp`).                                                                                                                           |
+| `--ios-name <name>`    | build          | iOS display name shown on the Home Screen.                                                                                                                                              |
+| `--ios-icon <png>`     | build          | Path to a PNG app icon for iOS builds (1024x1024 recommended).                                                                                                                          |
+| `--ios-config <f>`     | build          | Path to an `ios.json` file configuring `bundleId`, `appName`, `deploymentTarget`, `archs`, `deviceFamily`, orientations, and `signing`.                                                 |
 | `-h`, `--help`         |                | Print the options.                                                                                                                                                                      |
 | `-v`, `--version`      |                | Print the TypeNative version.                                                                                                                                                           |
 
@@ -273,8 +279,8 @@ c.inc();
 console.log(`count=${c.count} seen=${seen.get('a')}`);
 ```
 
-Desktop and Android GUI apps from one source are covered in
-[their own section](#desktop-and-android-gui-apps) below.
+Desktop, Android and iOS GUI apps from one source are covered in
+[their own section](#desktop-android-and-ios-gui-apps) below.
 
 Complete, runnable projects, including Node-vs-TypeNative benchmarks for
 each, live in [examples/](examples/). The flagships are
@@ -292,9 +298,9 @@ native binary with 100% byte-for-byte parity across all 23 workloads (including
 incremental `.tsbuildinfo`, `--build` project references, `--watch`, and
 type-checking TypeNative's own `src/`), starting 12.9x faster than Node.
 
-## Desktop and Android GUI apps
+## Desktop, Android and iOS GUI apps
 
-Programs written against [`@webviewjs/webview`](https://www.npmjs.com/package/@webviewjs/webview) compile into GUI apps: a native window on the desktop, or an Android app hosting the system WebView. The same source also runs under Node.js with the npm package; compiled programs need neither the package nor a C toolchain.
+Programs written against [`@webviewjs/webview`](https://www.npmjs.com/package/@webviewjs/webview) compile into GUI apps: a native window on the desktop, an Android app hosting the system WebView, or an iOS app hosting `WKWebView`. The same source also runs under Node.js with the npm package; compiled programs need neither the package nor a C toolchain.
 
 ```ts
 import { Application } from '@webviewjs/webview';
@@ -334,6 +340,27 @@ adb logcat -s TypeNative
 - **Runtime:** `node:fs`, `node:http` and `node:sqlite` work, so an app can serve its UI from a local `http://127.0.0.1` server. `os.homedir()` is the app's private files directory, `os.tmpdir()` its cache directory, and `console.log` / `console.error` go to Logcat under the `TypeNative` tag. Rotation keeps the process running and emits `resize`; the Back button walks WebView history first.
 
 [docs/android-webview.md](docs/android-webview.md) has the full reference, and [examples/android-hello/](examples/android-hello/) is a complete app that builds for both desktop and Android.
+
+### iOS
+
+The same source also becomes an iOS app. iOS doesn't let an app spawn child processes, so your program runs in-process instead: it's built as a C static library (`libtnapp.a`, `go build -buildmode=c-archive`) and started by a small Swift `ViewController` that hosts `WKWebView`. The two talk over the same authenticated loopback bridge as Android.
+
+```sh
+# Emit an Xcode project (needs only Go; works on Windows, Linux and macOS)
+npx typenative --source app.ts --emit-ios ./ios-app --ios-id com.example.hello --ios-name "Hello"
+
+# Or build directly on macOS with Xcode: a Simulator .app, or a device .ipa
+npx typenative --source app.ts --output hello.app --ios-id com.example.hello --ios-name "Hello"
+npx typenative --source app.ts --output hello.ipa --ios-id com.example.hello --ios-name "Hello" --release
+```
+
+- **Xcode project:** open `./ios-app/<Name>.xcodeproj` on a Mac. A `Build Go Runtime` Run Script phase compiles `GoRuntime/` into `libtnapp.a` for the active SDK (`iphoneos` or `iphonesimulator`) and architecture (`arm64` / `x86_64`).
+- **Configuration:** `--ios-id`, `--ios-name` and `--ios-icon` cover the basics. An `--ios-config ios.json` file also sets the version and build number, `deploymentTarget`, SDK, `archs` (default `arm64`), iPhone / iPad device families, orientations, `allowsArbitraryLoads`, `Info.plist` usage descriptions and `signing`. CLI flags override the file. `--target ios/<arch>` picks one architecture (`arm64`, or `amd64` for an x86_64 Simulator).
+- **Signing:** for a signed device `.ipa`, set `signing.teamId` (and optionally `codeSignIdentity`, `provisioningProfile`, `exportMethod`). Without a `signing` block you get an unsigned `.app` for the Simulator or an unsigned `.ipa`.
+- **Supported API:** windows and webviews, `loadUrl` / `loadHtml`, `evaluateScript`, IPC (`onIpcMessage`, `expose`), `registerProtocol` (`WKURLSchemeHandler`), notifications, `openFileDialog` (document picker), fullscreen, content protection and Safari Web Inspector (iOS 16.4+). Desktop-only features (menus, tray icons, window position and size) are safe no-ops.
+- **Runtime:** `node:fs`, `node:http` and `node:sqlite` work, and local networking is allowed by default. `os.homedir()` and the working directory are the app's `Documents` directory, `os.tmpdir()` its `Caches` directory, and `process.platform` is `'ios'`. Rotation emits `resize` with the new size and scale factor. `--script` isn't available for iOS.
+
+[docs/ios-webview.md](docs/ios-webview.md) has the full reference, and [examples/ios-hello/](examples/ios-hello/) is a complete app with an `ios.json`.
 
 ## How it works
 
