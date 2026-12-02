@@ -28,7 +28,7 @@ const origStdoutWrite = process.stdout.write.bind(process.stdout);
 const origStderrWrite = process.stderr.write.bind(process.stderr);
 
 process.on('message', (msg) => {
-  const { id, args: jobArgs, dir, build } = msg;
+  const { id, args: jobArgs, dir, build, targetMode = null, adbSerial = '', simUdid = '' } = msg;
   const parsed = parseCliArgs(jobArgs);
   if (parsed.error) {
     process.send({ id, code: 2, out: `error: ${parsed.error}\n` });
@@ -103,7 +103,56 @@ process.on('message', (msg) => {
     return;
   }
 
-  const child = spawn(path.join(dir, 'dist', exeName), [], { cwd: dir });
+  const targetExe = targetMode ? 'native' : exeName;
+  const localBin = path.join(dir, 'dist', targetExe);
+
+  if (targetMode === 'android') {
+    const adbBase = adbSerial ? ['-s', adbSerial] : [];
+    const remoteDir = `/data/local/tmp/tn-conf-${process.pid}-${id}`;
+    const runAdb = (adbArgs) =>
+      new Promise((resolve) => {
+        const p = spawn('adb', [...adbBase, ...adbArgs]);
+        let stepOut = '';
+        p.stdout.on('data', (d) => (stepOut += d));
+        p.stderr.on('data', (d) => (stepOut += d));
+        p.on('error', (err) => resolve({ code: 1, out: `${stepOut}\n${err.message}` }));
+        p.on('close', (code) => resolve({ code: code ?? 1, out: stepOut }));
+      });
+    (async () => {
+      const mk = await runAdb(['shell', `mkdir -p ${remoteDir}`]);
+      if (mk.code !== 0) {
+        process.send({ id, code: mk.code, out: `${out}${mk.out}` });
+        return;
+      }
+      const push = await runAdb(['push', localBin, `${remoteDir}/native`]);
+      if (push.code !== 0) {
+        await runAdb(['shell', `rm -rf ${remoteDir}`]);
+        process.send({ id, code: push.code, out: `${out}${push.out}` });
+        return;
+      }
+      const exec = await runAdb([
+        'shell',
+        `chmod +x ${remoteDir}/native && cd ${remoteDir} && TMPDIR=${remoteDir} ./native; rc=$?; rm -rf ${remoteDir}; exit $rc`
+      ]);
+      process.send({ id, code: exec.code, out: `${out}${exec.out}` });
+    })();
+    return;
+  }
+
+  if (targetMode === 'ios') {
+    const child = spawn('xcrun', ['simctl', 'spawn', simUdid, localBin], { cwd: dir });
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (out += d));
+    child.on('error', (err) => {
+      process.send({ id, code: 1, out: `${out}\n${err.message}` });
+    });
+    child.on('close', (code) => {
+      process.send({ id, code: code ?? 1, out });
+    });
+    return;
+  }
+
+  const child = spawn(localBin, [], { cwd: dir });
   child.stdout.on('data', (d) => (out += d));
   child.stderr.on('data', (d) => (out += d));
   child.on('error', (err) => {

@@ -66,3 +66,118 @@ jobs:
       - run: npm run bootstrap:check
 
       - run: node scripts/conformance-parallel.mjs --native
+
+  # Android WebView suite, real APK build, emulator smoke test, and full conformance
+  conformance-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache-dependency-path: tsparser/go.sum
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - run: npm ci
+        working-directory: conformance
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android WebView test suite
+        run: npm run test:android
+
+      - name: Build and verify Android APK
+        run: |
+          node bin/cli.js --source examples/android-hello/main.ts --android-config examples/android-hello/android.json --output .cache/hello.apk --release
+          APKSIGNER=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose .cache/hello.apk
+
+      - name: Run Android app smoke test and conformance suite on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb install -r .cache/hello.apk
+            adb shell am start -W -n dev.typenative.hello/.MainActivity
+            sleep 3
+            adb shell pidof dev.typenative.hello
+            adb shell am force-stop dev.typenative.hello
+            CONFORMANCE_JOBS=4 npm run conformance:android
+
+  # iOS WebView suite, real .ipa/.app builds, simulator smoke test, and full conformance
+  conformance-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache-dependency-path: tsparser/go.sum
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - run: npm ci
+        working-directory: conformance
+
+      - name: Run iOS WebView test suite (includes unsigned .ipa build)
+        run: npm run test:ios
+
+      - name: Build iOS Simulator app bundle
+        run: |
+          node bin/cli.js --source examples/ios-hello/main.ts --target ios/arm64 --ios-id dev.typenative.hello --ios-name "Hello TypeNative" --output .cache/HelloTypeNative.app
+
+      - name: Boot iOS Simulator, smoke test app, and run conformance suite
+        run: |
+          UDID=$(xcrun simctl list devices available -j | node -e "
+            const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+            const runtimes = Object.keys(data.devices || {}).filter(k => k.includes('iOS')).sort().reverse();
+            for (const rt of runtimes) {
+              const dev = (data.devices[rt] || []).find(d => d.isAvailable && /iPhone/.test(d.name));
+              if (dev) { console.log(dev.udid); process.exit(0); }
+            }
+            process.exit(1);
+          ")
+          echo "Using iOS Simulator: $UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" .cache/HelloTypeNative.app
+          xcrun simctl launch "$UDID" dev.typenative.hello
+          sleep 3
+          xcrun simctl terminate "$UDID" dev.typenative.hello || true
+          IOS_SIMULATOR_UDID="$UDID" npm run conformance:ios
+
+      - name: Shutdown iOS Simulator
+        if: always()
+        run: xcrun simctl shutdown all || true

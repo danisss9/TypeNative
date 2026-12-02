@@ -983,12 +983,21 @@ export function run(opts: RunOptions): void {
   }
 
   // GOOS / GOARCH for --target: set on this process, which go build inherits
-  // (--script only runs host builds, so the program never sees them changed)
+  // (--script only runs host builds, so the program never sees them changed).
+  // Save and restore so persistent workers don't leak target env across jobs.
+  const prevGoos = process.env.GOOS;
+  const prevGoarch = process.env.GOARCH;
+  const prevCgo = process.env.CGO_ENABLED;
   if (opts.target) {
     const pair = opts.target.split('/');
-    process.env.GOOS = pair[0];
+    if (pair[0] === 'android' && prevCgo !== '1') {
+      // Static pure-Go Linux ELF matching --emit-android / APK (no NDK needed)
+      process.env.GOOS = 'linux';
+      process.env.CGO_ENABLED = '0';
+    } else {
+      process.env.GOOS = pair[0];
+    }
     process.env.GOARCH = pair[1];
-    if (pair[0] === 'android') process.env.CGO_ENABLED = '0';
   }
   const exeName = targetOs === 'windows' ? 'native.exe' : 'native';
   const exePath = `dist/${exeName}`;
@@ -1004,7 +1013,19 @@ export function run(opts: RunOptions): void {
   // atomic counters: coverage.ClearCounters refuses the default 'set' mode
   if (opts.cover) buildArgs.push('-cover', '-covermode=atomic');
   for (const file of goFiles) buildArgs.push(file);
-  const buildResult = runCommand('go', buildArgs);
+  let buildResult: CommandResult;
+  try {
+    buildResult = runCommand('go', buildArgs);
+  } finally {
+    if (opts.target) {
+      if (prevGoos === undefined) delete process.env.GOOS;
+      else process.env.GOOS = prevGoos;
+      if (prevGoarch === undefined) delete process.env.GOARCH;
+      else process.env.GOARCH = prevGoarch;
+      if (prevCgo === undefined) delete process.env.CGO_ENABLED;
+      else process.env.CGO_ENABLED = prevCgo;
+    }
+  }
   if (buildResult.status !== 0) {
     // Positions in .ts files come from line directives in the generated Go
     console.error('go build failed:');

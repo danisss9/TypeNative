@@ -146,6 +146,11 @@ func tnShellCommand(command string) (string, []string) {
 	if runtime.GOOS == "windows" {
 		return "cmd", []string{"/d", "/s", "/c", command}
 	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		if _, err2 := os.Stat("/system/bin/sh"); err2 == nil {
+			return "/system/bin/sh", []string{"-c", command}
+		}
+	}
 	return "/bin/sh", []string{"-c", command}
 }
 

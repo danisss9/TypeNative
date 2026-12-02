@@ -1,7 +1,7 @@
 // Fast parallel conformance runner: each probe runs in its own temp cwd
 // (the CLI writes dist/ relative to cwd) so Go builds don't clash.
 // Each examples/<name>/main.ts is also built (not run) as `example-<name>`.
-// Usage: node scripts/conformance-parallel.mjs [--native] [filter]
+// Usage: node scripts/conformance-parallel.mjs [--native] [--target android|ios] [filter]
 import { fork, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
@@ -9,7 +9,86 @@ import os from 'node:os';
 
 const root = path.resolve(import.meta.dirname, '..');
 const native = process.argv.includes('--native');
-const filter = process.argv.slice(2).find((a) => !a.startsWith('--')) ?? '';
+let targetMode = null;
+let filter = '';
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (arg === '--native') continue;
+  if (arg === '--target') {
+    targetMode = process.argv[++i] ?? '';
+  } else if (arg.startsWith('--target=')) {
+    targetMode = arg.slice('--target='.length);
+  } else if (!arg.startsWith('--') && !filter) {
+    filter = arg;
+  }
+}
+if (targetMode !== null && targetMode !== 'android' && targetMode !== 'ios') {
+  console.error(`error: unsupported --target '${targetMode}' (expected 'android' or 'ios')`);
+  process.exit(2);
+}
+if (targetMode && native) {
+  console.error('error: --target cannot be combined with --native');
+  process.exit(2);
+}
+
+const effectivePlatform = targetMode ?? process.platform;
+const workerEnv = { ...process.env };
+let targetFlag = [];
+let adbSerial = process.env.ANDROID_SERIAL ?? '';
+let simUdid = process.env.IOS_SIMULATOR_UDID ?? '';
+
+if (targetMode === 'android') {
+  const adbArgs = adbSerial ? ['-s', adbSerial, 'get-state'] : ['get-state'];
+  const state = spawnSync('adb', adbArgs, { encoding: 'utf-8' });
+  if (state.status !== 0 || (state.stdout ?? '').trim() !== 'device') {
+    console.error(
+      `error: no online Android device/emulator found via adb (${(state.stderr || state.stdout || 'adb not found').trim()})`
+    );
+    process.exit(1);
+  }
+  const androidArch = process.env.ANDROID_CONFORMANCE_ARCH || 'amd64';
+  targetFlag = ['--target', `android/${androidArch}`];
+} else if (targetMode === 'ios') {
+  if (process.platform !== 'darwin') {
+    console.error('error: --target ios conformance requires macOS with Xcode and iOS Simulator');
+    process.exit(1);
+  }
+  const sdkRes = spawnSync('xcrun', ['--sdk', 'iphonesimulator', '--show-sdk-path'], { encoding: 'utf-8' });
+  const clangRes = spawnSync('xcrun', ['--sdk', 'iphonesimulator', '--find', 'clang'], { encoding: 'utf-8' });
+  if (sdkRes.status !== 0 || clangRes.status !== 0) {
+    console.error('error: failed to locate iphonesimulator SDK or clang via xcrun');
+    process.exit(1);
+  }
+  const sdkPath = sdkRes.stdout.trim();
+  const clangPath = clangRes.stdout.trim();
+  if (!simUdid) {
+    const listRes = spawnSync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], { encoding: 'utf-8' });
+    if (listRes.status === 0) {
+      const parsed = JSON.parse(listRes.stdout || '{}');
+      for (const devices of Object.values(parsed.devices ?? {})) {
+        const booted = devices.find((d) => d.state === 'Booted' && d.isAvailable !== false);
+        if (booted) {
+          simUdid = booted.udid;
+          break;
+        }
+      }
+    }
+  }
+  if (!simUdid) {
+    console.error('error: no booted iOS Simulator found (boot one with `xcrun simctl boot <udid>` or set IOS_SIMULATOR_UDID)');
+    process.exit(1);
+  }
+  const iosArch = process.env.IOS_CONFORMANCE_ARCH || 'arm64';
+  const clangArch = iosArch === 'amd64' ? 'x86_64' : 'arm64';
+  const minVer = process.env.IOS_DEPLOYMENT_TARGET || '15.0';
+  const cgoFlags = `-isysroot ${sdkPath} -arch ${clangArch} -mios-simulator-version-min=${minVer}`;
+  workerEnv.CGO_ENABLED = '1';
+  workerEnv.CC = clangPath;
+  workerEnv.CGO_CFLAGS = cgoFlags;
+  workerEnv.CGO_LDFLAGS = cgoFlags;
+  targetFlag = ['--target', `ios/${iosArch}`];
+}
+
 const compiler = native
   ? [path.join(root, 'native', process.platform === 'win32' ? 'typenative.exe' : 'typenative')]
   : ['node', path.join(root, 'bin', 'cli.js')];
@@ -21,7 +100,7 @@ const probes = readdirSync(path.join(root, 'conformance'))
 function skipsHere(file) {
   const first = readFileSync(path.join(root, 'conformance', file), 'utf-8').split('\n', 1)[0];
   const match = /^\/\/ conformance-skip: ([\w, ]+)/.exec(first);
-  return !!match && match[1].split(',').some((p) => p.trim() === process.platform);
+  return !!match && match[1].split(',').some((p) => p.trim() === effectivePlatform);
 }
 const skipped = probes.filter(skipsHere);
 for (const file of skipped) probes.splice(probes.indexOf(file), 1);
@@ -39,7 +118,7 @@ const examples = readdirSync(path.join(root, 'examples'), { withFileTypes: true 
   .map((d) => `example-${d.name}`)
   .filter((name) => name.includes(filter))
   .sort();
-const exe = process.platform === 'win32' ? 'example.exe' : 'example';
+const exe = !targetMode && process.platform === 'win32' ? 'example.exe' : 'example';
 
 // Examples first (longest-job-first) so multi-second builds overlap with the
 // shorter probes instead of leaving a long tail at the end of the run.
@@ -47,11 +126,16 @@ const jobs = [
   ...examples.map((name) => ({
     name,
     build: true,
-    args: ['--source', path.join(root, 'examples', name.slice('example-'.length), 'main.ts'), '--output', exe]
+    args: ['--source', path.join(root, 'examples', name.slice('example-'.length), 'main.ts'), '--output', exe, ...targetFlag]
   })),
   ...probes.map((file) => ({
     name: file.replace(/\.tsx?$/, ''),
-    args: ['--source', path.join(root, 'conformance', file), '--script', ...probeFlags(file)]
+    args: [
+      '--source',
+      path.join(root, 'conformance', file),
+      ...(targetMode ? targetFlag : ['--script']),
+      ...probeFlags(file)
+    ]
   }))
 ];
 
@@ -152,6 +236,7 @@ let nextJobId = 1;
 function spawnPoolWorker() {
   const w = fork(workerPath, [], {
     cwd: root,
+    env: workerEnv,
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     detached: process.platform !== 'win32'
   });
@@ -199,7 +284,7 @@ function runOnWorker(poolState, job) {
 
     w.on('message', onMsg);
     w.on('exit', onExit);
-    w.send({ id, args: job.args, dir, build: !!job.build });
+    w.send({ id, args: job.args, dir, build: !!job.build, targetMode, adbSerial, simUdid });
   });
 }
 
@@ -305,5 +390,5 @@ console.log(`  ${'total'.padEnd(10)} ${tot}/${jobs.length} (${Math.round((tot / 
 // Where the time went: the slowest jobs usually bound the run
 const slowest = [...durations].sort((a, b) => b[1] - a[1]).slice(0, 8);
 console.log(`  ${(runStarted ? Math.round((Date.now() - runStarted) / 1000) : 0)}s total; slowest: ${slowest.map(([n, ms]) => `${n} ${(ms / 1000).toFixed(1)}s`).join(', ')}`);
-if (skipped.length > 0) console.log(`  skipped on ${process.platform}: ${skipped.join(', ')}`);
+if (skipped.length > 0) console.log(`  skipped on ${effectivePlatform}: ${skipped.join(', ')}`);
 if (tot < jobs.length) process.exit(1);

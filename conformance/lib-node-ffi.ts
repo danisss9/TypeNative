@@ -1,10 +1,11 @@
+// conformance-skip: android (static CGO_ENABLED=0 binary cannot dlopen Bionic libc)
 // node:ffi (Node 26): dlopen / DynamicLibrary against the C runtime (msvcrt.dll, libc / libm, libSystem),
 // argument checks and conversions, pointers and raw memory, strings and buffers, callbacks (qsort), close / using
 import * as ffi from 'node:ffi';
 import { DynamicLibrary, dlopen, dlsym, dlclose } from 'node:ffi';
 
 const win = process.platform === 'win32';
-const mac = process.platform === 'darwin';
+const mac = process.platform === 'darwin' || process.platform === 'ios';
 const libc = win ? 'msvcrt.dll' : mac ? 'libSystem.dylib' : 'libc.so.6';
 const libm = win ? 'msvcrt.dll' : mac ? 'libSystem.dylib' : 'libm.so.6';
 
