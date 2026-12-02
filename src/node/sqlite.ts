@@ -45,6 +45,14 @@ type TnSqliteStmt struct {
 	returnArrays bool
 	allowBare    bool
 	allowUnknown bool
+	bindCount    int
+	anonSlots    []int
+	allAnon      bool
+	colCount     int
+	colNames     []string
+	rowShape     *tnShape
+	needsReset   bool
+	lastRows     int
 }
 
 type TnSqliteRunResult struct {
@@ -429,6 +437,49 @@ func (db *TnSqliteDb) prepare(sql string, opts ...interface{}) *TnSqliteStmt {
 		db.live = map[*sqlite3.Stmt]bool{}
 	}
 	db.live[s] = true
+	// Cache immutable statement metadata (bind slots, column names, pre-transitioned TnMap shape)
+	bc := s.BindCount()
+	st.bindCount = bc
+	if bc > 0 {
+		slots := make([]int, 0, bc)
+		for i := 1; i <= bc; i++ {
+			if s.BindName(i) == "" {
+				slots = append(slots, i)
+			}
+		}
+		st.anonSlots = slots
+		st.allAnon = len(slots) == bc
+	} else {
+		st.allAnon = true
+	}
+	cc := s.ColumnCount()
+	st.colCount = cc
+	if cc > 0 {
+		names := make([]string, cc)
+		for i := 0; i < cc; i++ {
+			names[i] = s.ColumnName(i)
+		}
+		st.colNames = names
+		if cc <= 32 {
+			sh := tnRootShape
+			unique := true
+			for i := 0; i < cc; i++ {
+				for j := 0; j < i; j++ {
+					if names[j] == names[i] {
+						unique = false
+						break
+					}
+				}
+				if !unique {
+					break
+				}
+				sh = sh.transition(names[i])
+			}
+			if unique {
+				st.rowShape = sh
+			}
+		}
+	}
 	runtime.AddCleanup(st, func(s *sqlite3.Stmt) {
 		TnLoopPost(func() {
 			if db.live[s] {
@@ -2310,17 +2361,23 @@ func tnSqliteEntries(v interface{}) ([]string, []interface{}) {
 // Binds run / get / all / iterate arguments: an optional named-parameters
 // object, then anonymous parameters into the unnamed slots, as Node does
 func (st *TnSqliteStmt) bind(args []interface{}) {
-	st.s.Reset()
-	st.s.ClearBindings()
+	if st.needsReset {
+		st.s.Reset()
+		st.needsReset = false
+	}
+	named := len(args) > 0 && tnSqliteIsNamed(args[0])
+	if !st.allAnon || named || len(args) != st.bindCount {
+		st.s.ClearBindings()
+	}
 	anon := args
-	if len(args) > 0 && tnSqliteIsNamed(args[0]) {
+	if named {
 		anon = args[1:]
 		// Bare names (\`{ id }\` for :id / $id / @id), built on first use
 		var bare map[string]string
 		bareNames := func() map[string]string {
 			if bare == nil {
 				bare = map[string]string{}
-				for i := 1; i <= st.s.BindCount(); i++ {
+				for i := 1; i <= st.bindCount; i++ {
 					full := st.s.BindName(i)
 					if len(full) < 2 {
 						continue
@@ -2352,14 +2409,21 @@ func (st *TnSqliteStmt) bind(args []interface{}) {
 			st.bindValue(index, values[i])
 		}
 	}
-	index := 1
-	for _, v := range anon {
-		for st.s.BindName(index) != "" {
+	if len(anon) <= len(st.anonSlots) {
+		for i, v := range anon {
+			st.bindValue(st.anonSlots[i], v)
+		}
+	} else {
+		index := 1
+		for _, v := range anon {
+			for st.s.BindName(index) != "" {
+				index++
+			}
+			st.bindValue(index, v)
 			index++
 		}
-		st.bindValue(index, v)
-		index++
 	}
+	st.needsReset = true
 }
 
 func (st *TnSqliteStmt) column(i int) interface{} {
@@ -2378,7 +2442,7 @@ func (st *TnSqliteStmt) column(i int) interface{} {
 
 // The current row: an object keyed by column name, or an array (returnArrays)
 func (st *TnSqliteStmt) row() interface{} {
-	n := st.s.ColumnCount()
+	n := st.colCount
 	if st.returnArrays {
 		values := make([]interface{}, n)
 		for i := 0; i < n; i++ {
@@ -2386,9 +2450,61 @@ func (st *TnSqliteStmt) row() interface{} {
 		}
 		return values
 	}
+	if st.rowShape != nil {
+		row := &TnMap[string, interface{}]{
+			shape:     st.rowShape,
+			keys:      st.rowShape.keys,
+			indexKeys: st.rowShape.hasIdx,
+			keyMode:   1,
+		}
+		if n <= len(row.inlineNums) {
+			row.nums = row.inlineNums[:n:len(row.inlineNums)]
+		} else {
+			row.nums = make([]float64, n)
+		}
+		for i := 0; i < n; i++ {
+			switch st.s.ColumnType(i) {
+			case sqlite3.INTEGER:
+				v := st.s.ColumnInt64(i)
+				if !st.readBigInts && v >= -9007199254740991 && v <= 9007199254740991 {
+					row.nums[i] = float64(v)
+					row.isNum |= uint32(1) << uint(i)
+				} else {
+					if row.vals == nil {
+						row.vals = make([]interface{}, n)
+					}
+					row.vals[i] = tnSqliteInteger(v, st.readBigInts)
+				}
+			case sqlite3.FLOAT:
+				row.nums[i] = st.s.ColumnFloat(i)
+				row.isNum |= uint32(1) << uint(i)
+			case sqlite3.TEXT:
+				if row.vals == nil {
+					row.vals = make([]interface{}, n)
+				}
+				txt := st.s.ColumnText(i)
+				row.vals[i] = txt
+				if tnStrIsASCII(txt) {
+					row.nums[i] = float64(len(txt))
+					row.isASCII |= uint32(1) << uint(i)
+				}
+			case sqlite3.BLOB:
+				if row.vals == nil {
+					row.vals = make([]interface{}, n)
+				}
+				row.vals[i] = append([]byte{}, st.s.ColumnRawBlob(i)...)
+			default:
+				if row.vals == nil {
+					row.vals = make([]interface{}, n)
+				}
+				row.vals[i] = nil
+			}
+		}
+		return row
+	}
 	row := TnNewMap[string, interface{}]()
 	for i := 0; i < n; i++ {
-		row.Set(st.s.ColumnName(i), st.column(i))
+		row.Set(st.colNames[i], st.column(i))
 	}
 	return row
 }
@@ -2396,10 +2512,9 @@ func (st *TnSqliteStmt) row() interface{} {
 func (st *TnSqliteStmt) run(args ...interface{}) *TnSqliteRunResult {
 	st.requireLive()
 	st.bind(args)
-	defer st.s.Reset()
-	for st.s.Step() {
-	}
-	st.db.check(st.s.Err())
+	err := st.s.Exec()
+	st.needsReset = false
+	st.db.check(err)
 	conn := st.db.conn
 	return &TnSqliteRunResult{
 		changes:         tnSqliteInteger(conn.Changes(), st.readBigInts),
@@ -2410,23 +2525,35 @@ func (st *TnSqliteStmt) run(args ...interface{}) *TnSqliteRunResult {
 func (st *TnSqliteStmt) get(args ...interface{}) interface{} {
 	st.requireLive()
 	st.bind(args)
-	defer st.s.Reset()
 	if st.s.Step() {
-		return st.row()
+		r := st.row()
+		st.s.Reset()
+		st.needsReset = false
+		return r
 	}
-	st.db.check(st.s.Err())
+	err := st.s.Err()
+	st.s.Reset()
+	st.needsReset = false
+	st.db.check(err)
 	return nil
 }
 
 func (st *TnSqliteStmt) all(args ...interface{}) []interface{} {
 	st.requireLive()
 	st.bind(args)
-	defer st.s.Reset()
-	rows := []interface{}{}
+	capHint := st.lastRows
+	if capHint < 8 {
+		capHint = 8
+	}
+	rows := make([]interface{}, 0, capHint)
 	for st.s.Step() {
 		rows = append(rows, st.row())
 	}
-	st.db.check(st.s.Err())
+	err := st.s.Err()
+	st.s.Reset()
+	st.needsReset = false
+	st.db.check(err)
+	st.lastRows = len(rows)
 	return rows
 }
 

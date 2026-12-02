@@ -447,22 +447,23 @@ func (a *TnTypedArray[T]) Get_buffer() []byte {
 }
 
 // Relative start / end arguments (negative counts from the end), clamped
-func tnTypedBounds(n int, args []float64) (int, int) {
-	rel := func(v float64) int {
-		if math.IsNaN(v) {
-			return 0
-		}
-		if v < 0 {
-			return max(n+int(math.Max(v, -1e15)), 0)
-		}
-		return min(int(math.Min(v, 1e15)), n)
+func tnTypedRel(n int, v float64) int {
+	if math.IsNaN(v) {
+		return 0
 	}
+	if v < 0 {
+		return max(n+int(math.Max(v, -1e15)), 0)
+	}
+	return min(int(math.Min(v, 1e15)), n)
+}
+
+func tnTypedBounds(n int, args []float64) (int, int) {
 	start, end := 0, n
 	if len(args) > 0 {
-		start = rel(args[0])
+		start = tnTypedRel(n, args[0])
 	}
 	if len(args) > 1 {
-		end = rel(args[1])
+		end = tnTypedRel(n, args[1])
 	}
 	if end < start {
 		end = start
@@ -478,6 +479,25 @@ func (a *TnTypedArray[T]) fill(v float64, args ...float64) *TnTypedArray[T] {
 		a.data[i] = value
 	}
 	return a
+}
+
+func (a *TnTypedArray[T]) fill3(v, s, e float64) *TnTypedArray[T] {
+	if a.src == nil && !a.half && !a.clamped {
+		n := len(a.data)
+		si, ei := int(s), int(e)
+		if s >= 0 && e >= 0 && si >= 0 && ei <= n && float64(si) == s && float64(ei) == e {
+			val := T(int64(v))
+			if a.isFloat {
+				val = T(v)
+			}
+			d := a.data
+			for i := si; i < ei; i++ {
+				d[i] = val
+			}
+			return a
+		}
+	}
+	return a.fill(v, s, e)
 }
 
 // set(source[, offset]): copies an array-like in (overlapping views work)
@@ -504,6 +524,14 @@ func (a *TnTypedArray[T]) set(src interface{}, offset ...float64) {
 	}
 }
 
+func (a *TnTypedArray[T]) setTyped(s *TnTypedArray[T]) {
+	if a.src == nil && s != nil && s.src == nil && !a.half && !s.half && !a.clamped && len(s.data) <= len(a.data) {
+		copy(a.data, s.data)
+		return
+	}
+	a.set(s)
+}
+
 // subarray shares memory; slice copies
 func (a *TnTypedArray[T]) subarray(args ...float64) *TnTypedArray[T] {
 	a.sync()
@@ -522,6 +550,17 @@ func (a *TnTypedArray[T]) subarray(args ...float64) *TnTypedArray[T] {
 		return out
 	}
 	return &TnTypedArray[T]{data: a.data[start:end:end], kind: a.kind, clamped: a.clamped, half: a.half, isFloat: a.isFloat}
+}
+
+func (a *TnTypedArray[T]) subarray2(s, e float64) *TnTypedArray[T] {
+	if a.src == nil {
+		n := len(a.data)
+		si, ei := int(s), int(e)
+		if s >= 0 && e >= 0 && si >= 0 && ei <= n && si <= ei && float64(si) == s && float64(ei) == e {
+			return &TnTypedArray[T]{data: a.data[si:ei:ei], kind: a.kind, clamped: a.clamped, half: a.half, isFloat: a.isFloat}
+		}
+	}
+	return a.subarray(s, e)
 }
 
 func (a *TnTypedArray[T]) slice(args ...float64) *TnTypedArray[T] {
@@ -710,6 +749,8 @@ type TnDataView struct {
 	// the view's bytes now (recomputed when a buffer was resized or detached
 	// since gen); oob while out of bounds or detached
 	view []byte
+	lim4 uint
+	lim8 uint
 	gen  uint64
 	oob  bool
 }
@@ -750,6 +791,16 @@ func (d *TnDataView) resync() {
 	d.gen = tnABGen.Load()
 	view, ok := tnABView(d.buf, d.offset, d.fixed, 1)
 	d.view, d.oob = view, !ok
+	if ok && len(view) >= 4 {
+		d.lim4 = uint(len(view) - 3)
+	} else {
+		d.lim4 = 0
+	}
+	if ok && len(view) >= 8 {
+		d.lim8 = uint(len(view) - 7)
+	} else {
+		d.lim8 = 0
+	}
 }
 
 func (d *TnDataView) check(method string) {
@@ -818,50 +869,50 @@ func (d *TnDataView) getUint16BE(o float64) float64 {
 	return d.getUint16Slow(o, false)
 }
 func (d *TnDataView) getInt32LE(o float64) float64 {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		return float64(int32(binary.LittleEndian.Uint32(d.view[s : s+4])))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		return float64(int32(binary.LittleEndian.Uint32(d.view[s:])))
 	}
 	return d.getInt32Slow(o, true)
 }
 func (d *TnDataView) getInt32BE(o float64) float64 {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		return float64(int32(binary.BigEndian.Uint32(d.view[s : s+4])))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		return float64(int32(binary.BigEndian.Uint32(d.view[s:])))
 	}
 	return d.getInt32Slow(o, false)
 }
 func (d *TnDataView) getUint32LE(o float64) float64 {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		return float64(binary.LittleEndian.Uint32(d.view[s : s+4]))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		return float64(binary.LittleEndian.Uint32(d.view[s:]))
 	}
 	return d.getUint32Slow(o, true)
 }
 func (d *TnDataView) getUint32BE(o float64) float64 {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		return float64(binary.BigEndian.Uint32(d.view[s : s+4]))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		return float64(binary.BigEndian.Uint32(d.view[s:]))
 	}
 	return d.getUint32Slow(o, false)
 }
 func (d *TnDataView) getFloat32LE(o float64) float64 {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		return float64(math.Float32frombits(binary.LittleEndian.Uint32(d.view[s : s+4])))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		return float64(math.Float32frombits(binary.LittleEndian.Uint32(d.view[s:])))
 	}
 	return d.getFloat32Slow(o, true)
 }
 func (d *TnDataView) getFloat32BE(o float64) float64 {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		return float64(math.Float32frombits(binary.BigEndian.Uint32(d.view[s : s+4])))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		return float64(math.Float32frombits(binary.BigEndian.Uint32(d.view[s:])))
 	}
 	return d.getFloat32Slow(o, false)
 }
 func (d *TnDataView) getFloat64LE(o float64) float64 {
-	if s := int(o); len(d.view) >= 8 && uint(s) <= uint(len(d.view)-8) && d.gen == tnABGen.Load() {
-		return math.Float64frombits(binary.LittleEndian.Uint64(d.view[s : s+8]))
+	if s := uint(int(o)); !tnABDirty && s < d.lim8 {
+		return math.Float64frombits(binary.LittleEndian.Uint64(d.view[s:]))
 	}
 	return d.getFloat64Slow(o, true)
 }
 func (d *TnDataView) getFloat64BE(o float64) float64 {
-	if s := int(o); len(d.view) >= 8 && uint(s) <= uint(len(d.view)-8) && d.gen == tnABGen.Load() {
-		return math.Float64frombits(binary.BigEndian.Uint64(d.view[s : s+8]))
+	if s := uint(int(o)); !tnABDirty && s < d.lim8 {
+		return math.Float64frombits(binary.BigEndian.Uint64(d.view[s:]))
 	}
 	return d.getFloat64Slow(o, false)
 }
@@ -894,57 +945,57 @@ func (d *TnDataView) setUint16BE(o float64, v float64) {
 	d.setUint16Slow(o, v, false)
 }
 func (d *TnDataView) setInt32LE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() && v > -9.2e18 && v < 9.2e18 {
-		binary.LittleEndian.PutUint32(d.view[s:s+4], uint32(int64(v)))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 && v > -9.2e18 && v < 9.2e18 {
+		binary.LittleEndian.PutUint32(d.view[s:], uint32(int64(v)))
 		return
 	}
 	d.setInt32Slow(o, v, true)
 }
 func (d *TnDataView) setInt32BE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() && v > -9.2e18 && v < 9.2e18 {
-		binary.BigEndian.PutUint32(d.view[s:s+4], uint32(int64(v)))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 && v > -9.2e18 && v < 9.2e18 {
+		binary.BigEndian.PutUint32(d.view[s:], uint32(int64(v)))
 		return
 	}
 	d.setInt32Slow(o, v, false)
 }
 func (d *TnDataView) setUint32LE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() && v > -9.2e18 && v < 9.2e18 {
-		binary.LittleEndian.PutUint32(d.view[s:s+4], uint32(int64(v)))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 && v > -9.2e18 && v < 9.2e18 {
+		binary.LittleEndian.PutUint32(d.view[s:], uint32(int64(v)))
 		return
 	}
 	d.setUint32Slow(o, v, true)
 }
 func (d *TnDataView) setUint32BE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() && v > -9.2e18 && v < 9.2e18 {
-		binary.BigEndian.PutUint32(d.view[s:s+4], uint32(int64(v)))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 && v > -9.2e18 && v < 9.2e18 {
+		binary.BigEndian.PutUint32(d.view[s:], uint32(int64(v)))
 		return
 	}
 	d.setUint32Slow(o, v, false)
 }
 func (d *TnDataView) setFloat32LE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		binary.LittleEndian.PutUint32(d.view[s:s+4], math.Float32bits(float32(v)))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		binary.LittleEndian.PutUint32(d.view[s:], math.Float32bits(float32(v)))
 		return
 	}
 	d.setFloat32Slow(o, v, true)
 }
 func (d *TnDataView) setFloat32BE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 4 && uint(s) <= uint(len(d.view)-4) && d.gen == tnABGen.Load() {
-		binary.BigEndian.PutUint32(d.view[s:s+4], math.Float32bits(float32(v)))
+	if s := uint(int(o)); !tnABDirty && s < d.lim4 {
+		binary.BigEndian.PutUint32(d.view[s:], math.Float32bits(float32(v)))
 		return
 	}
 	d.setFloat32Slow(o, v, false)
 }
 func (d *TnDataView) setFloat64LE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 8 && uint(s) <= uint(len(d.view)-8) && d.gen == tnABGen.Load() {
-		binary.LittleEndian.PutUint64(d.view[s:s+8], math.Float64bits(v))
+	if s := uint(int(o)); !tnABDirty && s < d.lim8 {
+		binary.LittleEndian.PutUint64(d.view[s:], math.Float64bits(v))
 		return
 	}
 	d.setFloat64Slow(o, v, true)
 }
 func (d *TnDataView) setFloat64BE(o float64, v float64) {
-	if s := int(o); len(d.view) >= 8 && uint(s) <= uint(len(d.view)-8) && d.gen == tnABGen.Load() {
-		binary.BigEndian.PutUint64(d.view[s:s+8], math.Float64bits(v))
+	if s := uint(int(o)); !tnABDirty && s < d.lim8 {
+		binary.BigEndian.PutUint64(d.view[s:], math.Float64bits(v))
 		return
 	}
 	d.setFloat64Slow(o, v, false)
@@ -1413,7 +1464,8 @@ var (
 	tnABMu     sync.Mutex
 	tnABCount  atomic.Int64
 	// bumped on every resize and detach: views recompute their elements
-	tnABGen atomic.Uint64
+	tnABGen   atomic.Uint64
+	tnABDirty bool
 )
 
 func tnABLookup(b []byte) *tnABState {
@@ -1641,6 +1693,7 @@ func tnABSetLength(b []byte, st *tnABState, n int) {
 	}
 	st.length = n
 	tnABGen.Add(1)
+	tnABDirty = true
 }
 
 // arrayBuffer.resize(n)
@@ -1719,6 +1772,7 @@ func TnArrayBufferTransfer(b []byte, toFixed bool, length ...float64) []byte {
 	st.length = 0
 	st.grown = nil
 	tnABGen.Add(1)
+	tnABDirty = true
 	return out
 }`;
 
@@ -1772,6 +1826,21 @@ export function registerTypedArrays(r: NodeRegistry): void {
     setResults(r, key, `from=${goType}; of=${goType}`);
     r.values[`${key}.BYTES_PER_ELEMENT`] = (_c: NodeCall) => `float64(${ELEMENT_SIZES[elem]})`;
     r.valueTypes[`${key}.BYTES_PER_ELEMENT`] = 'float64';
+    r.methods[`${key}#subarray`] = (c: NodeCall) => {
+      use();
+      if (c.args.length === 2) return `${c.recv}.subarray2(${c.args[0]}, ${c.args[1]})`;
+      return `${c.recv}.subarray(${c.args.join(', ')})`;
+    };
+    r.methods[`${key}#fill`] = (c: NodeCall) => {
+      use();
+      if (c.args.length === 3) return `${c.recv}.fill3(${c.args[0]}, ${c.args[1]}, ${c.args[2]})`;
+      return `${c.recv}.fill(${c.args.join(', ')})`;
+    };
+    r.methods[`${key}#set`] = (c: NodeCall) => {
+      use();
+      if (c.args.length === 1 && c.types[0] === goType) return `${c.recv}.setTyped(${c.args[0]})`;
+      return `${c.recv}.set(${c.args.join(', ')})`;
+    };
   }
 
   // BigInt64Array / BigUint64Array

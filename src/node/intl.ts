@@ -643,6 +643,17 @@ type TnIntlNumberFormat struct {
 	sign            string
 	grouping        string
 	compactAuto     bool // compact notation without digit options
+	// Pre-cached fast-path fields for standard finite float64 formatting
+	fastStd    bool
+	fastGrp    string
+	fastDec    string
+	fastPrim   int
+	fastSec    int
+	fastMinGrp int
+	fastPosPre string
+	fastPosSuf string
+	fastNegPre string
+	fastNegSuf string
 }
 
 var tnIntlRoundingModes = map[string]bool{"ceil": true, "floor": true, "expand": true, "trunc": true, "halfExpand": true, "halfCeil": true, "halfFloor": true, "halfTrunc": true, "halfEven": true}
@@ -831,6 +842,64 @@ func TnNewIntlNumberFormat(locales interface{}, options interface{}) *TnIntlNumb
 			} else {
 				f.grouping = "false"
 			}
+		}
+	}
+	// Pre-cache fast-path formatting metadata for standard decimal/currency formatting
+	if f.notation == "standard" && !f.useSD && f.increment == 1 && f.mode == "halfExpand" &&
+		f.trailing == "auto" && f.sign == "auto" && tnIntlDigitsFor(f.loc) == "" &&
+		(f.style == "decimal" || (f.style == "currency" && f.currencyDisplay == "symbol")) {
+		d := f.loc.data
+		f.fastGrp = tnIntlNumSym(d, "grp")
+		f.fastDec = tnIntlNumSym(d, "dec")
+		minusSym := tnIntlNumSym(d, "minus")
+		minGrp, _ := strconv.Atoi(tnIntlNumSym(d, "minGrp"))
+		if minGrp <= 0 {
+			minGrp = 1
+		}
+		if f.grouping == "false" {
+			f.fastMinGrp = 1 << 30
+		} else if f.grouping == "always" {
+			f.fastMinGrp = 1
+		} else if f.grouping == "min2" {
+			f.fastMinGrp = 2
+		} else {
+			f.fastMinGrp = minGrp
+		}
+		sizes := tnIntlGroupSizes(d)
+		f.fastPrim = 3
+		f.fastSec = 3
+		if len(sizes) > 0 && sizes[0] > 0 {
+			f.fastPrim = sizes[0]
+			f.fastSec = sizes[0]
+			if len(sizes) > 1 && sizes[1] > 0 {
+				f.fastSec = sizes[1]
+			}
+		}
+		if f.style == "decimal" {
+			f.fastPosPre, f.fastPosSuf = "", ""
+			f.fastNegPre, f.fastNegSuf = minusSym, ""
+			f.fastStd = true
+		} else if f.style == "currency" {
+			curSym := tnIntlCurrencySymbol(f)
+			posTpl, negTpl := tnIntlCurrencyTemplate(f, "other")
+			expand := func(tpl string, neg bool) (string, string, bool) {
+				idx := strings.IndexByte(tpl, '#')
+				if idx < 0 {
+					return "", "", false
+				}
+				rep := func(s string) string {
+					s = strings.ReplaceAll(s, "¤", curSym)
+					if neg {
+						s = strings.ReplaceAll(s, "-", minusSym)
+					}
+					return s
+				}
+				return rep(tpl[:idx]), rep(tpl[idx+1:]), true
+			}
+			var ok1, ok2 bool
+			f.fastPosPre, f.fastPosSuf, ok1 = expand(posTpl, false)
+			f.fastNegPre, f.fastNegSuf, ok2 = expand(negTpl, true)
+			f.fastStd = ok1 && ok2
 		}
 	}
 	return f
@@ -1600,7 +1669,178 @@ func TnIntlNumberFormatAny(f *TnIntlNumberFormat, x interface{}) []interface{} {
 	return TnIntlNumberFormatParts(f, x)
 }
 
+func tnIntlFormatFloatFast(f *TnIntlNumberFormat, v float64) string {
+	neg := math.Signbit(v)
+	absV := math.Abs(v)
+	// Shortest round-trip decimal digits via AppendFloat('e', -1, 64) on stack
+	var rawBuf [32]byte
+	raw := strconv.AppendFloat(rawBuf[:0], absV, 'e', -1, 64)
+	// Parse mantissa digits & exponent from e.g. "1.2345e+02" or "0e+00"
+	var digs [32]byte
+	nd := 0
+	ePos := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == 'e' {
+			ePos = i + 1
+			break
+		}
+		if c != '.' {
+			digs[nd] = c
+			nd++
+		}
+	}
+	exp := 0
+	expNeg := false
+	if ePos < len(raw) {
+		if raw[ePos] == '-' {
+			expNeg = true
+			ePos++
+		} else if raw[ePos] == '+' {
+			ePos++
+		}
+		for i := ePos; i < len(raw); i++ {
+			exp = exp*10 + int(raw[i]-'0')
+		}
+		if expNeg {
+			exp = -exp
+		}
+	}
+	// If huge exponent, fall back to general path
+	if exp > 20 || exp < -20 {
+		return ""
+	}
+	// Position of last kept digit in digs (where digs[0] is at 10^exp):
+	// We keep digits down to 10^(-maxFD), so keep count = exp + 1 + maxFD.
+	keep := exp + 1 + f.maxFD
+	if keep < 0 {
+		// Rounds to 0
+		nd = 1
+		digs[0] = '0'
+		exp = 0
+	} else if keep < nd {
+		// halfExpand rounding: round up if digs[keep] >= '5'
+		roundUp := digs[keep] >= '5'
+		nd = keep
+		if roundUp {
+			carry := true
+			for i := nd - 1; i >= 0; i-- {
+				if digs[i] < '9' {
+					digs[i]++
+					carry = false
+					break
+				}
+				digs[i] = '0'
+			}
+			if carry {
+				copy(digs[1:nd+1], digs[0:nd])
+				digs[0] = '1'
+				nd++
+				exp++
+			}
+		}
+	}
+	// Build integer and fraction digit slices on stack
+	var intBuf [32]byte
+	var fracBuf [32]byte
+	ni := 0
+	nf := 0
+	if nd == 0 || (nd == 1 && digs[0] == '0') {
+		intBuf[0] = '0'
+		ni = 1
+	} else if exp >= 0 {
+		intLen := exp + 1
+		for i := 0; i < intLen; i++ {
+			if i < nd {
+				intBuf[ni] = digs[i]
+			} else {
+				intBuf[ni] = '0'
+			}
+			ni++
+		}
+		for i := intLen; i < nd && nf < f.maxFD; i++ {
+			fracBuf[nf] = digs[i]
+			nf++
+		}
+	} else {
+		intBuf[0] = '0'
+		ni = 1
+		leadZeros := -exp - 1
+		for i := 0; i < leadZeros && nf < f.maxFD; i++ {
+			fracBuf[nf] = '0'
+			nf++
+		}
+		for i := 0; i < nd && nf < f.maxFD; i++ {
+			fracBuf[nf] = digs[i]
+			nf++
+		}
+	}
+	// Pad/trim fraction digits to [minFD, maxFD]
+	for nf > f.minFD && fracBuf[nf-1] == '0' {
+		nf--
+	}
+	for nf < f.minFD {
+		fracBuf[nf] = '0'
+		nf++
+	}
+	// Pad integer digits to minInt
+	if ni < f.minInt {
+		pad := f.minInt - ni
+		copy(intBuf[pad:pad+ni], intBuf[:ni])
+		for i := 0; i < pad; i++ {
+			intBuf[i] = '0'
+		}
+		ni = f.minInt
+	}
+	var outBuf [128]byte
+	out := outBuf[:0]
+	if neg {
+		out = append(out, f.fastNegPre...)
+	} else {
+		out = append(out, f.fastPosPre...)
+	}
+	// Group integer digits
+	useGroup := f.fastGrp != "" && ni >= f.fastPrim+f.fastMinGrp
+	if !useGroup {
+		out = append(out, intBuf[:ni]...)
+	} else {
+		// First group size before primary group
+		rem := ni - f.fastPrim
+		first := rem % f.fastSec
+		if first == 0 {
+			first = f.fastSec
+		}
+		pos := 0
+		out = append(out, intBuf[pos:pos+first]...)
+		pos += first
+		for pos < ni-f.fastPrim {
+			out = append(out, f.fastGrp...)
+			out = append(out, intBuf[pos:pos+f.fastSec]...)
+			pos += f.fastSec
+		}
+		out = append(out, f.fastGrp...)
+		out = append(out, intBuf[pos:ni]...)
+	}
+	if nf > 0 {
+		out = append(out, f.fastDec...)
+		out = append(out, fracBuf[:nf]...)
+	}
+	if neg {
+		out = append(out, f.fastNegSuf...)
+	} else {
+		out = append(out, f.fastPosSuf...)
+	}
+	return string(out)
+}
+
 func TnIntlNumberFormatAnyStr(f *TnIntlNumberFormat, x interface{}) string {
+	if f.fastStd {
+		if fv, ok := x.(float64); ok && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+			if s := tnIntlFormatFloatFast(f, fv); s != "" {
+				return s
+			}
+		}
+	}
 	var b strings.Builder
 	for _, p := range TnIntlNumberFormatAny(f, x) {
 		b.WriteString(TnJSString(tnIntlGet(p, "value")))
@@ -2608,6 +2848,60 @@ func tnIntlDatePartType(kind byte) string {
 }
 
 func TnIntlDateFormat(f *TnIntlDateTimeFormat, t time.Time) string {
+	if t.IsZero() {
+		panic(TnNodeError("RangeError", "", "Invalid time value"))
+	}
+	if f.frac == 0 && tnIntlDigitsFor(f.loc) == "" {
+		lt := t.In(f.zone)
+		y, mo, d := lt.Date()
+		mInt := int(mo)
+		var buf [64]byte
+		out := buf[:0]
+		fastOK := true
+		for _, p := range f.pattern {
+			switch p.kind {
+			case 'l':
+				out = append(out, p.text...)
+			case 'y':
+				if p.width == '2' {
+					yy := y % 100
+					if yy < 0 {
+						yy = -yy
+					}
+					if y < 0 {
+						out = append(out, '-')
+					}
+					out = append(out, byte('0'+yy/10), byte('0'+yy%10))
+				} else {
+					out = strconv.AppendInt(out, int64(y), 10)
+				}
+			case 'M':
+				if p.width == '2' {
+					out = append(out, byte('0'+mInt/10), byte('0'+mInt%10))
+				} else if p.width == 'n' {
+					out = strconv.AppendInt(out, int64(mInt), 10)
+				} else {
+					fastOK = false
+				}
+			case 'd':
+				if p.width == '2' {
+					out = append(out, byte('0'+d/10), byte('0'+d%10))
+				} else if p.width == 'n' {
+					out = strconv.AppendInt(out, int64(d), 10)
+				} else {
+					fastOK = false
+				}
+			default:
+				fastOK = false
+			}
+			if !fastOK {
+				break
+			}
+		}
+		if fastOK {
+			return string(out)
+		}
+	}
 	var b strings.Builder
 	for _, p := range TnIntlDateFormatParts(f, t) {
 		b.WriteString(TnJSString(tnIntlGet(p, "value")))
@@ -2868,6 +3162,8 @@ type TnIntlCollator struct {
 	caseFirst   string
 	numeric     bool
 	ignorePunct bool
+	asciiBase   bool
+	asciiRank   [128]uint8
 }
 
 func TnNewIntlCollator(locales interface{}, options interface{}) *TnIntlCollator {
@@ -2926,6 +3222,25 @@ func TnNewIntlCollator(locales interface{}, options interface{}) *TnIntlCollator
 	if c.caseFirst == "upper" && (c.sensitivity == "case" || c.sensitivity == "variant") {
 		c.caseless = xcollate.New(c.loc.tag, append(opts, xcollate.IgnoreCase)...)
 	}
+	// Precompute printable-ASCII primary rank table for sensitivity:"base" collators
+	if c.sensitivity == "base" && !c.numeric && !c.ignorePunct && c.base == nil && c.caseless == nil {
+		var chars [95]byte
+		for i := range chars {
+			chars[i] = byte(0x20 + i)
+		}
+		sort.SliceStable(chars[:], func(i, j int) bool {
+			return c.col.CompareString(string(chars[i:i+1]), string(chars[j:j+1])) < 0
+		})
+		var rank uint8 = 1
+		c.asciiRank[chars[0]] = rank
+		for i := 1; i < len(chars); i++ {
+			if c.col.CompareString(string(chars[i-1:i]), string(chars[i:i+1])) != 0 {
+				rank++
+			}
+			c.asciiRank[chars[i]] = rank
+		}
+		c.asciiBase = true
+	}
 	return c
 }
 
@@ -2941,6 +3256,48 @@ func tnIntlStripPunct(s string) string {
 }
 
 func TnIntlCollatorCompare(c *TnIntlCollator, a string, b string) float64 {
+	if a == b {
+		return 0
+	}
+	if c.asciiBase {
+		n := len(a)
+		if len(b) < n {
+			n = len(b)
+		}
+		fast := true
+		for i := 0; i < n; i++ {
+			ca, cb := a[i], b[i]
+			if ca < 0x20 || ca >= 0x7F || cb < 0x20 || cb >= 0x7F {
+				fast = false
+				break
+			}
+			ra, rb := c.asciiRank[ca], c.asciiRank[cb]
+			if ra != rb {
+				if ra < rb {
+					return -1
+				}
+				return 1
+			}
+		}
+		if fast {
+			if len(a) == len(b) {
+				return 0
+			}
+			// Check next byte of longer string is printable ASCII (no combining marks)
+			var tail byte
+			if len(a) > n {
+				tail = a[n]
+			} else {
+				tail = b[n]
+			}
+			if tail >= 0x20 && tail < 0x7F {
+				if len(a) < len(b) {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
 	if c.ignorePunct {
 		a, b = tnIntlStripPunct(a), tnIntlStripPunct(b)
 	}
@@ -4533,6 +4890,9 @@ export function registerIntl(r: NodeRegistry): void {
   };
   r.methods['Intl.DateTimeFormat#format'] = (c: NodeCall) => {
     use('intlDate');
+    if (c.args.length === 1 && c.types[0] === 'time.Time') {
+      return `TnIntlDateFormat(${c.recv}, ${c.args[0]})`;
+    }
     return `TnIntlDateFormat(${c.recv}, TnNewDate(${c.args[0] ?? 'nil'}))`;
   };
   r.methods['Intl.DateTimeFormat#formatToParts'] = (c: NodeCall) => {

@@ -22,6 +22,7 @@ const (
 	tnRxBackref           // the text of group slots x, x+1
 	tnRxBackrefFold       // the same, ignoring case
 	tnRxLook              // a lookaround: its body follows, the rest of the pattern is at y
+	tnRxLookBehindLit     // an ASCII literal lookbehind: s[pos-len(lit):pos] == lit
 	tnRxLookEnd           // the end of a lookaround's body
 	tnRxPeek              // a lookahead of one rune (set)
 	tnRxRepGreedy         // a greedy repeat of one rune (set, min, max)
@@ -70,6 +71,9 @@ type tnRxProg struct {
 	nslots       int // capture slots, then loop registers
 	first        *[256]bool // the bytes a match can start with (nil: it can be empty)
 	prefix       string     // the text every match starts with
+	pureLit      bool       // entire pattern is just p.prefix with no capture groups
+	simpleASCII  bool       // entire pattern is first[b] followed by 0+ tailASCII[b] (ncaps == 2)
+	tailASCII    *[128]bool // ASCII continuation set for simpleASCII
 	behindPrefix string     // literal ASCII text required immediately before a match ((?<=lit))
 	wordStart    bool       // match starts with \b before a word byte
 	anchored     bool       // it can only match at the input's start
@@ -137,7 +141,12 @@ func (p *tnRxProg) miss(s string, start int, sticky bool) bool {
 // The next place at or after pos a match can start (-1: none)
 func (p *tnRxProg) candidate(s string, pos int) int {
 	if p.prefix != "" {
-		i := strings.Index(s[pos:], p.prefix)
+		var i int
+		if len(p.prefix) == 1 {
+			i = strings.IndexByte(s[pos:], p.prefix[0])
+		} else {
+			i = strings.Index(s[pos:], p.prefix)
+		}
 		if i < 0 {
 			return -1
 		}
@@ -149,7 +158,12 @@ func (p *tnRxProg) candidate(s string, pos int) int {
 		if from < 0 {
 			from = 0
 		}
-		i := strings.Index(s[from:], p.behindPrefix)
+		var i int
+		if blen == 1 {
+			i = strings.IndexByte(s[from:], p.behindPrefix[0])
+		} else {
+			i = strings.Index(s[from:], p.behindPrefix)
+		}
 		if i < 0 {
 			return -1
 		}
@@ -176,16 +190,27 @@ func (p *tnRxProg) candidate(s string, pos int) int {
 }
 
 // The leftmost match at or after start (only at start when sticky), or -1;
-// its captures are in m.caps, its end in m.end
+// its captures are in m.caps, its end in m.end. When prePos >= 0, the caller
+// already ran candidate(s, start) and found prePos.
 func (p *tnRxProg) search(m *tnRxMatcher, start int, sticky bool) int {
+	return p.searchFrom(m, start, sticky, -1)
+}
+
+func (p *tnRxProg) searchFrom(m *tnRxMatcher, start int, sticky bool, prePos int) int {
 	s := m.s
 	scan := !sticky && !p.anchored
-	for pos := start; ; {
-		if scan {
+	pos := start
+	firstIter := true
+	if prePos >= 0 {
+		pos = prePos
+	}
+	for {
+		if scan && (!firstIter || prePos < 0) {
 			if pos = p.candidate(s, pos); pos < 0 {
 				return -1
 			}
 		}
+		firstIter = false
 		caps := m.caps[:p.ncaps]
 		for i := range caps {
 			caps[i] = -1
@@ -197,7 +222,11 @@ func (p *tnRxProg) search(m *tnRxMatcher, start int, sticky bool) int {
 		if !scan || m.over || pos >= len(s) {
 			return -1
 		}
-		if s[pos] < utf8.RuneSelf {
+		if p.wordStart {
+			for pos < len(s) && tnRxWord[s[pos]] {
+				pos++
+			}
+		} else if s[pos] < utf8.RuneSelf {
 			pos++
 		} else {
 			_, w := utf8.DecodeRuneInString(s[pos:])
@@ -380,6 +409,13 @@ vm:
 				pc++
 				continue
 			}
+		case tnRxLookBehindLit:
+			n := len(in.lit)
+			hit := pos >= n && s[pos-n:pos] == in.lit
+			if hit != in.neg {
+				pc++
+				continue
+			}
 		case tnRxLook:
 			// (a lookahead whose body can't start at the next byte)
 			if in.first != nil && pos < len(s) && !in.first[s[pos]] {
@@ -494,20 +530,32 @@ vm:
 				}
 				break
 			}
-			for pos < len(s) && (in.max < 0 || count < int(in.max)) {
-				if c := s[pos]; c < utf8.RuneSelf {
-					if !set.ascii[c] {
+			if !set.high && in.max < 0 {
+				start := pos
+				for pos < len(s) {
+					c := s[pos]
+					if c >= utf8.RuneSelf || !set.ascii[c] {
 						break
 					}
 					pos++
-				} else {
-					r, w := utf8.DecodeRuneInString(s[pos:])
-					if !set.match(r) {
-						break
-					}
-					pos += w
 				}
-				count++
+				count = pos - start
+			} else {
+				for pos < len(s) && (in.max < 0 || count < int(in.max)) {
+					if c := s[pos]; c < utf8.RuneSelf {
+						if !set.ascii[c] {
+							break
+						}
+						pos++
+					} else {
+						r, w := utf8.DecodeRuneInString(s[pos:])
+						if !set.match(r) {
+							break
+						}
+						pos += w
+					}
+					count++
+				}
 			}
 			if count >= int(in.min) {
 				if extra := count - int(in.min); extra > 0 && !in.possessive {
@@ -644,6 +692,18 @@ vm:
 				inst := &prog[f.pc]
 				next, p, n := inst.next, f.pos, f.n
 				found := false
+				if next >= 0 && n < 0 && p < len(s) && inst.set.high && !inst.set.ascii['\\n'] && !inst.set.ascii['\\r'] {
+					// Fast path for .*? before an ASCII byte: jump with IndexByte
+					if c := s[p]; c < utf8.RuneSelf && inst.set.ascii[c] {
+						if j := strings.IndexByte(s[p+1:], byte(next)); j >= 0 {
+							span := s[p : p+1+j]
+							if tnStrIsASCII(span) && strings.IndexByte(span, '\\n') < 0 && strings.IndexByte(span, '\\r') < 0 {
+								p = p + 1 + j
+								found = true
+							}
+						}
+					}
+				}
 				for !found && n != 0 && p < len(s) {
 					if c := s[p]; c < utf8.RuneSelf {
 						if !inst.set.ascii[c] {
@@ -754,6 +814,23 @@ func tnRxCompile(source string, flags string) *tnRxProg {
 			if allWord {
 				p.wordStart = true
 			}
+		}
+	}
+	if p.prefix != "" && p.ncaps == 2 && len(p.insts) == 2 && p.insts[1].op == tnRxEnd {
+		if (p.insts[0].op == tnRxLit && p.insts[0].lit == p.prefix) || (p.insts[0].op == tnRxChar && len(p.prefix) == 1 && p.insts[0].c == p.prefix[0]) {
+			p.pureLit = true
+		}
+	}
+	// Simple ASCII token pattern: [firstSet][tailSet]* or [firstSet]+ (e.g. /[A-Za-z_]\w*/, /\w+/, /\d+/)
+	if !p.pureLit && p.ncaps == 2 && p.first != nil && !p.anchored && !p.wordStart {
+		if len(p.insts) == 3 && p.insts[0].op == tnRxSet && !p.insts[0].set.high &&
+			p.insts[1].op == tnRxRepGreedy && p.insts[1].min == 0 && p.insts[1].max < 0 && !p.insts[1].set.high &&
+			p.insts[2].op == tnRxEnd {
+			p.simpleASCII = true
+			p.tailASCII = &p.insts[1].set.ascii
+		} else if len(p.insts) == 2 && p.insts[0].op == tnRxRepGreedy && p.insts[0].min == 1 && p.insts[0].max < 0 && !p.insts[0].set.high && p.insts[1].op == tnRxEnd {
+			p.simpleASCII = true
+			p.tailASCII = &p.insts[0].set.ascii
 		}
 	}
 	if !tnBtNeedsBacktracking(bt.root) {
@@ -1130,6 +1207,12 @@ func (c *tnRxCompiler) look(n *tnBtNode) {
 	if !n.behind && n.child.op == "cat" && len(n.child.seq) == 1 && tnBtIsSingle(n.child.seq[0]) {
 		c.emit(tnRxInst{op: tnRxPeek, set: c.setOf(n.child.seq[0]), neg: n.negative})
 		return
+	}
+	if n.behind && !c.icase {
+		if lit := tnRxAsciiLiteral(n.child); lit != "" {
+			c.emit(tnRxInst{op: tnRxLookBehindLit, lit: lit, neg: n.negative})
+			return
+		}
 	}
 	at := c.emit(tnRxInst{op: tnRxLook, neg: n.negative, behind: n.behind, max: int32(n.max)})
 	if !n.behind {
