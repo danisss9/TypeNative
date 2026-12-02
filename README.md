@@ -133,19 +133,24 @@ Scaffolded `tsconfig.json` targets the TypeNative type surface:
 
 | Flag                 | Mode           | Description                                                                                                                                                                   |
 | -------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--source <file>`    | build / script | TypeScript entry file. Relative imports (`./util`) and npm packages are resolved from its directory.                                                                          |
-| `--output <path>`    | build          | Where to copy the compiled binary. If omitted with `--script`, the temp binary in `dist/` is executed and kept there.                                                         |
-| `--script`           | run            | Build to `dist/native(.exe)` and execute immediately with inherited stdio. Combine with `--source`, or omit `--source` to type code into the prompt.                          |
-| `--new`              | scaffold       | Create a new project directory (`main.ts`, `package.json`, `tsconfig.json`, `README.md`, `.gitignore`), check Node.js and Go versions, and run `npm install`.                  |
-| `--skip-checks`      | scaffold/build | Skip the Node.js and Go version checks.                                                                                                                                       |
-| `--skip-install`     | scaffold       | Skip running `npm install` after creating a new project (`--new`).                                                                                                            |
-| `--no-typecheck`     | build / script | Skip the type-check that runs before transpiling.                                                                                                                             |
-| `--target <os/arch>` | build          | Cross-compile for another platform (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, … `go tool dist list` shows every pair). `--script` only runs host builds. |
-| `--release`          | build / script | Smaller binary: strips symbols and file paths (`-trimpath -ldflags="-s -w"`).                                                                                                 |
-| `--gui`              | build / script | A windowed app: no console window on Windows (`-ldflags=-H=windowsgui`). Ignored for other targets.                                                                           |
-| `--emit-go <dir>`    | build          | Write the generated Go (`code.go`, `go.mod`, vendored modules) to `<dir>` instead of building; `go build -C <dir>` builds it.                                                 |
-| `-h`, `--help`       |                | Print the options.                                                                                                                                                            |
-| `-v`, `--version`    |                | Print the TypeNative version.                                                                                                                                                 |
+| `--source <file>`      | build / script | TypeScript entry file. Relative imports (`./util`) and npm packages are resolved from its directory.                                                                                    |
+| `--output <path>`      | build          | Where to copy the compiled binary (or `.apk` for Android WebView apps). If omitted with `--script`, the temp binary in `dist/` is executed and kept there.                              |
+| `--script`             | run            | Build to `dist/native(.exe)` and execute immediately with inherited stdio. Combine with `--source`, or omit `--source` to type code into the prompt.                                    |
+| `--new`                | scaffold       | Create a new project directory (`main.ts`, `package.json`, `tsconfig.json`, `README.md`, `.gitignore`), check Node.js and Go versions, and run `npm install`.                           |
+| `--skip-checks`        | scaffold/build | Skip the Node.js and Go version checks.                                                                                                                                                 |
+| `--skip-install`       | scaffold       | Skip running `npm install` after creating a new project (`--new`).                                                                                                                      |
+| `--no-typecheck`       | build / script | Skip the type-check that runs before transpiling.                                                                                                                                       |
+| `--target <os/arch>`   | build          | Cross-compile for another platform (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`, … `go tool dist list` shows every pair). `--script` only runs host builds. |
+| `--release`            | build / script | Smaller binary: strips symbols and file paths (`-trimpath -ldflags="-s -w"`).                                                                                                           |
+| `--gui`                | build / script | A windowed app: no console window on Windows (`-ldflags=-H=windowsgui`). Ignored for other targets.                                                                                     |
+| `--emit-go <dir>`      | build          | Write the generated Go (`code.go`, `go.mod`, vendored modules) to `<dir>` instead of building; `go build -C <dir>` builds it.                                                           |
+| `--emit-android <dir>` | build          | Generate an Android Studio / Gradle WebView project with compiled `jniLibs/<abi>/libtnapp.so` binaries (requires only Go, no Android SDK or NDK).                                       |
+| `--android-id <pkg>`   | build          | Reverse-DNS Android application ID (e.g. `com.example.myapp`).                                                                                                                          |
+| `--android-name <name>` | build         | Android display name shown in the launcher.                                                                                                                                             |
+| `--android-icon <png>` | build          | Path to a PNG launcher icon for Android builds.                                                                                                                                         |
+| `--android-config <f>` | build          | Path to an `android.json` file configuring `appId`, `appName`, `abis`, `permissions`, `minSdk`/`targetSdk`, and release `signing`.                                                      |
+| `-h`, `--help`         |                | Print the options.                                                                                                                                                                      |
+| `-v`, `--version`      |                | Print the TypeNative version.                                                                                                                                                           |
 
 The entry file can also be the last argument (`typenative main.ts --script`), and every option accepts `--flag=value`. Unknown options are an error (exit code `2`). Before building, the CLI checks that Go 1.26 or newer is on the `PATH`.
 
@@ -287,6 +292,18 @@ Windows the window embeds the system WebView2. On macOS and Linux, and on
 Windows without the WebView2 runtime, it's Chrome, Edge or Chromium in app mode.
 [conformance.md](conformance.md#native-app-windows-webviewjswebview) lists the
 supported API, and [desktop-notes](examples/desktop-notes/) is a complete app.
+
+The exact same `@webviewjs/webview` source also compiles into an **Android WebView app** (pure Go, zero CGO, no Android NDK required):
+
+```sh
+# Emit a ready-to-open Android Studio / Gradle project (requires only Go)
+npx typenative --source app.ts --emit-android ./android-app --android-id com.example.hello --android-name "Hello"
+
+# Or build a signed APK directly (requires JDK + Android SDK / ANDROID_HOME)
+npx typenative --source app.ts --output hello.apk --android-id com.example.hello --android-name "Hello" --release
+```
+
+Multi-ABI packaging (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), permissions, custom icons, and release keystore signing can be configured via `--android-config android.json`. See [docs/android-webview.md](docs/android-webview.md) and [examples/android-hello/](examples/android-hello/) for full details.
 
 Complete, runnable projects, including Node-vs-TypeNative benchmarks for
 each, live in [examples/](examples/). The flagships are
