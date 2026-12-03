@@ -1,3 +1,4 @@
+// conformance-skip: android, ios (building the wasm fixture requires the Go toolchain on the target device)
 // node:wasi: a Go program built for GOOS=wasip1 runs with args, env, a preopened directory and stdout on a file; start() returns proc_exit's code
 import { WASI } from 'node:wasi';
 import { spawnSync } from 'node:child_process';

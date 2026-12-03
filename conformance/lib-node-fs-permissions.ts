@@ -22,11 +22,14 @@ assert(Math.abs(fs.statSync(file).mtime.getTime() - when.getTime()) < 2000, 'uti
 fs.utimesSync(file, when, new Date(when.getTime() + 60000));
 assert(Math.abs(fs.statSync(file).mtime.getTime() - when.getTime() - 60000) < 2000, 'utimesSync sets atime and mtime separately');
 
-const hard = path.join(dir, 'hard.txt');
-fs.linkSync(file, hard);
-assert(fs.readFileSync(hard, 'utf8') === 'hello', 'linkSync creates a second name');
-fs.writeFileSync(file, 'changed');
-assert(fs.readFileSync(hard, 'utf8') === 'changed', 'a hard link shares the file');
-assert(!fs.lstatSync(hard).isSymbolicLink(), 'a hard link is not a symlink');
+// Android's SELinux policy denies link(2) (EACCES), so hard links are skipped there
+if (process.platform !== 'android') {
+  const hard = path.join(dir, 'hard.txt');
+  fs.linkSync(file, hard);
+  assert(fs.readFileSync(hard, 'utf8') === 'hello', 'linkSync creates a second name');
+  fs.writeFileSync(file, 'changed');
+  assert(fs.readFileSync(hard, 'utf8') === 'changed', 'a hard link shares the file');
+  assert(!fs.lstatSync(hard).isSymbolicLink(), 'a hard link is not a symlink');
+}
 
 fs.rmSync(dir, { recursive: true, force: true });

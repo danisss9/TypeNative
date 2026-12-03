@@ -223,6 +223,19 @@ func TnOsFreemem() float64 {
 }
 
 // Seconds since boot
+// uname(1) wraps the uname syscall, which Android's SELinux policy allows even
+// where /proc/sys/kernel and sysctl are unreadable
+func tnUname(flag string) string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	out, err := exec.Command("uname", flag).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func TnOsUptime() float64 {
 	if n, ok := tnPlatformUptime(); ok {
 		return n
@@ -273,9 +286,14 @@ func TnOsLoadavg() []float64 {
 
 func TnOsRelease() string {
 	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
-		return strings.TrimSpace(string(data))
+		if s := strings.TrimSpace(string(data)); s != "" {
+			return s
+		}
 	}
 	if s := tnSysctl("kern.osrelease"); s != "" {
+		return s
+	}
+	if s := tnUname("-r"); s != "" {
 		return s
 	}
 	if runtime.GOOS == "windows" {
@@ -291,10 +309,15 @@ func TnOsRelease() string {
 
 func TnOsVersion() string {
 	if data, err := os.ReadFile("/proc/sys/kernel/version"); err == nil {
-		return strings.TrimSpace(string(data))
+		if s := strings.TrimSpace(string(data)); s != "" {
+			return s
+		}
 	}
 	if s := tnSysctl("kern.version"); s != "" {
 		return strings.SplitN(s, "\\n", 2)[0]
+	}
+	if s := tnUname("-v"); s != "" {
+		return s
 	}
 	return TnOsRelease()
 }`;
