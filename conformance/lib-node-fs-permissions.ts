@@ -22,8 +22,11 @@ assert(Math.abs(fs.statSync(file).mtime.getTime() - when.getTime()) < 2000, 'uti
 fs.utimesSync(file, when, new Date(when.getTime() + 60000));
 assert(Math.abs(fs.statSync(file).mtime.getTime() - when.getTime() - 60000) < 2000, 'utimesSync sets atime and mtime separately');
 
-// Android's SELinux policy denies link(2) (EACCES), so hard links are skipped there
-if (process.platform !== 'android') {
+// Android's SELinux policy denies link(2) (EACCES), so hard links are skipped
+// there (a CLI binary on Android reports process.platform 'linux', so the
+// device is recognized by its /system/build.prop)
+const android = process.platform === 'android' || fs.existsSync('/system/build.prop');
+if (!android) {
   const hard = path.join(dir, 'hard.txt');
   fs.linkSync(file, hard);
   assert(fs.readFileSync(hard, 'utf8') === 'hello', 'linkSync creates a second name');
