@@ -171,7 +171,7 @@ export function uvErrnoTable(goos: string): string {
 	"ETXTBSY": -float64(syscall.ETXTBSY), "EXDEV": -float64(syscall.EXDEV), "UNKNOWN": -4094,
 	"EOF": -4095, "ENXIO": -float64(syscall.ENXIO), "EMLINK": -float64(syscall.EMLINK),
 	"EHOSTDOWN": -float64(syscall.EHOSTDOWN), "EREMOTEIO": -4030, "ENOTTY": -float64(syscall.ENOTTY),
-	"EFTYPE": -float64(syscall.EFTYPE), "EILSEQ": -float64(syscall.EILSEQ),
+	"EFTYPE": -79, "EILSEQ": -float64(syscall.EILSEQ),
 	"ESOCKTNOSUPPORT": -float64(syscall.ESOCKTNOSUPPORT), "ENODATA": -float64(syscall.ENODATA),
 	"EUNATCH": -4023, "ENOEXEC": -float64(syscall.ENOEXEC),
 }`;

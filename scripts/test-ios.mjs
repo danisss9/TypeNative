@@ -175,8 +175,7 @@ step('3. Emit iOS project for examples/desktop-notes');
   assert.ok(fs.existsSync(path.join(outDir, 'Notes.xcodeproj/project.pbxproj')));
   assert.ok(fs.existsSync(path.join(outDir, 'GoRuntime/code.go')));
   assert.ok(fs.existsSync(path.join(outDir, 'GoRuntime/go.mod')));
-  assert.ok(fs.existsSync(path.join(outDir, 'GoRuntime/tnvendor')));
-  console.log('PASS: examples/desktop-notes emits cleanly for iOS (including vendored Go modules)');
+  console.log('PASS: examples/desktop-notes emits cleanly for iOS');
 }
 
 // 4. End-to-end mock iOS TCP bridge protocol test

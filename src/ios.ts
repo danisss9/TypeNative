@@ -1642,7 +1642,9 @@ export function emitIosProject(
     }
   }
   const tnvendorSrc = path.join(goSourceDir, 'tnvendor');
-  if (fs.existsSync(tnvendorSrc)) {
+  const goModPath = path.join(goSourceDir, 'go.mod');
+  const needsVendor = fs.existsSync(goModPath) && fs.readFileSync(goModPath, 'utf-8').includes('./tnvendor/');
+  if (needsVendor && fs.existsSync(tnvendorSrc)) {
     copyDirRecursive(tnvendorSrc, path.join(goRuntimeDir, 'tnvendor'));
   }
   const embedManifest = path.join(goSourceDir, '.tnembed');
