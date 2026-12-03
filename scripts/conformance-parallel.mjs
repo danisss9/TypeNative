@@ -331,10 +331,11 @@ for (const pattern of ['sqlite', 'intl', 'example-react-compiler', 'example-tsc'
     jobs.splice(jobs.indexOf(j), 1);
     jobs.splice(idx, 0, j);
     soloRan.add(j.name);
-    // A probe here compiles the whole vendored package from a cold cache
-    // (with cgo for a simulator, minutes on a small runner), so it gets the
-    // build budget an example gets; it isn't retried below
-    if (!j.name.startsWith('example-')) j.budget = 600000;
+    // A probe here compiles the whole vendored package from a cold cache, and
+    // tsc is the largest example (~200s on a macOS runner, about three times
+    // that with cgo for the iOS Simulator), so every warm-up build gets 20
+    // minutes; none of them is retried below
+    j.budget = 1200000;
     await runCounted(j);
     idx++;
   }

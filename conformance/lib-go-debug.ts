@@ -204,7 +204,9 @@ if (runtime.GOOS === 'windows') {
   own.Close();
 } else if (runtime.GOOS === 'darwin' || runtime.GOOS === 'ios') {
   const own = macho.Open(exe);
-  data = own.DWARF();
+  // The Go linker merges DWARF into the binary (dsymutil) only for macOS
+  // targets, so an iOS executable has none; its pclntab is still there
+  if (runtime.GOOS === 'darwin') data = own.DWARF();
   pclntab = own.Section('__gopclntab').Data();
   textStart = own.Section('__text').Addr;
   own.Close();
@@ -216,30 +218,32 @@ if (runtime.GOOS === 'windows') {
   own.Close();
 }
 
-const reader = data!.Reader();
-let mainUnit: dwarf.Entry | null = null;
-for (let entry = reader.Next(); entry !== null; entry = reader.Next()) {
-  if (entry.Tag === dwarf.TagCompileUnit) {
-    if ((entry.Val(dwarf.AttrName) as string) === 'main') mainUnit = entry;
-    reader.SkipChildren();
+if (data !== null) {
+  const reader = data!.Reader();
+  let mainUnit: dwarf.Entry | null = null;
+  for (let entry = reader.Next(); entry !== null; entry = reader.Next()) {
+    if (entry.Tag === dwarf.TagCompileUnit) {
+      if ((entry.Val(dwarf.AttrName) as string) === 'main') mainUnit = entry;
+      reader.SkipChildren();
+    }
   }
-}
-assert(mainUnit !== null, 'dwarf finds the main compile unit');
-const lines = data!.LineReader(mainUnit);
-const lineEntry = new dwarf.LineEntry();
-let fromProbe = false;
-let atEnd = false;
-for (;;) {
-  try {
-    lines.Next(lineEntry);
-  } catch (e) {
-    assert((e as Error).message === io.EOF.Error(), 'dwarf line reader ends with EOF');
-    atEnd = true;
+  assert(mainUnit !== null, 'dwarf finds the main compile unit');
+  const lines = data!.LineReader(mainUnit);
+  const lineEntry = new dwarf.LineEntry();
+  let fromProbe = false;
+  let atEnd = false;
+  for (;;) {
+    try {
+      lines.Next(lineEntry);
+    } catch (e) {
+      assert((e as Error).message === io.EOF.Error(), 'dwarf line reader ends with EOF');
+      atEnd = true;
+    }
+    if (atEnd) break;
+    if (strings.HasSuffix(lineEntry.File.Name, 'lib-go-debug.ts')) fromProbe = true;
   }
-  if (atEnd) break;
-  if (strings.HasSuffix(lineEntry.File.Name, 'lib-go-debug.ts')) fromProbe = true;
+  assert(fromProbe, 'dwarf line table maps to the .ts source');
 }
-assert(fromProbe, 'dwarf line table maps to the .ts source');
 
 // debug/gosym: symbol-name helpers and the pclntab lookup
 const sym = new gosym.Sym({ Name: 'main.(*Server).Close' });
