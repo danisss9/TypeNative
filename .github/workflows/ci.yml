@@ -22,8 +22,11 @@ jobs:
             os: ubuntu-latest
           - target: ios
             os: macos-latest
+            # every probe is linked with cgo for the simulator and launched via
+            # simctl spawn, and the simulator boot alone takes minutes: ~60 min
+            timeout: 90
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.timeout || 45 }}
     steps:
       - uses: actions/checkout@v7
 
