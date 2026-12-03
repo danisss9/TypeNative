@@ -2011,6 +2011,70 @@ function findLocalConst(name: AstNode): AstNode | undefined {
 // the declaration and such a use (it runs at most once per object)
 const unsharedSources = new WeakMap<AstNode, boolean>();
 
+const readOnlyParamsCache = new WeakMap<AstNode, Map<number, boolean>>();
+
+// Whether expr is passed as an argument to a declared function whose matching
+// parameter only ever reads fields (never mutates, compares, stores, or passes
+// the object). Such a parameter cannot observe object identity or mutate the
+// source, so a struct-to-struct conversion can emit a direct struct literal.
+function isReadOnlyStructCallArg(expr: AstNode): boolean {
+  let arg = expr;
+  while (arg.parent && arg.parent.kind === 'ParenthesizedExpression') arg = arg.parent;
+  const call = arg.parent;
+  if (!call || !isCallExpression(call) || call.questionDotToken || !isIdentifier(call.expression)) return false;
+  const argIdx = (call.arguments ?? []).indexOf(arg);
+  if (argIdx < 0) return false;
+  const callee = call.expression.text;
+  const fn = declaredFunctions.get(callee);
+  if (!fn || !isFunctionDeclaration(fn) || !fn.body) return false;
+  if (findLocalConst(call.expression)) return false;
+  for (let f = getEnclosingFunction(call); f; f = getEnclosingFunction(f)) {
+    if ((f.parameters ?? []).some((p: AstNode) => isIdentifier(p.name) && p.name.text === callee)) return false;
+  }
+  let cache = readOnlyParamsCache.get(fn);
+  if (!cache) {
+    cache = new Map<number, boolean>();
+    readOnlyParamsCache.set(fn, cache);
+  }
+  const cached = cache.get(argIdx);
+  if (cached !== undefined) return cached;
+  const param = (fn.parameters ?? [])[argIdx];
+  if (!param) {
+    cache.set(argIdx, false);
+    return false;
+  }
+  if (param.name?.kind === 'ObjectBindingPattern') {
+    cache.set(argIdx, true);
+    return true;
+  }
+  if (!isIdentifier(param.name)) {
+    cache.set(argIdx, false);
+    return false;
+  }
+  const name = param.name.text;
+  let ok = true;
+  const walk = (node: AstNode): void => {
+    if (!ok || !node) return;
+    if (isIdentifier(node) && node.text === name && node !== param.name) {
+      const parent = node.parent;
+      if (parent?.name === node && parent.kind !== 'ShorthandPropertyAssignment') return;
+      if (isPropertyAccessExpression(parent) && parent.expression === node) {
+        if (isAssignmentTarget(parent) || (isCallExpression(parent.parent) && parent.parent.expression === parent)) ok = false;
+        return;
+      }
+      if (isVariableDeclaration(parent) && parent.initializer === node && parent.name?.kind === 'ObjectBindingPattern') {
+        return;
+      }
+      ok = false;
+      return;
+    }
+    for (const child of childNodes(node)) walk(child);
+  };
+  walk(fn.body);
+  cache.set(argIdx, ok);
+  return ok;
+}
+
 function unsharedConversionSource(expr: AstNode): boolean {
   const id = unwrapParentheses(expr);
   if (!isIdentifier(id)) return false;
@@ -7728,6 +7792,15 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       if (rhsType === 'float64') {
         return `TnSetFloatIC(${visit(node.left.expression)}, "${node.left.name.text}", ${toGoValueOfType(node.right, 'float64')}, &${allocPropIC()})`;
       }
+      const rhsSrc = unwrapParentheses(node.right);
+      if (isArrayLiteralExpression(rhsSrc) && (rhsSrc.elements?.length ?? 0) === 0) {
+        return `TnSetICEmptySlice(${visit(node.left.expression)}, "${node.left.name.text}", &${allocPropIC()})`;
+      }
+      if (rhsType && rhsType.startsWith('[]') && rhsType !== '[]byte' && rhsType !== '[]interface{}') {
+        if (!isReferenceArrayTarget(rhsSrc)) {
+          return `TnSetICSlice(${visit(node.left.expression)}, "${node.left.name.text}", ${visit(node.right)}, &${allocPropIC()})`;
+        }
+      }
       return `TnSetIC(${visit(node.left.expression)}, "${node.left.name.text}", ${toGoValueOfType(node.right, 'interface{}')}, &${allocPropIC()})`;
     }
     // record.key = v on a Record (an ordered map): a key write
@@ -10487,10 +10560,10 @@ function staticStructConversion(expr: AstNode, goType: string, code: string): st
     if (from === undefined) return undefined;
     parts.push(`${name}: ${from === fieldType ? `__s.${name}` : convertBetweenGoTypes(`__s.${name}`, from, fieldType)}`);
   }
-  if (parts.length === 0 || !unsharedConversionSource(expr)) return undefined;
+  if (parts.length === 0 || (!unsharedConversionSource(expr) && !isReadOnlyStructCallArg(expr))) return undefined;
   // (the key order is the source's own, when it has one)
   if (sourceByName.has('__keys') && targetFields.some(([name]) => name === '__keys')) parts.push('__keys: __s.__keys');
-  return `func() ${goType} { __s := ${code}; _ = __s; return &${target}{${parts.join(', ')}} }()`;
+  return `func() ${goType} { __s := ${code}; if __s == nil { return nil }; _ = __s; return &${target}{${parts.join(', ')}} }()`;
 }
 
 function toGoValueOfType(expr: AstNode, goType: string | undefined): string {
@@ -37450,6 +37523,89 @@ func tnSetFloatICSlow(obj interface{}, key string, val float64, ic *tnPIC) {
 	TnSet(obj, key, val)
 }
 
+func TnSetICEmptySlice(obj interface{}, key string, ic *tnPIC) {
+	if obj != nil && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+		if f := tnPlanOf(obj, key); f != nil {
+			base := (*[2]unsafe.Pointer)(unsafe.Pointer(&obj))[1]
+			if base != nil {
+				if f.kind == tnFieldSliceRef && f.fieldT != nil {
+					p := reflect.New(f.fieldT.Elem())
+					p.Elem().Set(reflect.MakeSlice(f.fieldT.Elem(), 0, 0))
+					*(*unsafe.Pointer)(unsafe.Add(base, f.offset)) = p.UnsafePointer()
+					if tnAnyViews.Load() {
+						if orig, isView := tnViewOrigin(obj); isView {
+							TnSetICEmptySlice(orig, key, ic)
+						}
+					}
+					if tnAnyMirrors.Load() {
+						if orig, isMirror := tnMirrorOrigin(obj); isMirror {
+							TnSetICEmptySlice(orig, key, ic)
+						}
+					}
+					return
+				}
+				if f.kind == tnFieldSlice && f.fieldT != nil {
+					s := reflect.MakeSlice(f.fieldT, 0, 0)
+					reflect.NewAt(f.fieldT, unsafe.Add(base, f.offset)).Elem().Set(s)
+					if tnAnyViews.Load() {
+						if orig, isView := tnViewOrigin(obj); isView {
+							TnSetICEmptySlice(orig, key, ic)
+						}
+					}
+					if tnAnyMirrors.Load() {
+						if orig, isMirror := tnMirrorOrigin(obj); isMirror {
+							TnSetICEmptySlice(orig, key, ic)
+						}
+					}
+					return
+				}
+			}
+		}
+	}
+	empty := []interface{}{}
+	TnSetIC(obj, key, &empty, ic)
+}
+
+func TnSetICSlice[T any](obj interface{}, key string, val []T, ic *tnPIC) {
+	if obj != nil && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+		if f := tnPlanOf(obj, key); f != nil {
+			base := (*[2]unsafe.Pointer)(unsafe.Pointer(&obj))[1]
+			if base != nil {
+				if f.kind == tnFieldSliceRef && f.fieldT == reflect.TypeFor[*[]T]() {
+					cp := val
+					*(**[]T)(unsafe.Add(base, f.offset)) = &cp
+					if tnAnyViews.Load() {
+						if orig, isView := tnViewOrigin(obj); isView {
+							TnSetICSlice(orig, key, val, ic)
+						}
+					}
+					if tnAnyMirrors.Load() {
+						if orig, isMirror := tnMirrorOrigin(obj); isMirror {
+							TnSetICSlice(orig, key, val, ic)
+						}
+					}
+					return
+				}
+				if f.kind == tnFieldSlice && f.fieldT == reflect.TypeFor[[]T]() {
+					*(*[]T)(unsafe.Add(base, f.offset)) = val
+					if tnAnyViews.Load() {
+						if orig, isView := tnViewOrigin(obj); isView {
+							TnSetICSlice(orig, key, val, ic)
+						}
+					}
+					if tnAnyMirrors.Load() {
+						if orig, isMirror := tnMirrorOrigin(obj); isMirror {
+							TnSetICSlice(orig, key, val, ic)
+						}
+					}
+					return
+				}
+			}
+		}
+	}
+	TnSetIC(obj, key, tnBoxArray(val), ic)
+}
+
 func TnSetIC(obj interface{}, key string, val interface{}, ic *tnPIC) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 		if m.shape != nil {
@@ -42323,10 +42479,12 @@ func (p *tnConvPlan) convertTo(v interface{}, identity bool) reflect.Value {
 	// register view only when narrowing a wider struct into a smaller view struct
 	// (never redirect a widened struct back to a smaller source that lacks its fields);
 	// for same-field-set conversions, mirror TnSet writes back to the origin.
-	if p.src.NumField() > p.dst.NumField() {
-		tnRegisterView(out.Interface(), v)
-	} else if p.src.NumField() == p.dst.NumField() && len(p.fields) == p.dst.NumField() {
-		tnRegisterMirror(out.Interface(), v)
+	if !cached {
+		if p.src.NumField() > p.dst.NumField() {
+			tnRegisterView(out.Interface(), v)
+		} else if p.src.NumField() == p.dst.NumField() && len(p.fields) == p.dst.NumField() {
+			tnRegisterMirror(out.Interface(), v)
+		}
 	}
 	// the properties the object carries beyond its struct (tnExpandos): a
 	// target field of the same name reads them (only an object of a type
