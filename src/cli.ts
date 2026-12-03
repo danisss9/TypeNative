@@ -138,6 +138,7 @@ module.enableCompileCache?.();
     iosName: args.iosName,
     iosIcon: args.iosIcon,
     iosConfig: args.iosConfig,
+    capacitor: args.capacitor,
     seaConfig: args.seaConfig,
     skipChecks: args.skipChecks
   });

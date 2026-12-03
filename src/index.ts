@@ -15,17 +15,21 @@ import { VERSION } from './version.js';
 import {
   abiToGoTarget,
   buildAndroidApk,
+  buildAndroidApkGradle,
   createAndroidConfigFile,
   emitAndroidProject,
+  emitCapacitorAndroidProject,
   resolveAndroidConfig
 } from './android.js';
 import {
   buildIosOutput,
   createIosConfigFile,
+  emitCapacitorIosProject,
   emitIosProject,
   resolveIosConfig,
   sanitizeProductName
 } from './ios.js';
+import { discoverCapacitorPlugins, extractStaticProtocolSchemes } from './capacitor.js';
 
 // A type error; file is absolute or relative to the working directory, line
 // and column are 1-based (0 for errors without a position)
@@ -78,6 +82,8 @@ export interface RunOptions {
   iosName?: string | null;
   iosIcon?: string | null;
   iosConfig?: string | null;
+  // --capacitor: opt into Capacitor runtime host (@capacitor/android, @capacitor/ios)
+  capacitor?: boolean;
   // --sea-config <file>: node:sea's assets ({ assets: { key: path } }) to
   // embed in the binary (node:sea getAsset / getRawAsset / getAssetAsBlob)
   seaConfig: string | null;
@@ -162,6 +168,7 @@ export interface CliArgs {
   iosName: string | null;
   iosIcon: string | null;
   iosConfig: string | null;
+  capacitor: boolean;
   // --sea-config <file>: node:sea assets to embed
   seaConfig: string | null;
   // '' when the command line is valid
@@ -204,6 +211,7 @@ Options:
   --ios-name <name>      iOS display name shown on the home screen
   --ios-icon <png>       iOS app icon PNG file (1024x1024 recommended)
   --ios-config <f>       iOS JSON config (bundleId, appName, deploymentTarget, signing)
+  --capacitor            Use Capacitor runtime host (@capacitor/android / @capacitor/ios)
   --sea-config <file>    Embed node:sea assets (a JSON: { "assets": { "key": "path" } })
   --no-typecheck         Skip type-checking
   -h, --help             Show this help
@@ -251,6 +259,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     iosName: null,
     iosIcon: null,
     iosConfig: null,
+    capacitor: false,
     seaConfig: null,
     error: ''
   };
@@ -292,6 +301,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (arg === '--gui') args.gui = true;
     else if (arg === '--cover') args.cover = true;
     else if (arg === '--profile') args.profile = true;
+    else if (arg === '--capacitor') args.capacitor = true;
     else if (
       arg === '--source' ||
       arg === '--output' ||
@@ -1007,17 +1017,53 @@ export function run(opts: RunOptions): void {
     if (prevGoarm === undefined) delete process.env.GOARM;
     else process.env.GOARM = prevGoarm;
 
+    const capAndroid = discoverCapacitorPlugins(sourceDir ?? process.cwd());
+    const hasAndroidPlugins =
+      capAndroid.capacitorPlugins.length > 0 || capAndroid.cordovaPlugins.length > 0;
+    const useCapacitorAndroid =
+      !!opts.capacitor ||
+      androidCfg.capacitor === true ||
+      (androidCfg.capacitor !== false && hasAndroidPlugins);
+
+    if (useCapacitorAndroid) {
+      for (const w of capAndroid.warnings) {
+        console.warn(`warning: ${w}`);
+      }
+      if (!capAndroid.capacitorAndroidDir) {
+        console.error(
+          'error: Capacitor Android runtime (@capacitor/android) not found in node_modules. ' +
+            'Install it with: npm install @capacitor/core @capacitor/android'
+        );
+        process.exit(1);
+      }
+    }
+
     if (opts.emitAndroid) {
-      emitAndroidProject(opts.emitAndroid, androidCfg, abiBinaries);
-      console.log(
-        `Created Android project at: ${opts.emitAndroid} (open in Android Studio or build with: gradle -p ${opts.emitAndroid} assembleDebug)`
-      );
+      if (useCapacitorAndroid) {
+        emitCapacitorAndroidProject(opts.emitAndroid, androidCfg, abiBinaries, capAndroid);
+        console.log(
+          `Created Capacitor Android project at: ${opts.emitAndroid} ` +
+            `(${capAndroid.capacitorPlugins.length} Capacitor plugin(s), ${capAndroid.cordovaPlugins.length} Cordova plugin(s); ` +
+            `open in Android Studio or build with: gradle -p ${opts.emitAndroid} assembleDebug)`
+        );
+      } else {
+        emitAndroidProject(opts.emitAndroid, androidCfg, abiBinaries);
+        console.log(
+          `Created Android project at: ${opts.emitAndroid} (open in Android Studio or build with: gradle -p ${opts.emitAndroid} assembleDebug)`
+        );
+      }
     }
     if (opts.output) {
       const stageDir = path.join('dist', 'android');
       fs.rmSync(stageDir, { recursive: true, force: true });
-      emitAndroidProject(stageDir, androidCfg, abiBinaries);
-      const apkError = buildAndroidApk(stageDir, opts.output, androidCfg, runCommand);
+      let apkError = '';
+      if (useCapacitorAndroid) {
+        emitCapacitorAndroidProject(stageDir, androidCfg, abiBinaries, capAndroid);
+        apkError = buildAndroidApkGradle(stageDir, opts.output, androidCfg, opts.release, runCommand);
+      } else {
+        emitAndroidProject(stageDir, androidCfg, abiBinaries);
+        apkError = buildAndroidApk(stageDir, opts.output, androidCfg, runCommand);
+      }
       if (apkError) {
         console.error(`error: ${apkError}`);
         process.exit(1);
@@ -1030,16 +1076,60 @@ export function run(opts: RunOptions): void {
   if (isIosApp && iosResolved) {
     const iosCfg = iosResolved.config;
     const productName = sanitizeProductName(iosCfg.appName);
+    const capIos = discoverCapacitorPlugins(sourceDir ?? process.cwd());
+    const hasIosPlugins = capIos.capacitorPlugins.length > 0 || capIos.cordovaPlugins.length > 0;
+    const useCapacitorIos =
+      !!opts.capacitor ||
+      iosCfg.capacitor === true ||
+      (iosCfg.capacitor !== false && hasIosPlugins);
+
+    if (useCapacitorIos) {
+      for (const w of capIos.warnings) {
+        console.warn(`warning: ${w}`);
+      }
+      if (!capIos.capacitorIosDir) {
+        console.error(
+          'error: Capacitor iOS runtime (@capacitor/ios) not found in node_modules. ' +
+            'Install it with: npm install @capacitor/core @capacitor/ios'
+        );
+        process.exit(1);
+      }
+    }
+    const staticProtocols = useCapacitorIos ? extractStaticProtocolSchemes(tsCode) : [];
+
     if (opts.emitIos) {
-      emitIosProject(opts.emitIos, iosCfg, outDir, goFiles, opts.release);
-      console.log(
-        `Created iOS Xcode project at: ${opts.emitIos} (open ${path.join(opts.emitIos, `${productName}.xcodeproj`)} in Xcode)`
-      );
+      if (useCapacitorIos) {
+        const res = emitCapacitorIosProject(
+          opts.emitIos,
+          iosCfg,
+          outDir,
+          goFiles,
+          opts.release,
+          capIos,
+          staticProtocols
+        );
+        const depNote = res.usedCocoaPods
+          ? `run 'pod install' in ${opts.emitIos} then open ${path.join(opts.emitIos, `${productName}.xcworkspace`)}`
+          : `open ${path.join(opts.emitIos, `${productName}.xcodeproj`)} in Xcode`;
+        console.log(
+          `Created Capacitor iOS Xcode project at: ${opts.emitIos} ` +
+            `(${capIos.capacitorPlugins.length} Capacitor plugin(s), ${capIos.cordovaPlugins.length} Cordova plugin(s); ${depNote})`
+        );
+      } else {
+        emitIosProject(opts.emitIos, iosCfg, outDir, goFiles, opts.release);
+        console.log(
+          `Created iOS Xcode project at: ${opts.emitIos} (open ${path.join(opts.emitIos, `${productName}.xcodeproj`)} in Xcode)`
+        );
+      }
     }
     if (opts.output) {
       const stageDir = path.join('dist', 'ios');
       fs.rmSync(stageDir, { recursive: true, force: true });
-      emitIosProject(stageDir, iosCfg, outDir, goFiles, opts.release);
+      if (useCapacitorIos) {
+        emitCapacitorIosProject(stageDir, iosCfg, outDir, goFiles, opts.release, capIos, staticProtocols);
+      } else {
+        emitIosProject(stageDir, iosCfg, outDir, goFiles, opts.release);
+      }
       const iosError = buildIosOutput(stageDir, opts.output, iosCfg, opts.release, runCommand);
       if (iosError) {
         console.error(`error: ${iosError}`);

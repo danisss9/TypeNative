@@ -3,26 +3,26 @@
 declare(strict_types=1);
 
 // Every piece of copy on the site. Numbers come from the repository:
-//   benchmarks  examples/README.md (Node v26.13.0, Go 1.27.4, TypeNative 0.7.0; mongodb-driver: 0.7.1; tsc: 0.7.2)
+//   benchmarks  examples/README.md (Node v26.13.0, Go 1.27.4, TypeNative 0.8.0)
 //   probes      ls conformance/*.ts | wc -l
 //   code        the samples were compiled with TypeNative 0.7.1; outputs are real.
 // Update them together when a release changes the published results.
 
 $benchmarks = [
-    new Benchmark('tsc', 'startup (--version)', '169.3 ms', '13.1 ms', 12.9),
-    new Benchmark('yaml-cli', 'per call', '107 ms', '9 ms', 11.3),
-    new Benchmark('todo-cli', 'per command', '54.8 ms', '5.4 ms', 10.2),
-    new Benchmark('hello-world', 'startup', '45.2 ms', '4.9 ms', 9.2),
-    new Benchmark('marked-cli', 'per call', '107 ms', '13 ms', 8.2),
-    new Benchmark('mongodb-driver', 'ping command', '175.7 ms', '33.8 ms', 5.2),
-    new Benchmark('angular-templates', 'per template', '223 ms', '52 ms', 4.3),
-    new Benchmark('desktop-notes', 'launch to first page', '97.5 ms', '24.8 ms', 3.9),
-    new Benchmark('react-compiler', 'per file', '364 ms', '103 ms', 3.5),
-    new Benchmark('dupe-finder', 'scan of 2,000 files', '643 ms', '231 ms', 2.8),
-    new Benchmark('fibonacci', 'compute, fib(35)', '66.1 ms', '31.8 ms', 2.1),
-    new Benchmark('json-server', 'GET requests per second', '57k', '94k', 1.6),
-    new Benchmark('mandelbrot-png', 'render', '462 ms', '419 ms', 1.1),
-    new Benchmark('openai-chat', 'per streamed answer', '766 ms', '700 ms', 1.1),
+    new Benchmark('yaml-cli', 'per call', '132.6 ms', '9.2 ms', 14.4),
+    new Benchmark('tsc', 'startup (--version)', '171.9 ms', '14.9 ms', 11.6),
+    new Benchmark('todo-cli', 'per command', '52.1 ms', '5.0 ms', 10.4),
+    new Benchmark('hello-world', 'startup', '46.4 ms', '4.7 ms', 9.9),
+    new Benchmark('marked-cli', 'per call', '114.4 ms', '12.8 ms', 9.0),
+    new Benchmark('angular-templates', 'per template', '219.5 ms', '40.3 ms', 5.4),
+    new Benchmark('mongodb-driver', 'ping command', '151.7 ms', '29.0 ms', 5.2),
+    new Benchmark('desktop-notes', 'launch to first page', '84.6 ms', '24.9 ms', 3.4),
+    new Benchmark('react-compiler', 'per file', '353.7 ms', '104.7 ms', 3.4),
+    new Benchmark('dupe-finder', 'scan of 2,000 files', '652.5 ms', '202.8 ms', 3.2),
+    new Benchmark('fibonacci', 'compute, fib(35)', '67.9 ms', '32.5 ms', 2.1),
+    new Benchmark('json-server', 'GET requests per second', '57k', '93k', 1.6),
+    new Benchmark('mandelbrot-png', 'render', '460.0 ms', '417.0 ms', 1.1),
+    new Benchmark('openai-chat', 'per streamed answer', '769.9 ms', '692.1 ms', 1.1),
 ];
 
 return [
@@ -133,9 +133,9 @@ return [
     ],
 
     'stats' => [
-        ['9.2×', 'faster startup than Node.js', 'hello-world: 4.9 ms vs 45.2 ms'],
-        ['6.7×', 'less memory for a desktop app', 'desktop-notes: 11 MiB vs 72 MiB'],
-        ['1.6×', "Node's HTTP throughput", 'json-server: 94k vs 57k GET req/s'],
+        ['9.9×', 'faster startup than Node.js', 'hello-world: 4.7 ms vs 46.4 ms'],
+        ['6.8×', 'less memory for a desktop app', 'desktop-notes: 10.5 MiB vs 71.7 MiB'],
+        ['1.6×', "Node's HTTP throughput", 'json-server: 93k vs 57k GET req/s'],
         ['794', 'conformance probes', 'run in CI on Linux, macOS and Windows'],
     ],
 
@@ -154,12 +154,12 @@ return [
         ['go build', 'Compile', 'The Go toolchain builds your code and the runtime to machine code. Everything is pure Go with no cgo, so it cross-compiles from any OS.'],
         ['binary', 'Ship', 'One executable for Linux, macOS or Windows, on amd64 or arm64. Nothing else to install on the target machine.'],
     ],
-    'targets' => ['linux/amd64', 'linux/arm64', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64'],
+    'targets' => ['linux/amd64', 'linux/arm64', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64', 'android', 'ios'],
     'crossCompile' => '$ npx typenative@latest --source main.ts --output bin/app --target linux/arm64 --release',
 
     'benchmarks' => $benchmarks,
-    'benchmarkScaleMax' => 14.0,
-    'benchmarkEnv' => 'Medians on Windows 11 Pro, AMD Ryzen 5 7600, Node.js v26.13.0, Go 1.27.4, TypeNative 0.7.0 (mongodb-driver: 0.7.1; tsc: 0.7.2).',
+    'benchmarkScaleMax' => 15.0,
+    'benchmarkEnv' => 'Medians on Windows 11 Pro, AMD Ryzen 5 7600, Node.js v26.13.0, Go 1.27.4, TypeNative 0.8.0.',
 
     'showcase' => [
         [
@@ -167,21 +167,21 @@ return [
             'example' => 'tsc',
             'text' => 'The full upstream TypeScript 6.0.3 compiler (~178K lines, 81 files): type-checking, emit, <code>.d.ts</code>, incremental, <code>--build</code> and <code>--watch</code>.',
             'parity' => ['23 / 23', 'end-to-end workloads identical to Node'],
-            'speed' => ['12.9×', 'faster cold CLI startup'],
+            'speed' => ['11.6×', 'faster cold CLI startup'],
         ],
         [
             'name' => 'yaml',
             'example' => 'yaml-cli',
             'text' => 'The <code>yaml</code> package’s own command-line tool, compiled from its unmodified npm source.',
             'parity' => ['1,608 / 1,608', 'yaml-test-suite cases identical to Node'],
-            'speed' => ['11.3×', 'faster per call'],
+            'speed' => ['14.4×', 'faster per call'],
         ],
         [
             'name' => 'marked',
             'example' => 'marked-cli',
             'text' => 'The <code>marked</code> Markdown compiler and its CLI, compiled from unmodified source.',
             'parity' => ['2,859 / 2,859', 'spec cases identical to Node'],
-            'speed' => ['8.2×', 'faster per call'],
+            'speed' => ['9.0×', 'faster per call'],
         ],
         [
             'name' => 'mongodb',
@@ -195,14 +195,14 @@ return [
             'example' => 'angular-templates',
             'text' => 'Angular’s template compiler, 233 files, turning component templates into Ivy instructions.',
             'parity' => ['612 / 612', 'compliance-suite templates identical'],
-            'speed' => ['4.3×', 'faster per template'],
+            'speed' => ['5.4×', 'faster per template'],
         ],
         [
             'name' => 'React Compiler',
             'example' => 'react-compiler',
             'text' => '<code>babel-plugin-react-compiler</code> with Babel and zod, about 470 files, compiling components to auto-memoized output.',
             'parity' => ['15 / 15', 'parity fixtures identical, errors included'],
-            'speed' => ['3.5×', 'faster per file'],
+            'speed' => ['3.4×', 'faster per file'],
         ],
     ],
     'selfHost' => 'TypeNative’s own source builds into a native <code>typenative</code> binary that needs no Node.js and emits the same Go as the npm package.',
@@ -239,8 +239,8 @@ return [
         'output' => "Hello, GOPHERS!\nbuilt for windows/amd64",
     ],
     'guiSample' => [
-        'title' => 'Desktop apps, one binary',
-        'text' => 'Native windows on the OS webview, with menus, tray icons, notifications and IPC.',
+        'title' => 'Desktop & mobile apps',
+        'text' => 'Native windows on desktop, Android and iOS webviews — with menus, tray icons, notifications, IPC, and opt-in Capacitor & Cordova plugins.',
         'code' => <<<'TS'
             import { Application } from '@webviewjs/webview';
 
@@ -271,6 +271,8 @@ return [
         ['docs/node-builtins.md', 'Node.js built-ins', 'Every node:* module and the event loop'],
         ['docs/go-interop.md', 'Go interop', 'go:* imports, channels, //go:embed'],
         ['docs/desktop-webview.md', 'Desktop apps', 'Windows, menus, tray icons, IPC'],
+        ['docs/android-webview.md', 'Android apps', 'APKs, Gradle projects, Capacitor & Cordova'],
+        ['docs/ios-webview.md', 'iOS apps', 'Xcode projects, SPM/CocoaPods, Capacitor & Cordova'],
         ['docs/architecture.md', 'Architecture', 'The compiler pipeline and self-hosting'],
     ],
 
@@ -286,6 +288,10 @@ return [
         [
             'Is it always faster than Node.js?',
             'No. The clearest wins are startup (about 9×) and memory (about a seventh of Node’s for a desktop app). Long-running hot loops over very dynamic code, such as <code>any</code>-typed values or class accessors, can be slower than V8’s JIT. The <a href="' . e(Site::repo('performance/')) . '">performance probes</a> track which paths are faster and which are slower.',
+        ],
+        [
+            'Can I build Android and iOS apps with Capacitor or Cordova plugins?',
+            'Yes. TypeNative compiles <code>@webviewjs/webview</code> apps into Android APKs or Gradle projects and iOS Xcode projects. Install Capacitor or Cordova plugins in <code>node_modules</code> (or pass <code>--capacitor</code>) to automatically emit a Capacitor host (<code>BridgeActivity</code> on Android, <code>CAPBridgeViewController</code> on iOS with Swift Package Manager or CocoaPods).',
         ],
         [
             'Can I see the Go it generates?',

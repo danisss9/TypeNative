@@ -32,6 +32,7 @@
     "conformance:ios": "node scripts/conformance-parallel.mjs --target ios",
     "test:android": "node scripts/test-android.mjs",
     "test:ios": "node scripts/test-ios.mjs",
+    "test:capacitor": "node scripts/test-capacitor.mjs",
     "bootstrap:check": "node scripts/bootstrap-check.mjs",
     "perf": "node scripts/performance.mjs",
     "test": "npm run conformance",

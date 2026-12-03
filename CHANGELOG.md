@@ -5,6 +5,37 @@ All notable changes to TypeNative will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Capacitor & Cordova runtime host for Android and iOS (`--capacitor`):**
+  opt-in Capacitor host integration for mobile `@webviewjs/webview` apps,
+  auto-enabled whenever Capacitor or Cordova plugins are installed in
+  `node_modules` (or toggled explicitly via `--capacitor` or
+  `"capacitor": true|false` in Android/iOS config).
+  - Added `src/capacitor.ts` for automatic discovery of `@capacitor/*` plugins
+    (Java/Kotlin `@CapacitorPlugin` / `@NativePlugin` classpath scanning,
+    Swift/Objective-C plugin class scanning, Swift Package Manager and
+    CocoaPods metadata) and Cordova plugins (`plugin.xml` parsing for JS
+    modules, `config-file` merges, native sources/resources/frameworks, and
+    hook warnings), plus static `registerProtocol()` scheme extraction.
+  - Added Capacitor Android host emission (`emitCapacitorAndroidProject` and
+    `buildAndroidApkGradle` in `src/android.ts`): generates a Gradle project
+    using `BridgeActivity` and `BridgeWebViewClient`, wires
+    `@capacitor/android`, plugin subprojects (`capacitor.settings.gradle`,
+    `app/capacitor.build.gradle`, `capacitor.config.json`,
+    `capacitor.plugins.json`), and a `capacitor-cordova-android-plugins`
+    subproject with `cordova.js` / `cordova_plugins.js` public assets.
+  - Added Capacitor iOS host emission (`emitCapacitorIosProject` in
+    `src/ios.ts`): generates an Xcode project using `CAPBridgeViewController`
+    with Swift Package Manager (`CapApp-SPM/Package.swift`) by default and
+    automatic CocoaPods fallback (`Podfile` +
+    `capacitor-cordova-ios-plugins/CordovaPlugins.podspec`) when Cordova or
+    CocoaPods-only plugins are present.
+  - Added automated Capacitor & Cordova verification suite
+    (`scripts/test-capacitor.mjs`, `npm run test:capacitor`).
+
 ## [0.8.0] - 2026-12-02
 
 ### Added
