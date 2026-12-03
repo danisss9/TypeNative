@@ -55,7 +55,7 @@ minimal `lib: []` surface, so [tsconfig.json](tsconfig.json) sets `noCheck` (mat
 ## Status: what works natively
 
 Compiling [main.ts](main.ts) links all 81 vendored TypeScript compiler modules (~178K lines of TypeScript)
-into a single 44.8 MB native Go binary with zero compiler logic rewritten in `vendor/`. Every compiler
+into a single 47.9 MB native Go binary with zero compiler logic rewritten in `vendor/`. Every compiler
 subsystem runs natively:
 
 - **CLI & config:** `--version`, `--help`, `--showConfig`, `tsconfig.json` `extends` / `include` / `exclude`,
@@ -109,26 +109,26 @@ per runtime) and verifying byte-for-byte identical stdout, stderr, exit codes, a
 iteration.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads), Node v26.13.0, Go 1.27.4,
-TypeNative 0.7.2, default (non-`--release`) build. Binary size: 46.0 MB.
+TypeNative 0.8.0, default (non-`--release`) build. Binary size: 47.9 MB.
 
 | Workload | Node.js (median) | TypeNative (median) | TypeNative vs Node |
 | --- | ---: | ---: | --- |
-| Cold CLI startup (`tsc --version`, 15 runs) | 180.6 ms | 15.3 ms | **11.82x faster** |
-| Single-file strict compile (`.js`+`.d.ts`+`.map`, 5 runs) | 786.3 ms | 2,268.5 ms | 2.88x slower (0.35x) |
-| Medium project cold build (22 files, 5 runs) | 890.9 ms | 2,616.0 ms | 2.94x slower (0.34x) |
-| Medium project incremental warm no-op (5 runs) | 406.0 ms | 674.6 ms | 1.66x slower (0.60x) |
-| Medium project incremental 1-file edit rebuild (5 runs) | 453.0 ms | 695.3 ms | 1.53x slower (0.65x) |
-| Large real-world project (`tsc --noEmit` on TypeNative `src/`, 3 runs) | 3,076.1 ms | 13,491.7 ms | 4.39x slower (0.23x) |
+| Cold CLI startup (`tsc --version`, 15 runs) | 171.9 ms | 14.9 ms | **11.56x faster** |
+| Single-file strict compile (`.js`+`.d.ts`+`.map`, 5 runs) | 716.5 ms | 2,097.0 ms | 2.93x slower (0.34x) |
+| Medium project cold build (22 files, 5 runs) | 830.8 ms | 2,426.1 ms | 2.92x slower (0.34x) |
+| Medium project incremental warm no-op (5 runs) | 382.7 ms | 620.4 ms | 1.62x slower (0.62x) |
+| Medium project incremental 1-file edit rebuild (5 runs) | 422.0 ms | 642.1 ms | 1.52x slower (0.66x) |
+| Large real-world project (`tsc --noEmit` on TypeNative `src/`, 3 runs) | 2,998.6 ms | 11,625.7 ms | 3.88x slower (0.26x) |
 
 ### Honest performance notes
 
-- **Cold startup is 11.8x faster** (15.3 ms vs 180.6 ms): Node.js has to load and parse ~178K lines of
+- **Cold startup is 11.6x faster** (14.9 ms vs 171.9 ms): Node.js has to load and parse ~178K lines of
   compiler JS on startup; the native binary starts directly in compiled machine code.
-- **Incremental warm builds are within 1.5x–1.7x of Node** (675–695 ms vs 406–453 ms) after fixing
+- **Incremental warm builds are within 1.5x–1.6x of Node** (620–642 ms vs 383–422 ms) after fixing
   `.tsbuildinfo` view retention and `ReadonlyCollection.keys()` slice-to-channel conversion, which cut
-  incremental warm rebuilds by **4.9x** (from 3,333 ms to 684 ms).
-- **Full type-checking is 2.9x–4.4x slower than V8** (2.88x–2.94x on single-file and medium projects,
-  4.39x on TypeNative's ~49K-line `src/transpiler.ts`: Parse 3.9x, Bind 5.6x, Check 4.9x, I/O Read 0.6x).
+  incremental warm rebuilds by **5.4x** (from 3,333 ms to 620 ms).
+- **Full type-checking is 2.9x–3.9x slower than V8** (2.92x–2.93x on single-file and medium projects,
+  3.88x on TypeNative's `src/`).
   Unlike hand-written Go (`typescript-go`), TypeScript's own compiler relies heavily on dynamic `any`-typed
   AST/Node/Symbol/Type objects (`*TnMap[string, interface{}]`) and structural discriminated-union casts
   across `checker.ts` (~54K lines), where V8's inline caches optimize monomorphic property loads while
@@ -141,5 +141,5 @@ TypeNative 0.7.2, default (non-`--release`) build. Binary size: 46.0 MB.
   dispatch, expression-level struct field write-backs (persisting `file.lineMap`), 32-key inline `TnMap`
   shapes with O(1) `idxMap`, fast typed callback adapters in `tnFuncAdapter`, leak-free `uintptr` keys in
   `tnViews`/`tnMirrors`, zero-alloc sequential `TnSetAt`, and 32 big-string UTF-16 index cache slots.
-  Together these cut `realworld-noemit` from 151 s down to **13.5 s** (an **11.2x** speedup) and medium
-  warm incremental builds from 3.33 s down to 0.67 s.
+  Together these cut `realworld-noemit` from 151 s down to **11.6 s** (a **13.0x** speedup) and medium
+  warm incremental builds from 3.33 s down to 0.62 s.

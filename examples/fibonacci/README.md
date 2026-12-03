@@ -62,21 +62,21 @@ reports two numbers per run: the program's own in-process compute time
 (parsed from its output) and the total wall time including process startup.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.7.0, default (non-`--release`) build.
+TypeNative 0.8.0, default (non-`--release`) build.
 
 Compute time, `fib(35)` over 15 runs (measured in-program):
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 65.60 ms  | 66.06 ms  | 66.35 ms  | 69.04 ms  |
-| TypeNative | 30.61 ms  | 31.77 ms  | 31.79 ms  | 33.14 ms  |
+| Node.js    | 66.61 ms  | 67.85 ms  | 68.01 ms  | 70.00 ms  |
+| TypeNative | 31.50 ms  | 32.53 ms  | 32.92 ms  | 38.61 ms  |
 
 Total wall time per run, including startup (spawn to exit):
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 112.81 ms | 115.82 ms | 116.67 ms | 125.42 ms |
-| TypeNative | 36.36 ms  | 37.34 ms  | 43.80 ms  | 133.02 ms |
+| Node.js    | 116.62 ms | 118.82 ms | 121.67 ms | 136.53 ms |
+| TypeNative | 36.94 ms  | 38.33 ms  | 45.72 ms  | 150.24 ms |
 
 **TypeNative computes 2.1x faster** and finishes the whole run **3.1x
 faster**. The recursive calls, arithmetic, and number boxing all compile

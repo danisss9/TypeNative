@@ -104,17 +104,16 @@ plain `node:http` client would cap out far below either server, so
 with it both servers would simply tie at the client's limit.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.7.0, default (non-`--release`) build, client
+TypeNative 0.8.0, default (non-`--release`) build, client
 and server on the same machine. Re-run variation is about ±20%; across runs
-TypeNative was 1.6–1.7x Node on GET and 1.4–1.8x on POST. The numbers below are
-medians over three runs.
+TypeNative was 1.6–1.7x Node on GET and 1.4–1.8x on POST.
 
 | Runtime    | Endpoint    |  req/s | p50 (ms) | p99 (ms) |
 |------------|-------------|-------:|---------:|---------:|
-| Node.js    | GET /todos  |  57265 |     0.24 |     0.68 |
-| TypeNative | GET /todos  |  94068 |     0.15 |     0.44 |
-| Node.js    | POST /todos |  60173 |     0.23 |     0.50 |
-| TypeNative | POST /todos | 102328 |     0.14 |     0.43 |
+| Node.js    | GET /todos  |  56849 |     0.25 |     0.71 |
+| TypeNative | GET /todos  |  93022 |     0.16 |     0.47 |
+| Node.js    | POST /todos |  58367 |     0.23 |     0.51 |
+| TypeNative | POST /todos | 101187 |     0.14 |     0.47 |
 
 **TypeNative serves ~1.6x more GET and ~1.7x more POST requests per second
 here**, with lower median latency on both routes. The compiled server reads
@@ -123,10 +122,10 @@ responses on each connection's goroutine, and a handler that answers
 synchronously (`writeHead` + `end`, as both routes do) builds the response
 bytes right there, in one write: it never queues an operation for the event
 loop, which keeps the per-request hand-off to JavaScript to a single baton
-pass. JavaScript still runs one thing at a time, but at 94–102k req/s the
+pass. JavaScript still runs one thing at a time, but at 93–101k req/s the
 parallel socket I/O and HTTP handling stay ahead of that one thread.
 
 On top of that, the binary starts in a few milliseconds instead of ~45 ms and
-is a single 13.1 MB executable with zero dependencies — `scp` it to a server and
+is a single 13.5 MB executable with zero dependencies — `scp` it to a server and
 run it, no Node install, no `node_modules` — and CPU-heavy work inside a
 handler runs ~2x faster (see the [fibonacci example](../fibonacci/README.md)).

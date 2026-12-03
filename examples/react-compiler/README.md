@@ -122,26 +122,26 @@ single-process path for both runtimes:
   fixed-seed generator, so every machine gets the same input).
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
-Node v26.13.0, Go 1.27.4, TypeNative 0.7.0, default (non-`--release`) build.
-The binary is 35.5 MB.
+Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default (non-`--release`) build.
+The binary is 38.5 MB.
 
 (a) `react-compile` (built-in demo), 30 runs each:
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 359.81 ms | 364.20 ms | 364.67 ms | 374.35 ms |
-| TypeNative | 101.20 ms | 103.26 ms | 104.99 ms | 151.30 ms |
+| Node.js    | 347.88 ms | 353.73 ms | 354.90 ms | 370.29 ms |
+| TypeNative | 102.44 ms | 104.73 ms | 106.30 ms | 156.15 ms |
 
 (b) `react-compile generated-screen.jsx`, 5 runs per size (medians):
 
 | Source            | Node.js    | TypeNative | TypeNative vs Node |
 | ----------------- | ---------- | ---------- | ------------------ |
-| 9 KB, 238 lines   |  723.84 ms |  292.53 ms | 2.5x faster        |
-| 17 KB, 460 lines  |  778.52 ms |  345.58 ms | 2.3x faster        |
-| 32 KB, 892 lines  |  898.47 ms |  429.55 ms | 2.1x faster        |
-| 64 KB, 1774 lines | 1,084.56 ms|  622.86 ms | 1.7x faster        |
+| 9 KB, 238 lines   |  708.17 ms |  307.69 ms | 2.3x faster        |
+| 17 KB, 460 lines  |  765.69 ms |  378.79 ms | 2.0x faster        |
+| 32 KB, 892 lines  |  893.18 ms |  476.99 ms | 1.9x faster        |
+| 64 KB, 1774 lines | 1,057.30 ms|  713.37 ms | 1.5x faster        |
 
-**Per call, TypeNative is 3.5x faster** (103 ms vs 364 ms, median). Node
+**Per call, TypeNative is 3.4x faster** (105 ms vs 354 ms, median). Node
 spends most of a short run loading and compiling the ~470 vendored modules;
 the native binary starts with them compiled in.
 

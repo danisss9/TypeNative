@@ -61,15 +61,15 @@ duplicates. It runs each runtime once to warm the OS file cache, then times
 byte-identical.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.7.0, default (non-`--release`) build.
+TypeNative 0.8.0, default (non-`--release`) build.
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 634.70 ms | 643.34 ms | 645.54 ms | 662.58 ms |
-| TypeNative | 227.20 ms | 230.55 ms | 780.92 ms | 5743.15 ms |
+| Node.js    | 627.48 ms | 652.52 ms | 647.86 ms | 659.78 ms |
+| TypeNative | 197.71 ms | 202.76 ms | 771.23 ms | 5900.33 ms |
 
 Both runtimes found the same 449 duplicate groups (1,494 files hashed,
-81.9 MiB wasted). **TypeNative finishes the scan 2.8x faster** (median). One native run in
+81.9 MiB wasted). **TypeNative finishes the scan 3.2x faster** (median). One native run in
 ten took several seconds (it happened on every re-run, likely antivirus
 scanning), which skews the mean and max but not the median. The
 work is reading and hashing about 180 MiB, so the gap comes from Go's

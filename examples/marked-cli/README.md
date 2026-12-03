@@ -93,29 +93,29 @@ checks that the two HTML outputs are identical:
   from a fixed-seed generator, so every machine gets the same input).
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
-Node v26.13.0, Go 1.27.4, TypeNative 0.7.0, default
-(non-`--release`) build. The binary is 9.8 MB.
+Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default
+(non-`--release`) build. The binary is 10.5 MB.
 
 (a) `marked < README.md` (3.5 KB), 30 runs each:
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 104.86 ms | 106.91 ms | 108.76 ms | 122.06 ms |
-| TypeNative | 12.05 ms  | 13.10 ms  | 20.19 ms  | 228.66 ms |
+| Node.js    | 108.50 ms | 114.44 ms | 115.85 ms | 128.62 ms |
+| TypeNative | 11.94 ms  | 12.77 ms  | 14.09 ms  | 48.11 ms  |
 
 (b) `marked < generated.md` (10.0 MB, 114,893 lines), 5 runs each:
 
-| Runtime    | min      | median   | mean     | max      | MB/s (median) |
-| ---------- | -------- | -------- | -------- | -------- | ------------- |
-| Node.js    | 604.66 ms | 607.99 ms | 609.90 ms | 620.93 ms | 16.45         |
-| TypeNative | 521.38 ms | 534.45 ms | 532.89 ms | 539.79 ms | 18.71         |
+| Runtime    | min       | median    | mean      | max       | MB/s (median) |
+| ---------- | --------- | --------- | --------- | --------- | ------------- |
+| Node.js    | 600.08 ms | 617.04 ms | 614.98 ms | 632.35 ms | 16.21         |
+| TypeNative | 557.05 ms | 565.71 ms | 569.66 ms | 584.99 ms | 17.68         |
 
-**Per call, TypeNative is 8.2x faster** (13.1 ms vs 106.9 ms, median). Node's
+**Per call, TypeNative is 9.0x faster** (12.8 ms vs 114.4 ms, median). Node's
 cost here is mostly startup: it loads and type-strips the 13 TypeScript files
 and compiles marked's regexes on every run. That's what you feel when a docs
 build or a hook renders one file per process.
 
-**On bulk throughput, TypeNative is 1.1x faster** (534 ms vs 608 ms). A
+**On bulk throughput, TypeNative is 1.1x faster** (566 ms vs 617 ms). A
 loaded document is cut before top-level ATX headings that follow a blank line
 and are outside a code fence; up to six worker processes each parse one
 contiguous run of sections, and their HTML is concatenated. Parsing the

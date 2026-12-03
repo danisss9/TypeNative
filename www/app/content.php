@@ -9,7 +9,7 @@ declare(strict_types=1);
 // Update them together when a release changes the published results.
 
 $benchmarks = [
-    new Benchmark('yaml-cli', 'per call', '132.6 ms', '9.2 ms', 14.4),
+    new Benchmark('yaml-cli', 'per call', '127.3 ms', '9.1 ms', 14.0),
     new Benchmark('tsc', 'startup (--version)', '171.9 ms', '14.9 ms', 11.6),
     new Benchmark('todo-cli', 'per command', '52.1 ms', '5.0 ms', 10.4),
     new Benchmark('hello-world', 'startup', '46.4 ms', '4.7 ms', 9.9),
@@ -174,7 +174,7 @@ return [
             'example' => 'yaml-cli',
             'text' => 'The <code>yaml</code> package’s own command-line tool, compiled from its unmodified npm source.',
             'parity' => ['1,608 / 1,608', 'yaml-test-suite cases identical to Node'],
-            'speed' => ['14.4×', 'faster per call'],
+            'speed' => ['14.0×', 'faster per call'],
         ],
         [
             'name' => 'marked',
