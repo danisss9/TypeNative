@@ -285,6 +285,9 @@ func TnOsLoadavg() []float64 {
 }
 
 func TnOsRelease() string {
+	if s, _ := tnPlatformRelease(); s != "" {
+		return s
+	}
 	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		if s := strings.TrimSpace(string(data)); s != "" {
 			return s
@@ -308,6 +311,9 @@ func TnOsRelease() string {
 }
 
 func TnOsVersion() string {
+	if _, s := tnPlatformRelease(); s != "" {
+		return s
+	}
 	if data, err := os.ReadFile("/proc/sys/kernel/version"); err == nil {
 		if s := strings.TrimSpace(string(data)); s != "" {
 			return s
@@ -516,6 +522,10 @@ func tnPlatformMemory() (float64, float64, bool) {
 func tnPlatformUptime() (float64, bool) {
 	ms, _, _ := tnGetTickCount64.Call()
 	return float64(ms) / 1000, true
+}
+
+func tnPlatformRelease() (string, string) {
+	return "", ""
 }`;
 
 const otherSystemHelper = `// /proc or sysctl answer instead (TnOsTotalmem / TnOsFreemem / TnOsUptime)
@@ -525,12 +535,66 @@ func tnPlatformMemory() (float64, float64, bool) {
 
 func tnPlatformUptime() (float64, bool) {
 	return 0, false
+}
+
+func tnPlatformRelease() (string, string) {
+	return "", ""
+}`;
+
+// iOS has no sysctl(8), uname(1) or /proc: the sysctl syscall answers
+const iosSystemHelper = `// A sysctl integer (4 or 8 bytes, little-endian); syscall.Sysctl drops one
+// trailing NUL byte, which is the value's zero top byte
+func tnSysctlInt(name string) (uint64, bool) {
+	s, err := syscall.Sysctl(name)
+	if err != nil || len(s) == 0 || len(s) > 8 {
+		return 0, false
+	}
+	var v uint64
+	for i := len(s) - 1; i >= 0; i-- {
+		v = v<<8 | uint64(s[i])
+	}
+	return v, true
+}
+
+// Total and free physical memory in bytes
+func tnPlatformMemory() (float64, float64, bool) {
+	total, ok := tnSysctlInt("hw.memsize")
+	freePages, okFree := tnSysctlInt("vm.page_free_count")
+	pageSize, okPage := tnSysctlInt("hw.pagesize")
+	if !ok || !okFree || !okPage || total == 0 {
+		return 0, 0, false
+	}
+	return float64(total), float64(freePages * pageSize), true
+}
+
+// Seconds since boot: kern.boottime is a struct timeval, tv_sec first
+func tnPlatformUptime() (float64, bool) {
+	s, err := syscall.Sysctl("kern.boottime")
+	if err != nil || len(s) < 8 {
+		return 0, false
+	}
+	var sec int64
+	for i := 7; i >= 0; i-- {
+		sec = sec<<8 | int64(s[i])
+	}
+	return time.Since(time.Unix(sec, 0)).Seconds(), true
+}
+
+// Kernel release and version (os.release() / os.version())
+func tnPlatformRelease() (string, string) {
+	release, _ := syscall.Sysctl("kern.osrelease")
+	version, _ := syscall.Sysctl("kern.version")
+	if i := strings.IndexByte(version, '\\n'); i >= 0 {
+		version = version[:i]
+	}
+	return release, version
 }`;
 
 export function registerSystemExtra(r: NodeRegistry): void {
   defineHelper(r, 'nodeUncaught', [], ['nodeEvents', 'nodeProcess', 'eventLoop', 'promise'], uncaughtHelper);
   defineHelper(r, 'nodeSystemOS@windows', ['syscall', 'unsafe'], [], windowsSystemHelper);
   defineHelper(r, 'nodeSystemOS@other', [], [], otherSystemHelper);
+  defineHelper(r, 'nodeSystemOS@ios', ['strings', 'syscall', 'time'], [], iosSystemHelper);
   defineHelper(r, 'nodeSystem', ['math', 'os', 'os/exec', 'runtime', 'runtime/metrics', 'strconv', 'strings', 'time'], ['nodeSystemOS@os'], systemHelper);
   defineHelper(r, 'nodePerfExtra', ['math', 'reflect', 'sort'], ['nodePerf', 'nodeSystem', 'eventLoop', 'nodeInvoke', 'dynamic'], perfExtraHelper);
 

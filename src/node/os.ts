@@ -19,9 +19,9 @@ func TnOsType() string {
 	switch runtime.GOOS {
 	case "windows":
 		return "Windows_NT"
-	case "linux":
+	case "linux", "android":
 		return "Linux"
-	case "darwin":
+	case "darwin", "ios":
 		return "Darwin"
 	case "freebsd":
 		return "FreeBSD"
@@ -40,7 +40,7 @@ func TnOsMachine() string {
 	case "386":
 		return "i686"
 	case "arm64":
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 			return "arm64"
 		}
 		return "aarch64"

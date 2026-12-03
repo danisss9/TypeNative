@@ -187,7 +187,7 @@ function removeTempDir(dir) {
   } catch { /* Windows may briefly lock native.exe; leave tmp dir */ }
 }
 
-function runOneSpawn({ name, args: jobArgs, build }) {
+function runOneSpawn({ name, args: jobArgs, build, budget: jobBudget }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'conf-'));
   return new Promise((resolve) => {
     const [command, ...args] = compiler;
@@ -208,8 +208,9 @@ function runOneSpawn({ name, args: jobArgs, build }) {
     p.stderr.on('data', (d) => (out += d));
     // An example's build is its own program's: the vendored-package ones
     // transpile tens of thousands of lines and go build the result (the same
-    // budget the sequential runner gives them); probes get 90s
-    const budget = name.startsWith('example-') ? 600000 : 90000;
+    // budget the sequential runner gives them); probes get 90s, unless the job
+    // sets its own (the cold-cache warm-up builds below)
+    const budget = jobBudget ?? (name.startsWith('example-') ? 600000 : 90000);
     const started = Date.now();
     let timedOut = false;
     const t = setTimeout(() => {
@@ -251,7 +252,7 @@ function runOnWorker(poolState, job) {
     if (!poolState.proc || !poolState.proc.connected) poolState.proc = spawnPoolWorker();
     const w = poolState.proc;
     const id = nextJobId++;
-    const budget = job.name.startsWith('example-') ? 600000 : 90000;
+    const budget = job.budget ?? (job.name.startsWith('example-') ? 600000 : 90000);
     const started = Date.now();
     let timedOut = false;
     let settled = false;
@@ -330,6 +331,10 @@ for (const pattern of ['sqlite', 'intl', 'example-react-compiler', 'example-tsc'
     jobs.splice(jobs.indexOf(j), 1);
     jobs.splice(idx, 0, j);
     soloRan.add(j.name);
+    // A probe here compiles the whole vendored package from a cold cache
+    // (with cgo for a simulator, minutes on a small runner), so it gets the
+    // build budget an example gets; it isn't retried below
+    if (!j.name.startsWith('example-')) j.budget = 600000;
     await runCounted(j);
     idx++;
   }

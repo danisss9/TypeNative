@@ -24,8 +24,9 @@ if (process.platform === 'linux') {
 }
 
 // unref(): this program exits right away, while the sleeper is killed
-// ('sleep' is a Unix command; unhandled 'error' events throw, as in Node)
-if (process.platform !== 'win32') {
+// ('sleep' is a Unix command, absent from the iOS Simulator; unhandled
+// 'error' events throw, as in Node)
+if (process.platform !== 'win32' && process.platform !== 'ios') {
   const sleeper = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
   sleeper.unref();
   sleeper.ref();

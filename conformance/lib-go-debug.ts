@@ -202,7 +202,7 @@ if (runtime.GOOS === 'windows') {
   pclntab = own.Sections[section - 1].Data().slice(start, end);
   textStart = own.Section('.text').VirtualAddress;
   own.Close();
-} else if (runtime.GOOS === 'darwin') {
+} else if (runtime.GOOS === 'darwin' || runtime.GOOS === 'ios') {
   const own = macho.Open(exe);
   data = own.DWARF();
   pclntab = own.Section('__gopclntab').Data();

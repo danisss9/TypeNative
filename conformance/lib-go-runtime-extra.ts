@@ -5,6 +5,7 @@ import * as trace from 'go:runtime/trace';
 import * as user from 'go:os/user';
 import * as buildinfo from 'go:debug/buildinfo';
 import * as os from 'go:os';
+import * as runtime from 'go:runtime';
 import * as time from 'go:time';
 import * as strings from 'go:strings';
 
@@ -25,9 +26,11 @@ assert(trace.IsEnabled() === false, 'trace.IsEnabled');
 const lisbon = time.LoadLocation('Europe/Lisbon');
 assert(lisbon.String() === 'Europe/Lisbon', 'tzdata LoadLocation');
 
-// os/user.
-const me = user.Current();
-assert(me.Username !== '' && me.HomeDir !== '', 'user.Current');
+// os/user (the iOS Simulator has no passwd entry for the host's uid).
+if (runtime.GOOS !== 'ios') {
+  const me = user.Current();
+  assert(me.Username !== '' && me.HomeDir !== '', 'user.Current');
+}
 
 // debug/buildinfo: read this binary's own build info.
 const info = buildinfo.ReadFile(os.Executable());
