@@ -1883,14 +1883,17 @@ export function buildIosOutput(
 
   if (!isIpa) {
     const derivedDir = path.join(buildDir, 'DerivedData');
+    // (xcodebuild requires -scheme with -derivedDataPath; the project ships a shared scheme)
     const args: string[] = useWorkspace
       ? ['-workspace', workspacePath, '-scheme', productName]
-      : ['-project', projectPath, '-target', productName];
+      : ['-project', projectPath, '-scheme', productName];
     args.push(
       '-configuration',
       configName,
       '-sdk',
       cfg.sdk,
+      '-destination',
+      cfg.sdk === 'iphonesimulator' ? 'generic/platform=iOS Simulator' : 'generic/platform=iOS',
       '-derivedDataPath',
       derivedDir,
       `ARCHS=${cfg.archs.join(' ')}`
