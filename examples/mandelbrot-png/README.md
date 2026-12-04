@@ -4,7 +4,7 @@ Renders the Mandelbrot set and writes it as a PNG. The PNG encoder is about
 40 lines of TypeScript on top of `node:zlib` (`deflateSync` for the pixel
 data, `crc32` for the chunk checksums). The program needs no image library,
 no native addon such as `sharp` or `canvas`, and no `node_modules`: the
-compiled binary is a single 6.0 MB file.
+compiled binary is a single 6.1 MB file.
 
 Demonstrates: a tight floating-point loop, a function returning a tuple that
 the caller destructures, `Uint8Array` / `DataView` big-endian writes,
@@ -19,7 +19,7 @@ With Node.js:
 
 ```sh
 node main.ts 1920 1080 mandelbrot.png
-# Rendered 1920x1080 in 533 ms, encoded 416056 bytes in 50 ms -> mandelbrot.png
+# Rendered 1920x1080 in 382 ms, encoded 416056 bytes in 25 ms -> mandelbrot.png
 ```
 
 With TypeNative:
@@ -27,7 +27,7 @@ With TypeNative:
 ```sh
 npx typenative --source main.ts --output dist/mandelbrot.exe
 ./dist/mandelbrot.exe 1920 1080 mandelbrot.png
-# Rendered 1920x1080 in 534 ms, encoded 418872 bytes in 46 ms -> mandelbrot.png
+# Rendered 1920x1080 in 393 ms, encoded 556631 bytes in 22 ms -> mandelbrot.png
 ```
 
 From a checkout of this repository:
@@ -51,13 +51,13 @@ TypeNative 0.8.0, default (non-`--release`) build.
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 454.55 ms | 460.04 ms | 459.90 ms | 467.52 ms |
-| TypeNative | 413.38 ms | 416.95 ms | 431.55 ms | 563.46 ms |
+| Node.js    | 489.12 ms | 501.12 ms | 503.87 ms | 531.88 ms |
+| TypeNative | 445.51 ms | 455.33 ms | 469.59 ms | 608.18 ms |
 
 **TypeNative is 1.1x faster end to end** (median). There's no JIT warm-up.
 The render loop itself takes about the same time in both runtimes. V8 compiles a tight float loop like the escape-time
 iteration into machine code about as good as Go's. The difference is mostly
 Node's startup. For recursion and
 call-heavy code the compute gap is larger (see [fibonacci](../fibonacci/),
-2.1x). This example's main advantage is distribution: one dependency-free
+2.0x). This example's main advantage is distribution: one dependency-free
 binary that writes images.

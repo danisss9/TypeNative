@@ -88,15 +88,15 @@ TypeNative 0.8.0, default (non-`--release`) build.
 
 | Spawn → first page | min       | median    | mean      | max       |
 |--------------------|-----------|-----------|-----------|-----------|
-| Node.js            | 82.40 ms  | 84.57 ms  | 94.06 ms  | 151.78 ms |
-| TypeNative         | 21.97 ms  | 24.90 ms  | 27.93 ms  | 61.11 ms  |
+| Node.js            | 84.56 ms  | 99.77 ms  | 98.13 ms  | 119.43 ms |
+| TypeNative         | 38.75 ms  | 53.22 ms  | 51.31 ms  | 87.47 ms  |
 
 | Resident memory | min      | median   | mean     | max      |
 |-----------------|----------|----------|----------|----------|
-| Node.js         | 69.8 MiB | 71.7 MiB | 71.5 MiB | 72.1 MiB |
-| TypeNative      | 6.8 MiB  | 10.5 MiB | 8.7 MiB  | 10.8 MiB |
+| Node.js         | 70.0 MiB | 71.7 MiB | 71.5 MiB | 71.9 MiB |
+| TypeNative      | 6.8 MiB  | 10.8 MiB | 8.8 MiB  | 10.8 MiB |
 
-**TypeNative serves the first page 3.4x sooner and uses 6.8x less memory**
+**TypeNative serves the first page 1.9x sooner and uses 6.7x less memory**
 (median). The app is a single 15.2 MiB binary with the UI included. An Electron
 build of the same app would ship about 100 MiB of Chromium and Node. This app uses
 the webview the OS already has, and its backend idles at about 11 MiB.

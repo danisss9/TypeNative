@@ -94,27 +94,27 @@ Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 122.83 ms | 127.25 ms | 129.51 ms | 147.86 ms |
-| TypeNative | 8.34 ms   | 9.12 ms   | 10.24 ms  | 46.08 ms  |
+| Node.js    | 104.01 ms | 106.54 ms | 107.66 ms | 116.66 ms |
+| TypeNative | 8.55 ms   | 9.29 ms   | 10.60 ms  | 48.59 ms  |
 
 (b) `yaml --json < manifests.yaml` (10.0 MB), 5 runs each:
 
 | Runtime    | min       | median    | mean      | max       | MB/s (median) |
 | ---------- | --------- | --------- | --------- | --------- | ------------- |
-| Node.js    | 882.83 ms | 906.10 ms | 911.08 ms | 953.11 ms | 11.04         |
-| TypeNative | 809.82 ms | 823.87 ms | 822.00 ms | 837.30 ms | 12.14         |
+| Node.js    | 850.66 ms | 869.76 ms | 868.45 ms | 883.22 ms | 11.50         |
+| TypeNative | 805.15 ms | 807.71 ms | 811.90 ms | 823.98 ms | 12.38         |
 
-**Per call, TypeNative is 14.0x faster** (9.1 ms vs 127.3 ms, median). Node's
+**Per call, TypeNative is 11.5x faster** (9.3 ms vs 106.5 ms, median). Node's
 cost here is mostly startup. It loads and type-strips the 78 TypeScript
 files on every run before it reads a byte of input. That's what you feel
 when a tool calls the converter once per file.
 
-**On bulk throughput, TypeNative is 1.1x faster** (824 ms vs 906 ms, median;
-12.1 vs 11.0 MB/s). Both runtimes take the split-and-workers path for this input, so
+**On bulk throughput, TypeNative is 1.1x faster** (808 ms vs 870 ms, median;
+12.4 vs 11.5 MB/s). Both runtimes take the split-and-workers path for this input, so
 Node pays six worker startups while the native binary pays almost none; that
 largely cancels the native single-process deficit in this benchmark. Without
 the workers, the native process takes about 3.1 s for the same 10 MB against
-Node's 1.5 s.
+Node's 1.3 s.
 Once V8's JIT has warmed up, it runs this dynamic object-heavy code faster:
 the library passes structural object types and unions (`Scalar | YAMLMap |
 YAMLSeq | Pair`, CST tokens) that TypeNative holds as `interface{}`, so the

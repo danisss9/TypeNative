@@ -52,10 +52,10 @@ TypeNative 0.8.0, default (non-`--release`) build.
 
 | Runtime    | min        | median     | mean       | max        |
 |------------|------------|------------|------------|------------|
-| Node.js    | 44.38 ms   | 46.38 ms   | 48.39 ms   | 62.61 ms   |
-| TypeNative | 4.20 ms    | 4.70 ms    | 7.80 ms    | 95.88 ms   |
+| Node.js    | 46.38 ms   | 57.57 ms   | 56.06 ms   | 65.95 ms   |
+| TypeNative | 4.89 ms    | 5.47 ms    | 9.02 ms    | 110.69 ms  |
 
-**TypeNative starts 9.9x faster** (median). The compiled binary is a
+**TypeNative starts 10.5x faster** (median). The compiled binary is a
 self-contained 3.1 MB executable: there is no runtime to boot, no module
 system to initialize, and no JIT to warm up, so process-to-output latency is
 an order of magnitude lower. For CLI tools that are invoked frequently, this

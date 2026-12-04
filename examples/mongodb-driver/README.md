@@ -107,57 +107,57 @@ runs, and fails immediately if any output ever differs:
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
 Node.js v26.13.0, Go 1.27.4, TypeNative 0.8.0, default (non-`--release`) build.
-Binary size: **27.40 MB** (compiled in 15.5 s).
+Binary size: **27.71 MB** (compiled in 6.6 s).
 
 ### (a) Cold-start CLI: `ping` (20 runs, live TCP OP_MSG)
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 148.74 ms | 151.68 ms | 151.75 ms | 159.86 ms |
-| TypeNative |  28.14 ms |  29.00 ms |  29.33 ms |  31.38 ms |
+| Node.js    | 150.45 ms | 153.86 ms | 153.95 ms | 161.83 ms |
+| TypeNative |  28.61 ms |  30.20 ms |  30.29 ms |  32.19 ms |
 
-**TypeNative is 5.23x faster** (29.00 ms vs 151.68 ms median).
+**TypeNative is 5.09x faster** (30.20 ms vs 153.86 ms median).
 
 ### (b) End-to-end CLI: `crud` (20 runs, 10 OP_MSG ops/run)
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 154.28 ms | 157.35 ms | 157.40 ms | 160.55 ms |
-| TypeNative |  34.78 ms |  35.70 ms |  36.20 ms |  41.22 ms |
+| Node.js    | 156.93 ms | 159.09 ms | 159.28 ms | 161.93 ms |
+| TypeNative |  35.96 ms |  37.11 ms |  37.08 ms |  39.18 ms |
 
-**TypeNative is 4.41x faster** (35.70 ms vs 157.35 ms median).
+**TypeNative is 4.29x faster** (37.11 ms vs 159.09 ms median).
 
 ### (c) BSON serialize + deserialize: `bson-bench 5000` (1.73 MB/run, 5 runs)
 
 | Runtime    | min       | median    | mean      | max       | Throughput   |
 | ---------- | --------- | --------- | --------- | --------- | ------------ |
-| Node.js    | 175.64 ms | 177.56 ms | 179.09 ms | 187.26 ms | 28,160 doc/s |
-| TypeNative | 151.90 ms | 155.25 ms | 156.73 ms | 163.59 ms | 32,206 doc/s |
+| Node.js    | 172.56 ms | 173.35 ms | 173.44 ms | 174.07 ms | 28,843 doc/s |
+| TypeNative | 154.01 ms | 155.19 ms | 156.45 ms | 160.92 ms | 32,219 doc/s |
 
-**TypeNative is 1.14x faster** (32,206 vs 28,160 docs/s median).
+**TypeNative is 1.12x faster** (32,219 vs 28,843 docs/s median).
 
 ### (d) Warm OP_MSG throughput: `bench-wire 500` (2,000 commands/run, 5 runs)
 
 | Runtime    | min       | median    | mean      | max       | Throughput  |
 | ---------- | --------- | --------- | --------- | --------- | ----------- |
-| Node.js    | 352.45 ms | 353.61 ms | 355.83 ms | 361.42 ms | 5,656 cmd/s |
-| TypeNative | 793.34 ms | 796.39 ms | 799.30 ms | 807.92 ms | 2,511 cmd/s |
+| Node.js    | 351.72 ms | 358.61 ms | 357.00 ms | 363.26 ms | 5,577 cmd/s |
+| TypeNative | 781.01 ms | 788.29 ms | 788.66 ms | 795.20 ms | 2,537 cmd/s |
 
-**TypeNative runs at 0.44x Node's warm throughput** (2,511 vs 5,656 cmds/s).
+**TypeNative runs at 0.45x Node's warm throughput** (2,537 vs 5,577 cmds/s).
 
 ### Interpreting the numbers
 
-- **CLI startup & short-lived jobs (4.4x–5.2x faster):** Node.js spends ~150 ms
+- **CLI startup & short-lived jobs (4.3x–5.1x faster):** Node.js spends ~150 ms
   loading, parsing, and JIT-initializing the 164-module driver graph on every
   invocation, whereas the native binary has the entire driver compiled ahead of
-  time. On Windows, ~20–25 ms of TypeNative's 29.0 ms cold `ping` is spent
+  time. On Windows, ~20–25 ms of TypeNative's 30.2 ms cold `ping` is spent
   inside `os.release()` (which spawns `cmd /c ver` once during handshake client
   metadata construction), leaving under ~10 ms for startup and the TCP
   handshake + `ping` itself.
-- **CPU-bound BSON (1.14x faster):** Pure BSON serialization and
+- **CPU-bound BSON (1.12x faster):** Pure BSON serialization and
   deserialization across 5,000 nested documents runs slightly faster natively
   than V8 even on a sustained 1.73 MB batch.
-- **Long-lived warm OP_MSG loop (0.44x):** Inside a hot sequential loop of
+- **Long-lived warm OP_MSG loop (0.45x):** Inside a hot sequential loop of
   2,000 wire commands, the driver allocates a fresh `onData` async generator,
   `readMany` async generator, `TimeoutContext`, and dynamic `Document` option
   bags on every command. V8's inline caches and single-threaded microtask queue

@@ -94,28 +94,28 @@ checks that the two HTML outputs are identical:
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
 Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default
-(non-`--release`) build. The binary is 10.5 MB.
+(non-`--release`) build. The binary is 10.6 MB.
 
 (a) `marked < README.md` (3.5 KB), 30 runs each:
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 108.50 ms | 114.44 ms | 115.85 ms | 128.62 ms |
-| TypeNative | 11.94 ms  | 12.77 ms  | 14.09 ms  | 48.11 ms  |
+| Node.js    | 104.10 ms | 106.87 ms | 109.34 ms | 123.95 ms |
+| TypeNative | 12.64 ms  | 13.38 ms  | 14.63 ms  | 51.71 ms  |
 
 (b) `marked < generated.md` (10.0 MB, 114,893 lines), 5 runs each:
 
 | Runtime    | min       | median    | mean      | max       | MB/s (median) |
 | ---------- | --------- | --------- | --------- | --------- | ------------- |
-| Node.js    | 600.08 ms | 617.04 ms | 614.98 ms | 632.35 ms | 16.21         |
-| TypeNative | 557.05 ms | 565.71 ms | 569.66 ms | 584.99 ms | 17.68         |
+| Node.js    | 600.18 ms | 605.96 ms | 606.72 ms | 613.78 ms | 16.50         |
+| TypeNative | 563.30 ms | 567.38 ms | 566.33 ms | 569.25 ms | 17.63         |
 
-**Per call, TypeNative is 9.0x faster** (12.8 ms vs 114.4 ms, median). Node's
+**Per call, TypeNative is 8.0x faster** (13.4 ms vs 106.9 ms, median). Node's
 cost here is mostly startup: it loads and type-strips the 13 TypeScript files
 and compiles marked's regexes on every run. That's what you feel when a docs
 build or a hook renders one file per process.
 
-**On bulk throughput, TypeNative is 1.1x faster** (566 ms vs 617 ms). A
+**On bulk throughput, TypeNative is 1.1x faster** (567 ms vs 606 ms). A
 loaded document is cut before top-level ATX headings that follow a blank line
 and are outside a code fence; up to six worker processes each parse one
 contiguous run of sections, and their HTML is concatenated. Parsing the
@@ -128,8 +128,8 @@ their behavior is unchanged. The workers pass their assignment in `workerData`
 and return gzipped HTML through one temporary file: the worker IPC carries a
 single compact message, not several megabytes.
 
-**A single process is still about 1.6x slower than Node on 10 MB** (1.92 s vs
-1.22 s). The
+**A single process is still about 1.7x slower than Node on 10 MB** (1.90 s vs
+1.13 s). The
 parallel path is what closes the gap; per section the remaining cost is
 TypeNative's regex VM, which interprets marked's patterns where V8's Irregexp
 compiles them to machine code, plus the object and match-array allocation each

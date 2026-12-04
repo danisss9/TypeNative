@@ -95,7 +95,7 @@ and checks that the two outputs are identical:
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
 Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default
-(non-`--release`) build. The binary is 19.4 MB. Node runs the compiler as
+(non-`--release`) build. The binary is 19.5 MB. Node runs the compiler as
 precompiled JavaScript (see [Run it](#run-it)); that build is done once,
 before timing.
 
@@ -103,26 +103,26 @@ before timing.
 
 | Runtime    | min       | median      | mean        | max         |
 | ---------- | --------- | ----------- | ----------- | ----------- |
-| Node.js    | 216.42 ms | 219.47 ms   | 222.00 ms   | 287.50 ms   |
-| TypeNative | 38.81 ms  | 40.31 ms    | 41.35 ms    | 77.64 ms    |
+| Node.js    | 219.57 ms | 222.83 ms   | 223.21 ms   | 231.80 ms   |
+| TypeNative | 38.87 ms  | 41.26 ms    | 42.51 ms    | 80.95 ms    |
 
 (b) `ng-compile generated.component.html`, 5 runs per size (medians):
 
 | Template           | Node.js  | TypeNative | TypeNative vs Node |
 | ------------------ | -------- | ---------- | ------------------ |
-| 9 KB, 186 lines    | 252 ms   | 66 ms      | 3.8x faster        |
-| 16 KB, 362 lines   | 271 ms   | 90 ms      | 3.0x faster        |
-| 32 KB, 706 lines   | 311 ms   | 144 ms     | 2.2x faster        |
-| 65 KB, 1,388 lines | 383 ms   | 261 ms     | 1.5x faster        |
+| 9 KB, 186 lines    | 254 ms   | 64 ms      | 4.0x faster        |
+| 16 KB, 362 lines   | 275 ms   | 86 ms      | 3.2x faster        |
+| 32 KB, 706 lines   | 317 ms   | 130 ms     | 2.4x faster        |
+| 65 KB, 1,388 lines | 389 ms   | 227 ms     | 1.7x faster        |
 
-**Per call, TypeNative is 5.4x faster** (40 ms vs 219 ms, median). Almost
+**Per call, TypeNative is 5.4x faster** (41 ms vs 223 ms, median). Almost
 all of both times is fixed: a one-line template takes about as long. Node
 spends it loading and evaluating the compiler's 233 modules before it
-compiles anything. The native binary's 40 ms is mostly the compiler's own
+compiles anything. The native binary's 41 ms is mostly the compiler's own
 module setup, such as the DOM schema and entity tables.
 
 **The native binary is faster at every size measured, including 65 KB
-(1.5x).** Past startup, compiling costs about 3–4 ms per KB natively against
+(1.7x).** Past startup, compiling costs about 3 ms per KB natively against
 about 2–3 ms per KB under V8's JIT, so the gap narrows as templates grow. Most
 of the 64 KB run is the compiler's operation traversal: its 74 phases each
 iterate the operation lists (`OpList`), and the garbage collector scans the
@@ -132,7 +132,8 @@ typed op field (`op.handlerOps`, `op.trackByOps`) went through reflection to
 its `*[Symbol.iterator]()` channel, one goroutine per list. `TnToArray` now
 recognizes the generator's push form directly (`Symbol_iterator__seq`) and
 iterates it in place, with no reflection, channel or goroutine per list; the
-64 KB run fell from about 600 ms to about 320 ms.
+64 KB run fell from about 600 ms to about 320 ms (about 230 ms in the latest
+run).
 
 A template whose sections all share the root view is another matter: Angular
 copies every `@let` and `#ref` of a view into each of its child views, so with

@@ -32,7 +32,7 @@ With Node.js:
 ```sh
 node main.ts 35
 # fib(35) = 9227465
-# computed in 94.81 ms
+# computed in 66.15 ms
 ```
 
 With TypeNative (compile to a native binary and run it):
@@ -41,7 +41,7 @@ With TypeNative (compile to a native binary and run it):
 npx typenative --source main.ts --output dist/fib.exe
 ./dist/fib.exe 35
 # fib(35) = 9227465
-# computed in 50.16 ms
+# computed in 31.59 ms
 ```
 
 From a checkout of this repository, use the local CLI instead of `npx`:
@@ -68,17 +68,17 @@ Compute time, `fib(35)` over 15 runs (measured in-program):
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 66.61 ms  | 67.85 ms  | 68.01 ms  | 70.00 ms  |
-| TypeNative | 31.50 ms  | 32.53 ms  | 32.92 ms  | 38.61 ms  |
+| Node.js    | 66.79 ms  | 68.15 ms  | 68.41 ms  | 73.91 ms  |
+| TypeNative | 31.98 ms  | 34.09 ms  | 33.74 ms  | 35.70 ms  |
 
 Total wall time per run, including startup (spawn to exit):
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 116.62 ms | 118.82 ms | 121.67 ms | 136.53 ms |
-| TypeNative | 36.94 ms  | 38.33 ms  | 45.72 ms  | 150.24 ms |
+| Node.js    | 119.09 ms | 121.72 ms | 122.85 ms | 131.75 ms |
+| TypeNative | 38.51 ms  | 40.42 ms  | 47.25 ms  | 140.39 ms |
 
-**TypeNative computes 2.1x faster** and finishes the whole run **3.1x
+**TypeNative computes 2.0x faster** and finishes the whole run **3.0x
 faster**. The recursive calls, arithmetic, and number boxing all compile
 ahead of time to native machine code via Go, while V8 must tier up through
 its JIT before it reaches comparable speed — and never reaches it here, since

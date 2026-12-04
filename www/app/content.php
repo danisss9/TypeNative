@@ -9,27 +9,27 @@ declare(strict_types=1);
 // Update them together when a release changes the published results.
 
 $benchmarks = [
-    new Benchmark('yaml-cli', 'per call', '127.3 ms', '9.1 ms', 14.0),
-    new Benchmark('tsc', 'startup (--version)', '171.9 ms', '14.9 ms', 11.6),
-    new Benchmark('todo-cli', 'per command', '52.1 ms', '5.0 ms', 10.4),
-    new Benchmark('hello-world', 'startup', '46.4 ms', '4.7 ms', 9.9),
-    new Benchmark('marked-cli', 'per call', '114.4 ms', '12.8 ms', 9.0),
-    new Benchmark('angular-templates', 'per template', '219.5 ms', '40.3 ms', 5.4),
-    new Benchmark('mongodb-driver', 'ping command', '151.7 ms', '29.0 ms', 5.2),
-    new Benchmark('desktop-notes', 'launch to first page', '84.6 ms', '24.9 ms', 3.4),
-    new Benchmark('react-compiler', 'per file', '353.7 ms', '104.7 ms', 3.4),
-    new Benchmark('dupe-finder', 'scan of 2,000 files', '652.5 ms', '202.8 ms', 3.2),
-    new Benchmark('fibonacci', 'compute, fib(35)', '67.9 ms', '32.5 ms', 2.1),
-    new Benchmark('json-server', 'GET requests per second', '57k', '93k', 1.6),
-    new Benchmark('mandelbrot-png', 'render', '460.0 ms', '417.0 ms', 1.1),
-    new Benchmark('openai-chat', 'per streamed answer', '769.9 ms', '692.1 ms', 1.1),
+    new Benchmark('yaml-cli', 'per call', '106.5 ms', '9.3 ms', 11.5),
+    new Benchmark('hello-world', 'startup', '57.6 ms', '5.5 ms', 10.5),
+    new Benchmark('tsc', 'startup (--version)', '148.5 ms', '14.4 ms', 10.3),
+    new Benchmark('todo-cli', 'per command', '58.7 ms', '6.0 ms', 9.7),
+    new Benchmark('marked-cli', 'per call', '106.9 ms', '13.4 ms', 8.0),
+    new Benchmark('angular-templates', 'per template', '222.8 ms', '41.3 ms', 5.4),
+    new Benchmark('mongodb-driver', 'ping command', '153.9 ms', '30.2 ms', 5.1),
+    new Benchmark('react-compiler', 'per file', '355 ms', '100 ms', 3.6),
+    new Benchmark('dupe-finder', 'scan of 2,000 files', '647.0 ms', '219.5 ms', 2.9),
+    new Benchmark('fibonacci', 'compute, fib(35)', '68.2 ms', '34.1 ms', 2.0),
+    new Benchmark('desktop-notes', 'launch to first page', '99.8 ms', '53.2 ms', 1.9),
+    new Benchmark('json-server', 'GET requests per second', '51k', '85k', 1.7),
+    new Benchmark('mandelbrot-png', 'render', '501.1 ms', '455.3 ms', 1.1),
+    new Benchmark('openai-chat', 'per streamed answer', '779.3 ms', '701.2 ms', 1.1),
 ];
 
 return [
     'meta' => [
         'title' => 'TypeNative · Write TypeScript, ship native binaries',
         'description' => 'TypeNative compiles TypeScript to Go and builds one self-contained native executable. '
-            . 'No Node.js runtime, no bundler: about 9× faster startup and a fraction of the memory.',
+            . 'No Node.js runtime, no bundler: about 10× faster startup and a fraction of the memory.',
     ],
 
     'nav' => [
@@ -133,15 +133,15 @@ return [
     ],
 
     'stats' => [
-        ['9.9×', 'faster startup than Node.js', 'hello-world: 4.7 ms vs 46.4 ms'],
-        ['6.8×', 'less memory for a desktop app', 'desktop-notes: 10.5 MiB vs 71.7 MiB'],
-        ['1.6×', "Node's HTTP throughput", 'json-server: 93k vs 57k GET req/s'],
+        ['10.5×', 'faster startup than Node.js', 'hello-world: 5.5 ms vs 57.6 ms'],
+        ['6.7×', 'less memory for a desktop app', 'desktop-notes: 10.8 MiB vs 71.7 MiB'],
+        ['1.7×', "Node's HTTP throughput", 'json-server: 85k vs 51k GET req/s'],
         ['794', 'conformance probes', 'run in CI on Linux, macOS and Windows'],
     ],
 
     'features' => [
         ['file', 'Ship one file', 'The output is a single self-contained executable: no Node.js install, no <code>node_modules</code>, no bundler. Copy it to a server and run it.'],
-        ['bolt', 'Start instantly', 'No runtime to boot and no JIT to warm up. A hello world starts in about 5 ms instead of 45 ms, which you feel in every CLI invocation.'],
+        ['bolt', 'Start instantly', 'No runtime to boot and no JIT to warm up. A hello world starts in about 5 ms instead of 58 ms, which you feel in every CLI invocation.'],
         ['gauge', 'Run faster', 'Compiled ahead of time to machine code through Go. Recursive <code>fib(35)</code> runs about 2× faster than Node, and hashing a directory tree about 3× faster.'],
         ['braces', 'Keep your TypeScript', 'Same syntax, same types, and Node’s own APIs (<code>node:fs</code>, <code>node:http</code>, <code>node:crypto</code>…) with Node’s signatures. The examples run unchanged under both.'],
         ['plug', 'Reach into Go', 'Import any Go package directly, as in <code>import { Println } from \'go:fmt\'</code>, when you need something Node doesn’t have.'],
@@ -167,28 +167,28 @@ return [
             'example' => 'tsc',
             'text' => 'The full upstream TypeScript 6.0.3 compiler (~178K lines, 81 files): type-checking, emit, <code>.d.ts</code>, incremental, <code>--build</code> and <code>--watch</code>.',
             'parity' => ['23 / 23', 'end-to-end workloads identical to Node'],
-            'speed' => ['11.6×', 'faster cold CLI startup'],
+            'speed' => ['10.3×', 'faster cold CLI startup'],
         ],
         [
             'name' => 'yaml',
             'example' => 'yaml-cli',
             'text' => 'The <code>yaml</code> package’s own command-line tool, compiled from its unmodified npm source.',
             'parity' => ['1,608 / 1,608', 'yaml-test-suite cases identical to Node'],
-            'speed' => ['14.0×', 'faster per call'],
+            'speed' => ['11.5×', 'faster per call'],
         ],
         [
             'name' => 'marked',
             'example' => 'marked-cli',
             'text' => 'The <code>marked</code> Markdown compiler and its CLI, compiled from unmodified source.',
             'parity' => ['2,859 / 2,859', 'spec cases identical to Node'],
-            'speed' => ['9.0×', 'faster per call'],
+            'speed' => ['8.0×', 'faster per call'],
         ],
         [
             'name' => 'mongodb',
             'example' => 'mongodb-driver',
             'text' => 'The official <code>mongodb</code> 7.9 driver and <code>bson</code> (164 files), speaking live TCP OP_MSG and EJSON.',
             'parity' => ['13 / 13', 'BSON, EJSON and wire-protocol cases identical'],
-            'speed' => ['5.2×', 'faster per ping'],
+            'speed' => ['5.1×', 'faster per ping'],
         ],
         [
             'name' => '@angular/compiler',
@@ -202,7 +202,7 @@ return [
             'example' => 'react-compiler',
             'text' => '<code>babel-plugin-react-compiler</code> with Babel and zod, about 470 files, compiling components to auto-memoized output.',
             'parity' => ['15 / 15', 'parity fixtures identical, errors included'],
-            'speed' => ['3.4×', 'faster per file'],
+            'speed' => ['3.6×', 'faster per file'],
         ],
     ],
     'selfHost' => 'TypeNative’s own source builds into a native <code>typenative</code> binary that needs no Node.js and emits the same Go as the npm package.',
@@ -287,7 +287,7 @@ return [
         ],
         [
             'Is it always faster than Node.js?',
-            'No. The clearest wins are startup (about 9×) and memory (about a seventh of Node’s for a desktop app). Long-running hot loops over very dynamic code, such as <code>any</code>-typed values or class accessors, can be slower than V8’s JIT. The <a href="' . e(Site::repo('performance/')) . '">performance probes</a> track which paths are faster and which are slower.',
+            'No. The clearest wins are startup (about 10×) and memory (about a seventh of Node’s for a desktop app). Long-running hot loops over very dynamic code, such as <code>any</code>-typed values or class accessors, can be slower than V8’s JIT. The <a href="' . e(Site::repo('performance/')) . '">performance probes</a> track which paths are faster and which are slower.',
         ],
         [
             'Can I build Android and iOS apps with Capacitor or Cordova plugins?',

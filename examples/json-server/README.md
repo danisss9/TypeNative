@@ -105,27 +105,27 @@ with it both servers would simply tie at the client's limit.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
 TypeNative 0.8.0, default (non-`--release`) build, client
-and server on the same machine. Re-run variation is about ±20%; across runs
-TypeNative was 1.6–1.7x Node on GET and 1.4–1.8x on POST.
+and server on the same machine. Re-run variation is about ±20%; in this run
+TypeNative was 1.7x Node on both GET and POST.
 
 | Runtime    | Endpoint    |  req/s | p50 (ms) | p99 (ms) |
 |------------|-------------|-------:|---------:|---------:|
-| Node.js    | GET /todos  |  56849 |     0.25 |     0.71 |
-| TypeNative | GET /todos  |  93022 |     0.16 |     0.47 |
-| Node.js    | POST /todos |  58367 |     0.23 |     0.51 |
-| TypeNative | POST /todos | 101187 |     0.14 |     0.47 |
+| Node.js    | GET /todos  |  51091 |     0.27 |     0.81 |
+| TypeNative | GET /todos  |  84734 |     0.17 |     0.53 |
+| Node.js    | POST /todos |  55620 |     0.25 |     0.57 |
+| TypeNative | POST /todos |  97279 |     0.14 |     0.47 |
 
-**TypeNative serves ~1.6x more GET and ~1.7x more POST requests per second
+**TypeNative serves ~1.7x more GET and ~1.7x more POST requests per second
 here**, with lower median latency on both routes. The compiled server reads
 requests and writes
 responses on each connection's goroutine, and a handler that answers
 synchronously (`writeHead` + `end`, as both routes do) builds the response
 bytes right there, in one write: it never queues an operation for the event
 loop, which keeps the per-request hand-off to JavaScript to a single baton
-pass. JavaScript still runs one thing at a time, but at 93–101k req/s the
+pass. JavaScript still runs one thing at a time, but at 85–97k req/s the
 parallel socket I/O and HTTP handling stay ahead of that one thread.
 
-On top of that, the binary starts in a few milliseconds instead of ~45 ms and
-is a single 13.5 MB executable with zero dependencies — `scp` it to a server and
+On top of that, the binary starts in a few milliseconds instead of ~57 ms and
+is a single 13.6 MB executable with zero dependencies — `scp` it to a server and
 run it, no Node install, no `node_modules` — and CPU-heavy work inside a
 handler runs ~2x faster (see the [fibonacci example](../fibonacci/README.md)).
