@@ -5,17 +5,53 @@ All notable changes to TypeNative will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-04
 
 ### Added
 
 - **Untyped JavaScript libraries behind `--allow-js`:**
-  - Plain JavaScript / CommonJS packages and relative `.js` / `.mjs` / `.cjs` files without type declarations now compile with `--allow-js`. Their imports are typed `any` (TS7016 is accepted).
-  - The code runs on dynamic values, so each untyped file compiled prints a warning that it is slower than TypeScript.
-  - Without the flag, the build stops with a hint to use it. With `--no-typecheck`, it reports an explicit error instead of silently dropping the import.
-  - JavaScript with declarations (`types` / `typings`, a sibling `.d.ts`, `@types/<name>`, a local `declare module`) compiles as before, with no flag.
+  - Plain JavaScript / CommonJS packages and relative `.js` / `.mjs` / `.cjs`
+    files without type declarations now compile with `--allow-js`. Their
+    imports are typed `any` (TS7016 is accepted).
+  - The code runs on dynamic values, so each untyped file compiled prints a
+    warning that it is slower than TypeScript.
+  - Without the flag, the build stops with a hint to use it. With
+    `--no-typecheck`, it reports an explicit error instead of silently dropping
+    the import.
+  - JavaScript with declarations (`types` / `typings`, a sibling `.d.ts`,
+    `@types/<name>`, a local `declare module`) compiles as before, with no flag.
   - npm resolution also reads `exports` and `.mjs` / `.cjs` entries.
-
+- **Android WebView application compilation (`@webviewjs/webview`):** compile
+  TypeScript WebView apps into standalone Android Studio / Gradle projects
+  (`--emit-android <dir>`) or directly into signed APKs (`--output app.apk`)
+  with zero CGO and no Android NDK required.
+  - Added `nodeWebviewOS@android` Go backend in `src/node/webview.ts` talking
+    to a zero-dependency Java `MainActivity` (`android.webkit.WebView`) over an
+    authenticated loopback TCP NDJSON bridge (`loadUrl`, `loadHtml`,
+    `evaluateScript`, `initScript`, `reload`, `zoom`, `expose()` RPC,
+    `onIpcMessage()`, `registerProtocol()` via `shouldInterceptRequest()`,
+    `Notification`, `openFileDialog()`, `setFullscreen()`,
+    `setContentProtection()`, and resize/close lifecycle events).
+  - Added `src/android.ts` with multi-ABI pure-Go static binary packaging
+    (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), Gradle project generation,
+    offline direct APK assembly (`aapt2` + `javac` + `d8` + `zipalign` +
+    `apksigner`), and CLI/JSON configuration (`--target android`,
+    `--android-id`, `--android-name`, `--android-icon`, `--android-config`).
+  - Added `examples/android-hello`, `docs/android-webview.md`, CLI docs, and
+    automated build + live mock bridge test suite (`scripts/test-android.mjs`).
+- **iOS WebView application compilation (`--emit-ios`, `.app` / `.ipa`):**
+  compile TypeScript WebView apps into Xcode projects (`--emit-ios <dir>`) or
+  directly into `.app` / `.ipa` bundles on macOS (`--output app.app` /
+  `app.ipa`, with a clear diagnostic elsewhere).
+  - Runs the TypeScript/Go program in-process as a C archive (`libtnapp.a`,
+    `go build -buildmode=c-archive`) launched by a Swift `ViewController`
+    hosting `WKWebView` over the shared authenticated loopback TCP NDJSON
+    mobile bridge (`TYPENATIVE_<OS>_BRIDGE` / `_TOKEN`); `os.platform()`
+    reports `"ios"` under the iOS host.
+  - Added `--ios-id`, `--ios-name`, `--ios-icon`, and `--ios-config`
+    (`ios.json`) metadata options, `examples/ios-hello`, `docs/ios-webview.md`,
+    and automated emission + bridge verification (`scripts/test-ios.mjs`,
+    `npm run test:ios`).
 - **Capacitor & Cordova runtime host for Android and iOS (`--capacitor`):**
   opt-in Capacitor host integration for mobile `@webviewjs/webview` apps,
   auto-enabled whenever Capacitor or Cordova plugins are installed in
@@ -42,6 +78,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     CocoaPods-only plugins are present.
   - Added automated Capacitor & Cordova verification suite
     (`scripts/test-capacitor.mjs`, `npm run test:capacitor`).
+- **Mobile config scaffolding (`add android` / `add ios`):** added
+  `typenative add android` and `typenative add ios` commands to create starter
+  `android.json` / `ios.json` files (inferring `appName` and
+  `appId`/`bundleId` from `package.json` or the directory name, with
+  `--android-*`/`--ios-*` and `--output` overrides, refusing to overwrite
+  existing files).
+- **Embedded native desktop WebViews on macOS and Linux (`@webviewjs/webview`):**
+  added pure-Go (`purego`, zero cgo) embedded **WKWebView** (`NSWindow` +
+  `WKWebView`) on macOS and **WebKitGTK** (`libwebkit2gtk-4.1` / `4.0` + GTK 3)
+  on Linux in `src/node/webview_desktop.ts`, supporting navigation/scripting,
+  IPC (`window.ipc.postMessage` / `expose`), custom protocols, native menus,
+  `openFileDialog`, and native window controls across Windows, macOS, and Linux
+  (falling back to Chrome/Edge/Chromium app mode when no native runtime is
+  present).
+- **Upstream TypeScript compiler (`tsc` 6.0.3) example (`examples/tsc`):**
+  compiles the full unmodified upstream TypeScript 6.0.3 compiler (81 files,
+  ~178K lines) natively into a single Go binary (`47.3 MB`) with a 23-case
+  byte-for-byte parity harness against Node.js (`23/23`) and a 6-workload
+  benchmark comparing Node.js `tsc`, TypeNative `tsc`, and TypeScript 7
+  (`tsgo`).
+- **CLI environment checks and scaffolding flags:** `--new` now checks Node.js
+  and Go versions (prompting to continue if missing or outdated) and runs
+  `npm install` automatically; added `--skip-checks` and `--skip-install` to
+  bypass them.
+- **Android emulator and iOS simulator conformance suites:** added
+  `npm run conformance:android` / `npm run conformance:ios` and CI matrix jobs
+  running the conformance suite on an Android emulator and iOS simulator.
 
 ### Changed
 
@@ -62,41 +125,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated `scripts/bootstrap-check.mjs` to verify both the Node vs native
     byte-for-byte Go fixpoint (158 Go files) and type-check parity across
     default `types/` and standard-lib `tsconfig.json` projects.
-- **`tsc` & dynamic runtime performance and memory (`src/transpiler.ts`):**
-  - **Compact `TnMap` layout & shape caches:** moved rare dictionary/accessor
-    fields into a lazy `dict *tnMapDict[K, V]` pointer (shrinking `TnMap` from
-    152 B to 72 B / 5-pointer `ptrdata`), added dense typed `tnShapeSlot`
-    (`nums []float64` + `vals []interface{}`) with monotonic `generalize()`,
-    `tnFlagHasAccessor`, 32K `tnMegaCache`, and `ic.t0` transition caching on
-    `TnSetFloatIC`.
-  - **Inline caches & dynamic expression fast paths:** lowered numeric/enum
-    int32 `switch` statements to Go jump tables (`TnGetSwitchIntIC`,
-    `TnSwitchInt`), added strict equality and nil/undefined/truthy peek ICs
-    (`TnGetEqFloatIC`, `TnGetEqStrIC`, `TnGetIsUndefinedIC`, `TnGetIsNilIC`,
-    `TnGetTruthyIC`), IC-backed dynamic compound assignment & `++`/`--`,
-    missing-slot PIC caching, and concrete fast paths in
-    `TnTruthy`/`TnIsNil`/`TnSame`.
-  - **Constructor shapes, dispatch tables & transpiler speed:** pre-shaped
-    constructor prologues (1+ leading `this.k = v` assignments via immutable
-    `tnBuildCtorShape`) with constructor-root prefix shape matching
-    (`tnShape.ctorRoot` + inline `s0` fast path in `tnPIC.find`), non-variadic
-    `TnNew0..3` / `TnCallValue0..3`, dense integer-keyed read-only `const`
-    lookup slices (`forEachChildTable` / `visitEachChildTable`), phantom-brand
-    union unwrapping (`__String` → `string`), compile-time int32 enum bitwise
-    folding, `Map` type propagation + `TnCloneJS()`, and an O(1)
-    `blockBindingsCache` / `functionScopeNameSets` eliminating an O(N²) block
-    binding scan (cutting `npm run build:native` from 126 s to ~70 s).
-  - On `examples/tsc`, warm incremental builds now beat Node.js (warm no-op
-    377 ms vs 394 ms, 1.05x faster; 1-file edit 396 ms vs 436 ms, 1.10x
-    faster), single-file strict improved 2,097 ms → 1,389 ms (1.87x vs Node),
-    medium 22-file cold improved 2,426 ms → 1,676 ms (1.93x vs Node), and large
-    `--noEmit` on `src/` improved from 11.63 s / 1,811 MB to 7.50–8.78 s /
-    ~1.2 GB (Bind 1.07 s → 0.51 s), with 23/23 byte-for-byte parity.
+- **Transpiler, dynamic runtime, and whole-program performance (`src/transpiler.ts`, `src/node/`):**
+  - **Hidden-class `TnMap` layout & inline caches:** introduced hidden-class
+    shapes (`tnShape` / `tnShapeSlot`) with dense typed storage
+    (`nums []float64` + `vals []interface{}`), monotonic `generalize()`, and
+    ASCII string bitmasks; moved rare dictionary/accessor fields into a lazy
+    `dict *tnMapDict[K, V]` pointer (shrinking `TnMap` from 152 B to 72 B /
+    5-pointer `ptrdata`); added 4-slot polymorphic `tnPIC` with `s0` fast path,
+    `tnFlagHasAccessor`, 32K `tnMegaCache` with negative-hit caching
+    (`missingSlot`), loop-hoisted shape-guarded ICs, shape-transition store ICs
+    (`TnSetIC` / `TnSetFloatIC` / `TnSetICSlice` / `TnSetICEmptySlice`), and
+    strict equality / nil / undefined / truthy peek ICs (`TnGetEqFloatIC`,
+    `TnGetEqStrIC`, `TnGetIsUndefinedIC`, `TnGetIsNilIC`, `TnGetTruthyIC`).
+  - **Constructor shapes, codegen & dispatch fast paths:** pre-shaped
+    constructor prologues (`tnBuildCtorShape` + `tnShape.ctorRoot`),
+    non-variadic `TnNew0..3` / `TnCallValue0..3` / `TnEmit0..2`, Go type-switch
+    and jump-table lowering for discriminated unions and numeric/enum int32
+    `switch` statements (`TnGetSwitchIntIC`, `TnSwitchInt`), flattened
+    `a?.b?.c ?? fallback` chains, direct `arr.entries()` `for…of` lowering,
+    read-only erased-generic array specialization (`specializeErasedCall`),
+    direct read-only struct-to-struct literals, inline receiver type switches
+    at typed dispatcher call sites, int32 `#private` fields and parameter
+    prologues, error-return exception twins, phantom-brand union unwrapping
+    (`__String` → `string`), compile-time int32 enum bitwise folding, dense
+    integer-keyed `const` lookup slices, `Map` type propagation +
+    `TnCloneJS()`, and `O(1)` `blockBindingsCache` / memoized AST analysis
+    (cutting self-host `npm run build:native` from 126 s to ~70 s).
+  - **Strings, collections, JSON, Wasm, RegExp & typed arrays:** one-pass ASCII
+    `toUpperCase` / `toLowerCase`, stack-buffered template number formatting
+    and `s = s + …` `strings.Builder` lowering, allocation-free primary-level
+    `localeCompare`, cached Unicode runes in `tnStrIdx`, backward-shift
+    hash-tagged `Map`/`Set` deletion and lazy-indexed ES2025 Set algebra,
+    reflection-free typed JSON slices and `Object.fromEntries`, per-type
+    `structuredClone` plans, buffered stable merge sort, direct Go leaf
+    evaluation for `WebAssembly` exports, RegExp lookbehind/word-start
+    prefilters, and inlineable LE/BE `DataView` / `TypedArray` fast paths.
+  - **Benchmarks & probe suite:** expanded `performance/` from 72 to 80 probes
+    (adding `any-polymorphic`, `arr-sort-objects`, `exc-try-catch-stack`,
+    `num-mod-var`, `class-private-fields`, `arr-from-fill`, `obj-assign-merge`,
+    `str-locale-compare`) with all probes at ≤ 2.0x vs Node; on `examples/tsc`,
+    cold startup is 10.45x faster than Node (13.4 ms vs 140.3 ms), warm
+    incremental rebuilds reach parity (~346–368 ms), and large `--noEmit` on
+    TypeNative's own `src/` (79 files, ~149K LOC) improved from 66.7 s to
+    7.33 s (2.55x vs Node) with 23/23 byte-for-byte parity.
 
 ### Fixed
 
-- **npm CommonJS normalization:** packages now go through the transpiler's full CommonJS normalization. Before, a partial rewrite of `module.exports.x = function` ran first and blocked it, so `exports.x = value` and `module.exports = …` were left untranslated.
-
+- **npm CommonJS normalization:** packages now go through the transpiler's full
+  CommonJS normalization. Before, a partial rewrite of
+  `module.exports.x = function` ran first and blocked it, so `exports.x = value`
+  and `module.exports = …` were left untranslated.
+- **`Partial<T>` spreads, `null` JSON fields, missing values, operand order &
+  `Object.keys` of arrays:**
+  - `Partial<T>` of an interface, object alias, or type literal is now its own
+    type with every member optional, so spreads and `Object.assign` copy only
+    the keys that were set instead of overwriting with zero values.
+  - Required `T | null` fields holding `null` now serialize as `null` in
+    `JSON.stringify` for object and array types on interfaces and classes.
+  - `Map.get` on a missing key and `find` / `findLast` with no match (including
+    typed arrays) now read as `undefined` when printed, stored, returned,
+    compared with `undefined`, or used with `??`; `console.log` prints missing
+    array elements as `undefined`.
+  - Operands are evaluated left-to-right via `TnRead` when a variable or
+    property may be written by a later call in the same expression.
+  - `Object.keys` / `values` / `entries` of an array held as `any` now list its
+    indexes and elements.
+- **Numeric, exception & compiler-pattern fixes:**
+  - Fixed `TnNumber` parsing of hex, binary, and octal (`0x` / `0b` / `0o`)
+    strings and numeric enum `__object` map entries boxing as `float64` instead
+    of Go `int`.
+  - Fixed expression-level struct field write-backs and preserved pointer
+    return types in `wrapArrayCallWriteBacks`.
+  - Fixed `String(-0)` printing `-0e+0`, fractional assignments (`x = 1.5`)
+    truncating on int32-lowered locals, and `throw` inside loops of `try`
+    fast-path functions escaping `catch`.
 - **Interface adapter variadic forwarding:** fixed `emitInterfaceAdapter` to
   forward variadic parameters with `...` (`args...`) instead of wrapping them in
   a length-1 slice.
@@ -121,6 +223,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `topLevelClassNames`, `emittedMethodResults`, `enumMemberGoTypes`, etc.) at
   the start of `transpileToNative` so persistent worker processes do not leak
   state across compilations.
+- **Android & iOS builds and runtime OS helpers:**
+  - Fixed direct APK builds by shipping a valid default icon PNG and passing
+    `--auto-add-overlay` to `aapt2 link`.
+  - Fixed iOS `.app` and archive builds by building with `-scheme` instead of
+    `-target`, shipping a 1024x1024 opaque default app icon (and scaling user
+    icons with `sips`), reporting `xcodebuild` stdout errors, and guarding
+    `tnvendor` copies.
+  - Fixed `os.totalmem` / `freemem` / `uptime` / `release` / `version` / `type`
+    / `machine` on iOS (`sysctl` syscall) and Android (`uname(1)` fallback).
 
 ### Removed
 
@@ -128,29 +239,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `github.com/buke/typescript-go-internal` dependency), `TYPENATIVE_TSPARSER`,
   and the separate parser/checker entrypoints (`src/parse-native.ts`,
   `src/parse-node.ts`, `src/typecheck-node.ts`, `src/main.ts`).
-
-## [0.8.0] - 2026-12-02
-
-### Added
-
-- **Android WebView application compilation (`@webviewjs/webview`):** compile
-  TypeScript WebView apps into standalone Android Studio / Gradle projects
-  (`--emit-android <dir>`) or directly into signed APKs (`--output app.apk`)
-  with zero CGO and no Android NDK required.
-  - Added `nodeWebviewOS@android` Go backend in `src/node/webview.ts` talking
-    to a zero-dependency Java `MainActivity` (`android.webkit.WebView`) over an
-    authenticated loopback TCP NDJSON bridge (`loadUrl`, `loadHtml`,
-    `evaluateScript`, `initScript`, `reload`, `zoom`, `expose()` RPC,
-    `onIpcMessage()`, `registerProtocol()` via `shouldInterceptRequest()`,
-    `Notification`, `openFileDialog()`, `setFullscreen()`,
-    `setContentProtection()`, and resize/close lifecycle events).
-  - Added `src/android.ts` with multi-ABI pure-Go static binary packaging
-    (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), Gradle project generation,
-    offline direct APK assembly (`aapt2` + `javac` + `d8` + `zipalign` +
-    `apksigner`), and CLI/JSON configuration (`--target android`,
-    `--android-id`, `--android-name`, `--android-icon`, `--android-config`).
-  - Added `examples/android-hello`, `docs/android-webview.md`, CLI docs, and
-    automated build + live mock bridge test suite (`scripts/test-android.mjs`).
 
 ## [0.7.2] - 2026-11-24
 
