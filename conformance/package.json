@@ -2,7 +2,8 @@
   "name": "typenative-tests",
   "version": "1.0.0",
   "dependencies": {
-    "simple-test-package": "^0.2.2"
+    "simple-test-package": "^0.2.2",
+    "untyped-js-fixture": "file:untyped-js-fixture"
   },
   "type": "module"
 }

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Untyped JavaScript libraries behind `--allow-js`:**
+  - Plain JavaScript / CommonJS packages and relative `.js` / `.mjs` / `.cjs` files without type declarations now compile with `--allow-js`. Their imports are typed `any` (TS7016 is accepted).
+  - The code runs on dynamic values, so each untyped file compiled prints a warning that it is slower than TypeScript.
+  - Without the flag, the build stops with a hint to use it. With `--no-typecheck`, it reports an explicit error instead of silently dropping the import.
+  - JavaScript with declarations (`types` / `typings`, a sibling `.d.ts`, `@types/<name>`, a local `declare module`) compiles as before, with no flag.
+  - npm resolution also reads `exports` and `.mjs` / `.cjs` entries.
+
 - **Capacitor & Cordova runtime host for Android and iOS (`--capacitor`):**
   opt-in Capacitor host integration for mobile `@webviewjs/webview` apps,
   auto-enabled whenever Capacitor or Cordova plugins are installed in
@@ -87,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ~1.2 GB (Bind 1.07 s → 0.51 s), with 23/23 byte-for-byte parity.
 
 ### Fixed
+
+- **npm CommonJS normalization:** packages now go through the transpiler's full CommonJS normalization. Before, a partial rewrite of `module.exports.x = function` ran first and blocked it, so `exports.x = value` and `module.exports = …` were left untranslated.
 
 - **Interface adapter variadic forwarding:** fixed `emitInterfaceAdapter` to
   forward variadic parameters with `...` (`args...`) instead of wrapping them in

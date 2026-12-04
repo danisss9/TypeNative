@@ -15,6 +15,8 @@ const TYPENATIVE_TYPES = ['typenative.d.ts', 'typenative-go.d.ts', 'typenative-n
 
 // TS18003: "No inputs were found in config file" (only the entry is checked)
 const NO_INPUTS_FOUND = 18003;
+// An import with no type declarations (plain JavaScript): typed any under --allow-js
+const UNTYPED_MODULE = 7016;
 
 interface CachedContext {
   options: any;
@@ -25,7 +27,7 @@ interface CachedContext {
 }
 
 export interface TypeCheckerSession {
-  typeCheck: (entry: string, typesDir: string) => TypeCheckDiagnostic[];
+  typeCheck: (entry: string, typesDir: string, allowJs?: boolean) => TypeCheckDiagnostic[];
   getCachedSourceFile: (code: string, tsx: boolean) => any;
 }
 
@@ -189,8 +191,9 @@ export function createTypeChecker(
   // Type-checks entry with the nearest tsconfig.json's options (or TypeNative's
   // defaults, typed by typesDir). The program's roots are the entry plus the
   // config's .d.ts files, so other entry points in the same project don't
-  // redeclare each other's globals.
-  function typeCheck(entry: string, typesDir: string): TypeCheckDiagnostic[] {
+  // redeclare each other's globals. allowJs (--allow-js) accepts imports of
+  // untyped JavaScript, as any.
+  function typeCheck(entry: string, typesDir: string, allowJs: boolean = false): TypeCheckDiagnostic[] {
     const entryPath = path.resolve(entry);
     const result = getContext(path.dirname(entryPath), typesDir);
     const ctx = result.ctx;
@@ -223,7 +226,9 @@ export function createTypeChecker(
     const diagnostics: readonly any[] = ts.getPreEmitDiagnostics(program) ?? [];
     for (let i = 0; i < diagnostics.length; i++) {
       const d = diagnostics[i];
-      if (d.category === ts.DiagnosticCategory.Error) out.push(toDiagnostic(d));
+      if (d.category !== ts.DiagnosticCategory.Error) continue;
+      if (allowJs && d.code === UNTYPED_MODULE) continue;
+      out.push(toDiagnostic(d));
     }
     return out;
   }

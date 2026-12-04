@@ -123,7 +123,7 @@ module.enableCompileCache?.();
     scriptMode,
     tsCode: answers.tsCode ?? null,
     parse: parseAstJson,
-    typeCheck: args.noTypeCheck ? null : (fileName: string) => checker.typeCheck(fileName, typesDir),
+    typeCheck: args.noTypeCheck ? null : (fileName: string) => checker.typeCheck(fileName, typesDir, args.allowJs),
     vendorDir: fileURLToPath(new URL('../govendor', import.meta.url)),
     target: args.target,
     release: args.release,
@@ -143,6 +143,7 @@ module.enableCompileCache?.();
     iosConfig: args.iosConfig,
     capacitor: args.capacitor,
     seaConfig: args.seaConfig,
-    skipChecks: args.skipChecks
+    skipChecks: args.skipChecks,
+    allowJs: args.allowJs
   });
 })();

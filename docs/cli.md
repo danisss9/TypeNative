@@ -42,6 +42,7 @@ Every option accepts both `--flag value` and `--flag=value`. The entry file can 
 | `--cover` | build / script | Build with Go coverage instrumentation (`-cover -covermode=atomic`) for use with `go:runtime/coverage`. Set `GOCOVERDIR` at runtime to write coverage data on exit. |
 | `--profile` | build / script | Instrument the binary to write a Go CPU profile (`runtime/pprof`) on exit to `$TYPENATIVE_CPUPROFILE` (default: `cpu.pprof`). Inspect with `go tool pprof`. |
 | `--no-typecheck` | build / script | Skip the TypeScript type-checking pass before transpilation. |
+| `--allow-js` | build / script | Compile untyped JavaScript libraries (no `.d.ts`). Untyped code runs on dynamic values and is slower than TypeScript, so each untyped file compiled prints a warning. JavaScript with type declarations compiles without the flag. |
 | `-h`, `--help` | info | Print usage information and exit. |
 | `-v`, `--version` | info | Print the TypeNative version and exit. |
 

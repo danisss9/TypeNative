@@ -75,7 +75,8 @@ TypeNative resolves bare specifiers (e.g., `import { parse } from 'yaml'`) by wa
 
 - Packages that ship **TypeScript source files** (`.ts`) are transpiled directly into Go alongside your project.
 - Local ambient `.d.ts` files (`declare module 'my-lib' { ... }`) can supply precise parameter and return types.
-- **Plain JavaScript / CommonJS-only packages** without TypeScript sources are generally not supported, because TypeNative requires static type information to emit Go.
+- **JavaScript packages with type declarations** compile without any flag: a `types` / `typings` field, a `.d.ts` next to the JavaScript entry, an `@types/<name>` package, or a local `declare module`.
+- **Untyped plain JavaScript / CommonJS packages** (and relative `.js` / `.mjs` / `.cjs` files) with no declarations need `--allow-js`. Their imports are typed `any`, and the code compiles onto TypeNative's dynamic values, which are slower than typed Go. The build prints a warning for each untyped file it compiles. Without the flag, the build stops with TS7016 and a hint to use it. CommonJS `require()` of anything other than JSON is still unsupported.
 
 ## Known Structural Limitations
 

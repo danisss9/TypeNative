@@ -33195,7 +33195,7 @@ function specifierToGoFileName(specifier: string): string {
   return candidate;
 }
 
-function normalizeCjsToEsm(code: string): string {
+export function normalizeCjsToEsm(code: string): string {
   // Remove 'use strict' directive
   code = code.replace(/['"]use strict['"];?\n?/g, '');
   // module.exports.X = function(...) { } or exports.X = function(...) { }

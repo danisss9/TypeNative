@@ -1,0 +1,7 @@
+{
+  "name": "untyped-js-fixture",
+  "version": "1.0.0",
+  "description": "A plain CommonJS package with no type declarations, for --allow-js (syntax-import-npm-untyped.ts)",
+  "main": "index.js",
+  "private": true
+}

@@ -69,7 +69,7 @@ process.on('message', (msg) => {
       scriptMode: false,
       tsCode: null,
       parse: parseAstJson,
-      typeCheck: parsed.noTypeCheck ? null : (fileName) => checker.typeCheck(fileName, typesDir),
+      typeCheck: parsed.noTypeCheck ? null : (fileName) => checker.typeCheck(fileName, typesDir, parsed.allowJs),
       vendorDir,
       target: parsed.target,
       release: parsed.release,
@@ -77,7 +77,8 @@ process.on('message', (msg) => {
       cover: parsed.cover,
       profile: parsed.profile,
       emitGo: parsed.emitGo,
-      seaConfig: parsed.seaConfig
+      seaConfig: parsed.seaConfig,
+      allowJs: parsed.allowJs
     });
   } catch (err) {
     if (err instanceof ExitSignal) {

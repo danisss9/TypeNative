@@ -146,6 +146,7 @@ Scaffolded `tsconfig.json` targets the TypeNative type surface:
 | `--skip-checks`        | scaffold/build | Skip the Node.js and Go version checks.                                                                                                                                                 |
 | `--skip-install`       | scaffold       | Skip running `npm install` after creating a new project (`--new`).                                                                                                                      |
 | `--no-typecheck`       | build / script | Skip the type-check that runs before transpiling.                                                                                                                                       |
+| `--allow-js`           | build / script | Compile untyped JavaScript libraries (no `.d.ts`). Each untyped file compiled prints a warning: it runs on dynamic values and is slower than TypeScript. JavaScript with type declarations compiles without the flag. |
 | `--target <os/arch>`   | build          | Cross-compile for another platform (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`, `ios`, `ios/arm64`, … `go tool dist list` shows every pair). `--script` only runs host builds. |
 | `--release`            | build / script | Smaller binary: strips symbols and file paths (`-trimpath -ldflags="-s -w"`).                                                                                                           |
 | `--gui`                | build / script | A windowed app: no console window on Windows (`-ldflags=-H=windowsgui`). Ignored for other targets.                                                                                     |
@@ -238,6 +239,8 @@ import { helper } from 'my-lib';
 ```
 
 Resolved by walking up to `node_modules/<name>` (TypeScript source preferred, CommonJS normalized to ESM). Local ambient `.d.ts` declarations (`declare module "my-lib" { ... }`) are used to inject precise parameter/return types.
+
+JavaScript packages with type declarations (`types` / `typings` in package.json, a `.d.ts` beside the entry, `@types/<name>`, or a local `declare module`) compile as they are. Untyped JavaScript needs `--allow-js`. It then compiles onto dynamic values, which are slower than typed code, and the build prints a warning for each untyped file.
 
 Type mappings to keep in mind: `number` → `float64`, `boolean` → `bool`, nullable `T | null` → Go pointer, `Record<K, V>` / key-indexed objects → Go maps, object types → Go structs (copied by value, unlike JS references).
 

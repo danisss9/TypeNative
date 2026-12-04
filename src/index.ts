@@ -10,7 +10,7 @@ import { platform } from 'node:os';
 // from Node's; under Node these functions are never called (the CLI wrapper does
 // not reach them), so they're accessed through `any` casts for type-checking.
 import * as childProcess from 'node:child_process';
-import { transpileToNative, TranspileOptions, GENERATED_HEADER } from './transpiler.js';
+import { transpileToNative, normalizeCjsToEsm, TranspileOptions, GENERATED_HEADER } from './transpiler.js';
 import { VERSION } from './version.js';
 import {
   abiToGoTarget,
@@ -89,6 +89,9 @@ export interface RunOptions {
   seaConfig: string | null;
   // --skip-checks: skip Go and Node.js version checks
   skipChecks?: boolean;
+  // --allow-js: compile untyped JavaScript modules (no .d.ts) onto dynamic
+  // values; JavaScript with declarations compiles without it
+  allowJs?: boolean;
 }
 
 // --profile: starts a CPU profile before any module initializes and stops
@@ -134,6 +137,10 @@ func tnProfileExit(code int) {
 }
 `;
 
+// TS7016: an import with no type declarations (plain JavaScript); --allow-js
+// drops it from the type check
+const UNTYPED_MODULE = 7016;
+
 // The minimum Go and Node.js toolchains TypeNative needs
 const MIN_GO_MAJOR = 1;
 const MIN_GO_MINOR = 26;
@@ -150,6 +157,7 @@ export interface CliArgs {
   skipInstall: boolean;
   script: boolean;
   noTypeCheck: boolean;
+  allowJs: boolean;
   release: boolean;
   gui: boolean;
   cover: boolean;
@@ -214,6 +222,8 @@ Options:
   --capacitor            Use Capacitor runtime host (@capacitor/android / @capacitor/ios)
   --sea-config <file>    Embed node:sea assets (a JSON: { "assets": { "key": "path" } })
   --no-typecheck         Skip type-checking
+  --allow-js             Compile untyped JavaScript libraries (no .d.ts); slower,
+                         since untyped code runs on dynamic values
   -h, --help             Show this help
   -v, --version          Show the TypeNative version
 
@@ -241,6 +251,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     skipInstall: false,
     script: false,
     noTypeCheck: false,
+    allowJs: false,
     release: false,
     gui: false,
     cover: false,
@@ -297,6 +308,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (arg === '--skip-install') args.skipInstall = true;
     else if (arg === '--script') args.script = true;
     else if (arg === '--no-typecheck') args.noTypeCheck = true;
+    else if (arg === '--allow-js') args.allowJs = true;
     else if (arg === '--release') args.release = true;
     else if (arg === '--gui') args.gui = true;
     else if (arg === '--cover') args.cover = true;
@@ -799,6 +811,9 @@ export function run(opts: RunOptions): void {
     const typeErrors = opts.typeCheck(entryPath);
     if (typeErrors.length > 0) {
       for (const d of typeErrors) printDiagnostic(d.file, d.line, d.column, `error TS${d.code}`, d.message);
+      if (!opts.allowJs && typeErrors.some((d) => d.code === UNTYPED_MODULE)) {
+        console.error('\nplain JavaScript modules without a .d.ts need --allow-js (they compile to slower, untyped code)');
+      }
       console.error(`\n${plural(typeErrors.length, 'type error')} (--no-typecheck skips the check)`);
       process.exit(1);
     }
@@ -825,6 +840,20 @@ export function run(opts: RunOptions): void {
     goos: targetOs,
     cwd: process.cwd().split('\\').join('/')
   };
+  // Untyped JavaScript (no .d.ts) imported without --allow-js, and the
+  // untyped JavaScript files compiled with it (each gets a warning)
+  const blockedJs: { specifier: string; file: string }[] = [];
+  const compiledJs: string[] = [];
+  // Whether an untyped JavaScript file may be compiled (records it either way)
+  const admitUntypedJs = (specifier: string, file: string): boolean => {
+    const shown = displayPath(file);
+    if (!opts.allowJs) {
+      if (!blockedJs.some((b) => b.file === shown)) blockedJs.push({ specifier, file: shown });
+      return false;
+    }
+    if (!compiledJs.includes(shown)) compiledJs.push(shown);
+    return true;
+  };
   if (sourceDir) {
     transpileOptions.readFile = (specifier: string, fromDir: string | null) => {
       const baseDir = fromDir ?? sourceDir;
@@ -839,17 +868,20 @@ export function run(opts: RunOptions): void {
           ? specifier.replace(/\.js$/, '.tsx')
           : specifier + '.tsx';
         for (const candidate of [tsSpecifier + '.ts', tsxSpecifier, tsSpecifier, specifier]) {
+          const fullPath = path.resolve(baseDir, candidate);
+          let content: string;
           try {
-            const fullPath = path.resolve(baseDir, candidate);
-            return {
-              content: fs.readFileSync(fullPath, 'utf-8'),
-              dir: path.dirname(fullPath),
-              tsx: fullPath.endsWith('.tsx'),
-              path: displayPath(fullPath)
-            };
+            content = fs.readFileSync(fullPath, 'utf-8');
           } catch {
-            /* not found */
+            continue;
           }
+          if (isJsFile(fullPath) && !hasSiblingDeclarations(fullPath) && !admitUntypedJs(specifier, fullPath)) return null;
+          return {
+            content,
+            dir: path.dirname(fullPath),
+            tsx: fullPath.endsWith('.tsx'),
+            path: displayPath(fullPath)
+          };
         }
         return null;
       }
@@ -857,13 +889,22 @@ export function run(opts: RunOptions): void {
       // npm package — walk up from baseDir looking for node_modules/<name>
       const resolved = resolveNpmPackage(baseDir, specifier);
       if (!resolved) return null;
-      let { content, dir } = resolved;
+      let content = resolved.content;
+      const dir = resolved.dir;
+      if (isJsFile(resolved.path)) {
+        const declared =
+          resolved.declaresTypes ||
+          hasSiblingDeclarations(resolved.path) ||
+          hasAmbientModuleDeclaration(specifier, sourceDir) ||
+          hasTypesPackage(baseDir, specifier);
+        if (!declared && !admitUntypedJs(specifier, resolved.path)) return null;
+      }
       // Normalize CommonJS to ES module syntax
       if (
         !content.includes('export ') &&
         (content.includes('module.exports') || content.includes('exports.'))
       ) {
-        content = normalizeCjsContent(content);
+        content = normalizeCjsToEsm(content);
       }
       // Inject types from a local ambient .d.ts if available
       const typed = tryInjectDtsTypes(content, specifier, sourceDir);
@@ -901,6 +942,21 @@ export function run(opts: RunOptions): void {
     transpileOptions.seaAssets = seaAssets;
   }
   const transpileResult = transpileToNative(tsCode, transpileOptions);
+  if (blockedJs.length > 0) {
+    for (const b of blockedJs) {
+      console.error(
+        `error: '${b.specifier}' resolves to plain JavaScript (${b.file}) with no type declarations; ` +
+          'pass --allow-js to compile it (untyped JavaScript runs on dynamic values and is slower than TypeScript)'
+      );
+    }
+    process.exit(1);
+  }
+  for (const file of compiledJs) {
+    console.warn(
+      `warning: compiling untyped JavaScript ${file} (--allow-js): it runs on dynamic values and is slower ` +
+        'than TypeScript; add a .d.ts or use a TypeScript source for full speed'
+    );
+  }
   if (transpileResult.diagnostics.length > 0) {
     for (const d of transpileResult.diagnostics) printDiagnostic(d.file, d.line, d.column, 'error', d.message);
     console.error(`\n${plural(transpileResult.diagnostics.length, 'error')}: TypeNative can't compile this yet`);
@@ -1200,13 +1256,71 @@ export function run(opts: RunOptions): void {
   }
 }
 
-function normalizeCjsContent(code: string): string {
-  code = code.replace(/['"]use strict['"];?\n?/g, '');
-  code = code.replace(
-    /(?:module\.exports|exports)\.(\w+)\s*=\s*function\s*\w*\s*\(/g,
-    'export function $1('
-  );
-  return code;
+// .js / .mjs / .cjs: JavaScript, which compiles onto dynamic values unless
+// type declarations describe it (see hasSiblingDeclarations and friends)
+function isJsFile(file: string): boolean {
+  return file.endsWith('.js') || file.endsWith('.mjs') || file.endsWith('.cjs');
+}
+
+// x.js → x.d.ts, x.mjs → x.d.mts, x.cjs → x.d.cts (as TypeScript looks them up)
+function hasSiblingDeclarations(jsFile: string): boolean {
+  let dts = '';
+  if (jsFile.endsWith('.mjs')) dts = jsFile.slice(0, -4) + '.d.mts';
+  else if (jsFile.endsWith('.cjs')) dts = jsFile.slice(0, -4) + '.d.cts';
+  else dts = jsFile.slice(0, -3) + '.d.ts';
+  return fs.existsSync(dts);
+}
+
+// The body of a local ambient `declare module 'name' { ... }` in a .d.ts
+// beside the entry file, or null
+function findAmbientModuleBody(moduleName: string, searchDir: string | null): string | null {
+  if (!searchDir) return null;
+  try {
+    const escaped = moduleName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const declaration = new RegExp(`declare module ['"]${escaped}['"][^{]*\\{([\\s\\S]*?)\\}`);
+    for (const file of fs.readdirSync(searchDir)) {
+      if (!file.endsWith('.d.ts')) continue;
+      const match = fs.readFileSync(path.join(searchDir, file), 'utf-8').match(declaration);
+      if (match) return match[1];
+    }
+  } catch {
+    /* unreadable directory: no declarations */
+  }
+  return null;
+}
+
+function hasAmbientModuleDeclaration(moduleName: string, searchDir: string | null): boolean {
+  return findAmbientModuleBody(moduleName, searchDir) !== null;
+}
+
+// node_modules/@types/<name> (@scope/pkg → @types/scope__pkg), walking up
+// from fromDir as resolveNpmPackage does
+function hasTypesPackage(fromDir: string, specifier: string): boolean {
+  const parts = specifier.split('/');
+  const name = specifier.startsWith('@') && parts.length > 1 ? `${parts[0].slice(1)}__${parts[1]}` : parts[0];
+  let searchDir = fromDir;
+  while (true) {
+    if (fs.existsSync(path.join(searchDir, 'node_modules', '@types', name, 'package.json'))) return true;
+    const parent = path.dirname(searchDir);
+    if (parent === searchDir) return false;
+    searchDir = parent;
+  }
+}
+
+// The file a package.json "exports" maps "." to: a string, or the import /
+// require / default condition (nested conditions included); null otherwise
+function exportsEntry(exportsField: any): string | null {
+  if (typeof exportsField === 'string') return exportsField;
+  if (!exportsField || typeof exportsField !== 'object' || Array.isArray(exportsField)) return null;
+  const keys = Object.keys(exportsField);
+  if (keys.length > 0 && keys[0].startsWith('.')) return exportsEntry(exportsField['.']);
+  for (const condition of ['import', 'require', 'node', 'default']) {
+    if (condition in exportsField) {
+      const entry = exportsEntry(exportsField[condition]);
+      if (entry) return entry;
+    }
+  }
+  return null;
 }
 
 function tryInjectDtsTypes(
@@ -1214,25 +1328,8 @@ function tryInjectDtsTypes(
   packageName: string,
   searchDir: string | null
 ): string | null {
-  if (!searchDir) return null;
   // Look for *.d.ts files in searchDir that declare the module
-  let dtsBody: string | null = null;
-  try {
-    const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    for (const file of fs.readdirSync(searchDir)) {
-      if (!file.endsWith('.d.ts')) continue;
-      const content = fs.readFileSync(path.join(searchDir, file), 'utf-8');
-      const match = content.match(
-        new RegExp(`declare module ['"]${escaped}['"][^{]*\\{([\\s\\S]*?)\\}`)
-      );
-      if (match) {
-        dtsBody = match[1];
-        break;
-      }
-    }
-  } catch {
-    return null;
-  }
+  const dtsBody = findAmbientModuleBody(packageName, searchDir);
   if (!dtsBody) return null;
 
   // Extract typed function signatures from the .d.ts module body
@@ -1254,7 +1351,7 @@ function tryInjectDtsTypes(
 function resolveNpmPackage(
   fromDir: string,
   packageName: string
-): { content: string; dir: string; path: string } | null {
+): { content: string; dir: string; path: string; declaresTypes: boolean } | null {
   // Walk up the directory tree looking for node_modules/<packageName>
   let searchDir = fromDir;
   while (true) {
@@ -1266,23 +1363,28 @@ function resolveNpmPackage(
       // Build candidate entry points: TypeScript preferred, JavaScript as fallback
       const tsCandidates: string[] = [];
       const jsCandidates: string[] = [];
-      for (const field of ['source', 'main', 'module']) {
-        const entry: string | undefined = pkgJson[field];
-        if (!entry) continue;
+      const exported = exportsEntry(pkgJson.exports);
+      const entries: (string | null | undefined)[] = [pkgJson.source, pkgJson.main, pkgJson.module, exported];
+      for (const entry of entries) {
+        if (typeof entry !== 'string' || entry === '') continue;
         if (entry.endsWith('.ts')) tsCandidates.push(entry);
         else if (entry.endsWith('.js')) {
           tsCandidates.push(entry.replace(/\.js$/, '.ts'));
           jsCandidates.push(entry);
-        }
+        } else if (entry.endsWith('.mjs') || entry.endsWith('.cjs')) jsCandidates.push(entry);
       }
       tsCandidates.push('index.ts', 'src/index.ts');
       jsCandidates.push('index.js', 'src/index.js');
       const candidates = [...tsCandidates, ...jsCandidates];
+      // The package describes its JavaScript: "types" / "typings", or a types
+      // condition in "exports"
+      const declaresTypes =
+        !!pkgJson.types || !!pkgJson.typings || JSON.stringify(pkgJson.exports ?? null).includes('"types"');
 
       for (const candidate of candidates) {
         const fullPath = path.resolve(pkgDir, candidate);
         try {
-          return { content: fs.readFileSync(fullPath, 'utf-8'), dir: path.dirname(fullPath), path: fullPath };
+          return { content: fs.readFileSync(fullPath, 'utf-8'), dir: path.dirname(fullPath), path: fullPath, declaresTypes };
         } catch {
           /* try next candidate */
         }

@@ -70,7 +70,7 @@ import { createVendorTs } from './ts-vendor.ts';
   const tsCompiler = createVendorTs();
   const checker = createTypeChecker(tsCompiler, resolveTsLibDir);
   const parse = createAstParser(tsCompiler, checker.getCachedSourceFile);
-  const typeCheck = args.noTypeCheck ? null : (fileName: string) => checker.typeCheck(fileName, typesDir);
+  const typeCheck = args.noTypeCheck ? null : (fileName: string) => checker.typeCheck(fileName, typesDir, args.allowJs);
 
   run({
     source,
@@ -98,6 +98,7 @@ import { createVendorTs } from './ts-vendor.ts';
     iosConfig: args.iosConfig,
     capacitor: args.capacitor,
     seaConfig: args.seaConfig,
-    skipChecks: args.skipChecks
+    skipChecks: args.skipChecks,
+    allowJs: args.allowJs
   });
 })();

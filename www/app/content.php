@@ -286,7 +286,7 @@ return [
         ],
         [
             'Can it compile any TypeScript or npm package?',
-            'It compiles a subset of TypeScript and resolves npm packages from <code>node_modules</code>. Large codebases such as the TypeScript compiler (<code>tsc</code>), yaml, marked, @angular/compiler, the React Compiler and the official MongoDB driver compile into standalone binaries, though TypeNative fits best for CLIs, servers and tools where you control the code. The <a href="' . e(Site::repo('conformance.md')) . '">conformance matrix</a> lists exactly what works.',
+            'It compiles a subset of TypeScript and resolves npm packages from <code>node_modules</code>. Large codebases such as the TypeScript compiler (<code>tsc</code>), yaml, marked, @angular/compiler, the React Compiler and the official MongoDB driver compile into standalone binaries, though TypeNative fits best for CLIs, servers and tools where you control the code. JavaScript packages with type declarations compile as they are; untyped JavaScript needs <code>--allow-js</code> and runs slower, on dynamic values. The <a href="' . e(Site::repo('conformance.md')) . '">conformance matrix</a> lists exactly what works.',
         ],
         [
             'Is it always faster than Node.js?',
