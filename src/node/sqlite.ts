@@ -473,7 +473,7 @@ func (db *TnSqliteDb) prepare(sql string, opts ...interface{}) *TnSqliteStmt {
 				if !unique {
 					break
 				}
-				sh = sh.transition(names[i])
+				sh = sh.transition(names[i], false)
 			}
 			if unique {
 				st.rowShape = sh
@@ -2451,52 +2451,35 @@ func (st *TnSqliteStmt) row() interface{} {
 		return values
 	}
 	if st.rowShape != nil {
-		row := &TnMap[string, interface{}]{
-			shape:     st.rowShape,
-			keys:      st.rowShape.keys,
-			indexKeys: st.rowShape.hasIdx,
-			keyMode:   1,
+		flags := uint32(tnFlagKeyConcrete)
+		if st.rowShape.hasIdx {
+			flags |= tnFlagIndexKeys
 		}
-		if n <= len(row.inlineNums) {
-			row.nums = row.inlineNums[:n:len(row.inlineNums)]
-		} else {
-			row.nums = make([]float64, n)
+		row := &TnMap[string, interface{}]{
+			shape: st.rowShape,
+			flags: flags,
+			vals:  make([]interface{}, n),
 		}
 		for i := 0; i < n; i++ {
 			switch st.s.ColumnType(i) {
 			case sqlite3.INTEGER:
 				v := st.s.ColumnInt64(i)
 				if !st.readBigInts && v >= -9007199254740991 && v <= 9007199254740991 {
-					row.nums[i] = float64(v)
-					row.isNum |= uint32(1) << uint(i)
+					row.vals[i] = float64(v)
 				} else {
-					if row.vals == nil {
-						row.vals = make([]interface{}, n)
-					}
 					row.vals[i] = tnSqliteInteger(v, st.readBigInts)
 				}
 			case sqlite3.FLOAT:
-				row.nums[i] = st.s.ColumnFloat(i)
-				row.isNum |= uint32(1) << uint(i)
+				row.vals[i] = st.s.ColumnFloat(i)
 			case sqlite3.TEXT:
-				if row.vals == nil {
-					row.vals = make([]interface{}, n)
-				}
 				txt := st.s.ColumnText(i)
 				row.vals[i] = txt
-				if tnStrIsASCII(txt) {
-					row.nums[i] = float64(len(txt))
+				if len(txt) < 64 && tnStrIsASCII(txt) {
 					row.isASCII |= uint32(1) << uint(i)
 				}
 			case sqlite3.BLOB:
-				if row.vals == nil {
-					row.vals = make([]interface{}, n)
-				}
 				row.vals[i] = append([]byte{}, st.s.ColumnRawBlob(i)...)
 			default:
-				if row.vals == nil {
-					row.vals = make([]interface{}, n)
-				}
 				row.vals[i] = nil
 			}
 		}

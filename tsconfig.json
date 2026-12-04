@@ -1,5 +1,6 @@
 {
     "include": ["./src/**/*.ts"],
+    "exclude": ["./src/native/**"],
     "compilerOptions": {
       "target": "ES2025",
       "module": "Node16",

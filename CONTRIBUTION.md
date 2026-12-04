@@ -15,7 +15,7 @@ Thanks for helping build TypeNative — a TypeScript-to-Go transpiler that ships
 ## Prerequisites
 
 - [Node.js v24](https://nodejs.org/en) or newer.
-- [Go 1.26](https://go.dev/doc/install) or newer — hard minimum (`tsparser/go.mod` declares `go 1.26.0`).
+- [Go 1.26](https://go.dev/doc/install) or newer — hard minimum (`MIN_GO_MINOR` in `src/index.ts`).
 
 ## Setup
 
@@ -84,10 +84,10 @@ Add or flip the matrix row and link your probe. Keep ✅/❌ honest — known ga
 
 ## The transpilability rule
 
-This is the one rule that breaks the build if ignored: **`src/index.ts`, `src/transpiler.ts`, `src/main.ts`, `src/prompt.ts`, and `src/parse-native.ts` must transpile with TypeNative itself.** That means:
+This is the one rule that breaks the build if ignored: **`src/index.ts`, `src/transpiler.ts`, `src/parse-ast.ts`, `src/typecheck.ts`, `src/prompt.ts`, and `src/native/*` must transpile with TypeNative itself.** That means:
 
 - ❌ No `inquirer`, no async Node-only APIs, no unmapped modules in those files.
-- ✅ Node-only code lives in `src/cli.ts` (prompts), `src/parse-node.ts` and `src/typecheck-node.ts` (`typescript` package) and is injected at the boundary — e.g. `run({ ..., parse: parseAstJson, typeCheck })`. The self-hosted binary injects `tsparser`-backed versions (`src/parse-native.ts`).
+- ✅ Node-only code lives in `src/cli.ts` (`inquirer` prompts + `typescript` npm import) and is injected at the boundary — e.g. `run({ ..., parse, typeCheck })`. The self-hosted binary (`src/native/main.ts`) passes the vendored TypeScript compiler (`src/native/ts-vendor.ts`) into the exact same `src/parse-ast.ts` and `src/typecheck.ts` modules.
 - ✅ Prompts in transpilable code go through `src/prompt.ts` (`node:readline` → Go helper).
 
 If you need a new capability in transpilable code, add the mapping (transpiler + `types/` shim) first, then use it.
@@ -96,7 +96,7 @@ If you need a new capability in transpilable code, add the mapping (transpiler +
 
 - Prettier config is in [.prettierrc.json](.prettierrc.json): 100-char width, 2-space indent, single quotes, semicolons, no trailing commas.
 - Match surrounding code. Small, focused diffs beat refactors — don't reformat unrelated files.
-- Comment *why*, not *what*. The codebase already documents module roles in file headers (`src/parse-node.ts`, `tsparser/main.go`, …) — update the header if you change a module's role.
+- Comment *why*, not *what*. The codebase already documents module roles in file headers (`src/parse-ast.ts`, `src/typecheck.ts`, …) — update the header if you change a module's role.
 
 ## Testing
 
@@ -110,8 +110,8 @@ node scripts/conformance.mjs --native <filter> # parity via self-hosted binary
 If you touched anything transpilable, also verify self-hosting:
 
 ```sh
-npm run build:native            # builds native/tsparser + native/typenative
-npm run bootstrap:check         # native/typenative must emit the same Go for src/main.ts
+npm run build:native            # builds native/typenative + native/lib/
+npm run bootstrap:check         # native/typenative must emit the same Go for src/native/main.ts and match type-checking
 node scripts/conformance-parallel.mjs --native  # full suite through your new binary
 ```
 

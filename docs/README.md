@@ -29,7 +29,7 @@ Welcome to the **TypeNative** documentation. TypeNative is a TypeScript-to-Go tr
 
 | Document | Description |
 | --- | --- |
-| [Architecture & Self-Hosting](architecture.md) | Compiler pipeline, AST normalization, Go code generation, offline vendoring, self-hosted native compiler (`tsparser`), and internal APIs. |
+| [Architecture & Self-Hosting](architecture.md) | Compiler pipeline, AST normalization, Go code generation, offline vendoring, self-hosted native compiler, and internal APIs. |
 
 ---
 

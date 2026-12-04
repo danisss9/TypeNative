@@ -1,10 +1,10 @@
 # TypeScript Compiler (`tsc`)
 
 The full upstream TypeScript compiler (`tsc` v6.0.3), compiled natively with TypeNative.
-[vendor/typescript/](vendor/typescript/) holds the unmodified Apache-2.0 TypeScript compiler sources
+[vendor/typescript/](../../vendor/typescript/) holds the unmodified Apache-2.0 TypeScript compiler sources
 (81 files, ~178K lines: scanner, parser, binder, checker, module resolver, all downlevel and JSX/decorator
 transformers, emitter, declaration emitter, source maps, incremental `.tsbuildinfo` builder, `--build`
-project references, and `--watch` mode), refreshed by [vendor.mjs](vendor.mjs) with only the mechanical
+project references, and `--watch` mode), shared with the self-hosted `native/typenative` binary and refreshed by [vendor.mjs](vendor.mjs) with only the mechanical
 ESM/host adaptations documented in [VENDOR.md](VENDOR.md). [main.ts](main.ts) wires up the standard `tsc`
 CLI entrypoint (`executeCommandLine(sys, noop, sys.args)`), with standard `lib.*.d.ts` files sourced from
 `node_modules/typescript/lib/` into an adjacent `lib/` directory (never committed to git).
@@ -113,33 +113,32 @@ TypeNative 0.8.0, default (non-`--release`) build. Binary size: 47.9 MB.
 
 | Workload | Node.js (median) | TypeNative (median) | TypeNative vs Node |
 | --- | ---: | ---: | --- |
-| Cold CLI startup (`tsc --version`, 15 runs) | 171.9 ms | 14.9 ms | **11.56x faster** |
-| Single-file strict compile (`.js`+`.d.ts`+`.map`, 5 runs) | 716.5 ms | 2,097.0 ms | 2.93x slower (0.34x) |
-| Medium project cold build (22 files, 5 runs) | 830.8 ms | 2,426.1 ms | 2.92x slower (0.34x) |
-| Medium project incremental warm no-op (5 runs) | 382.7 ms | 620.4 ms | 1.62x slower (0.62x) |
-| Medium project incremental 1-file edit rebuild (5 runs) | 422.0 ms | 642.1 ms | 1.52x slower (0.66x) |
-| Large real-world project (`tsc --noEmit` on TypeNative `src/`, 3 runs) | 2,998.6 ms | 11,625.7 ms | 3.88x slower (0.26x) |
+| Cold CLI startup (`tsc --version`, 15 runs) | 178.0 ms | 15.9 ms | **11.20x faster** |
+| Single-file strict compile (`.js`+`.d.ts`+`.map`, 5 runs) | 763.0 ms | 1,399.3 ms | 1.83x slower (0.55x) |
+| Medium project cold build (22 files, 5 runs) | 890.0 ms | 1,732.8 ms | 1.95x slower (0.51x) |
+| Medium project incremental warm no-op (5 runs) | 408.3 ms | 391.7 ms | **1.04x faster** |
+| Medium project incremental 1-file edit rebuild (5 runs) | 452.4 ms | 408.7 ms | **1.11x faster** |
+| Large real-world project (`tsc --noEmit` on TypeNative `src/`, 3 runs) | 3,254.2 ms | 8,241.7 ms | 2.53x slower (0.39x) |
 
 ### Honest performance notes
 
-- **Cold startup is 11.6x faster** (14.9 ms vs 171.9 ms): Node.js has to load and parse ~178K lines of
+- **Cold startup is 11.2x faster** (15.9 ms vs 178.0 ms): Node.js has to load and parse ~178K lines of
   compiler JS on startup; the native binary starts directly in compiled machine code.
-- **Incremental warm builds are within 1.5x–1.6x of Node** (620–642 ms vs 383–422 ms) after fixing
-  `.tsbuildinfo` view retention and `ReadonlyCollection.keys()` slice-to-channel conversion, which cut
-  incremental warm rebuilds by **5.4x** (from 3,333 ms to 620 ms).
-- **Full type-checking is 2.9x–3.9x slower than V8** (2.92x–2.93x on single-file and medium projects,
-  3.88x on TypeNative's `src/`).
+- **Incremental warm builds are faster than Node.js** (**1.04x faster** on warm no-op: 391.7 ms vs 408.3 ms;
+  **1.11x faster** on 1-file edit rebuilds: 408.7 ms vs 452.4 ms).
+- **Full cold type-checking is 1.83x–2.53x slower than V8** (1.83x on single-file strict, 1.95x on medium
+  22-file cold builds, 2.53x on TypeNative's ~148K-line `src/` with `--noEmit`, using **~964 MB** RAM vs
+  the earlier 1,811 MB).
   Unlike hand-written Go (`typescript-go`), TypeScript's own compiler relies heavily on dynamic `any`-typed
   AST/Node/Symbol/Type objects (`*TnMap[string, interface{}]`) and structural discriminated-union casts
-  across `checker.ts` (~54K lines), where V8's inline caches optimize monomorphic property loads while
-  transpiled Go still goes through dynamic property lookup and map/slice indirection.
+  across `checker.ts` (~54K lines), where V8's JIT specializes polymorphic call sites at runtime.
 - Profiling with `go tool pprof` yielded major general improvements in TypeNative's runtime and codegen:
-  typed specialization of read-only erased-generic array calls (eliminating O(n) `lineStarts` array boxing
-  in `binarySearch`), 4-slot polymorphic `tnPIC` with shape-transition store caches, an 8192-slot
-  megamorphic stub cache with negative-hit caching for absent optional AST properties, exponential growth
-  for `TnMap.nums`, direct `*TnMap`/`*[]interface{}` fast paths in `TnSame`, fast `TnCallMember` collection
-  dispatch, expression-level struct field write-backs (persisting `file.lineMap`), 32-key inline `TnMap`
-  shapes with O(1) `idxMap`, fast typed callback adapters in `tnFuncAdapter`, leak-free `uintptr` keys in
-  `tnViews`/`tnMirrors`, zero-alloc sequential `TnSetAt`, and 32 big-string UTF-16 index cache slots.
-  Together these cut `realworld-noemit` from 151 s down to **11.6 s** (a **13.0x** speedup) and medium
-  warm incremental builds from 3.33 s down to 0.62 s.
+  compact typed-slot `TnMap` layout with lazy `dict` (halving GC pointer scan area and cutting `tsc` RAM from
+  1,811 MB to ~964 MB), constructor-root prefix shape matching (`tnShape.ctorRoot`) so polymorphic AST/Symbol/Type/Signature
+  reads hit monomorphically in `tnPIC.s0`, pre-shaped constructor prologues + non-variadic `TnNew0..3` / `TnCallValue0..3`,
+  compile-time int32 `switch` jump-table lowering (542 switches in `tsc`), specialized strict-equality/truthy/nil ICs
+  and bitwise int32 truthiness, dense integer-keyed read-only `const` lookup slices (`forEachChildTable`, `visitEachChildTable`),
+  phantom-brand union unwrapping (`__String` -> `string` open-addressed `SymbolTable`), direct `TnCloneJS` Map cloning,
+  32K megamorphic stub cache with negative-hit caching, and typed specialization of erased-generic array calls.
+  Together these cut `realworld-noemit` from 151 s -> 11.6 s -> **8.24 s** (**18.3x** faster than initial
+  bring-up) and pushed warm incremental rebuilds ahead of Node.js (3.33 s -> 0.62 s -> **0.39 s**).

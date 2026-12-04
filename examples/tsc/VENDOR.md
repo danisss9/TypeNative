@@ -6,14 +6,15 @@ Upstream, pinned:
 | --- | --- | --- | --- | --- |
 | `typescript` | 6.0.3 | `050880ce59e30b356b686bd3144efe24f875ebc8` | Apache-2.0 | https://github.com/microsoft/TypeScript (`src/compiler/`, `src/tsc/`) |
 
-`vendor/typescript/LICENSE.txt` is kept beside `src/`.
+`vendor/typescript/LICENSE.txt` at the repository root is kept beside `vendor/typescript/src/`
+(shared between the self-hosted TypeNative compiler and `examples/tsc/`).
 
 ## Reproducing (`node vendor.mjs`)
 
 `vendor.mjs` performs a sparse, blobless checkout of the pinned commit, runs
 TypeScript's own `scripts/processDiagnosticMessages.mjs` to generate
 `src/compiler/diagnosticInformationMap.generated.ts`, crawls all files reachable
-from `src/tsc/tsc.ts`, and copies them into `vendor/typescript/src/` with
+from `src/tsc/tsc.ts`, and copies them into top-level `vendor/typescript/src/` with
 strictly mechanical ESM/host edits:
 
 1. **Relative import specifiers:** `.js` extensions rewritten to `.ts` so both

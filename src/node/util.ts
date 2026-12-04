@@ -344,6 +344,11 @@ func (ins *tnInspector) formatError(e *TnError, name string, fields []tnField, d
 }
 
 func tnInspectSetLike(rv reflect.Value) bool {
+	if rv.IsValid() && rv.CanInterface() && (rv.Kind() != reflect.Pointer || !rv.IsNil()) {
+		if m, ok := rv.Interface().(interface{ TnJSKind() uint8 }); ok {
+			return m.TnJSKind() == 2
+		}
+	}
 	t := rv.Type()
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -351,12 +356,12 @@ func tnInspectSetLike(rv reflect.Value) bool {
 	if t.Kind() != reflect.Struct || t.NumField() < 2 {
 		return false
 	}
-	f, ok := t.FieldByName("values")
+	f, ok := t.FieldByName("vals")
 	if !ok {
 		return false
 	}
-	values := f.Type
-	return values.Kind() == reflect.Map && values.Elem().Kind() == reflect.Struct && values.Elem().NumField() == 0
+	vals := f.Type
+	return vals.Kind() == reflect.Slice && vals.Elem().Kind() == reflect.Struct && vals.Elem().NumField() == 0
 }
 
 func (ins *tnInspector) formatCompound(v interface{}, rv reflect.Value, depth int) string {

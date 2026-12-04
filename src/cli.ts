@@ -111,8 +111,11 @@ module.enableCompileCache?.();
 
   const sourcePath: string | null = answers.tsCode ? null : (source ?? answers.path ?? null);
 
-  const { parseAstJson } = await import('./parse-node.js');
-  const { typeCheckNode } = await import('./typecheck-node.js');
+  const ts = (await import('typescript')).default as any;
+  const { createAstParser } = await import('./parse-ast.js');
+  const { createTypeChecker } = await import('./typecheck.js');
+  const checker = createTypeChecker(ts);
+  const parseAstJson = createAstParser(ts, checker.getCachedSourceFile);
   const typesDir = fileURLToPath(new URL('../types', import.meta.url));
   run({
     source: sourcePath,
@@ -120,7 +123,7 @@ module.enableCompileCache?.();
     scriptMode,
     tsCode: answers.tsCode ?? null,
     parse: parseAstJson,
-    typeCheck: args.noTypeCheck ? null : (fileName: string) => typeCheckNode(fileName, typesDir),
+    typeCheck: args.noTypeCheck ? null : (fileName: string) => checker.typeCheck(fileName, typesDir),
     vendorDir: fileURLToPath(new URL('../govendor', import.meta.url)),
     target: args.target,
     release: args.release,

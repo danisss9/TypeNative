@@ -36,6 +36,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added automated Capacitor & Cordova verification suite
     (`scripts/test-capacitor.mjs`, `npm run test:capacitor`).
 
+### Changed
+
+- **Self-hosted native compiler embeds TypeScript 6.0.3 in-process:** replaced
+  the external `tsparser` process with the unmodified vendored TypeScript 6.0.3
+  compiler (`vendor/typescript/`, promoted from `examples/tsc/vendor/typescript/`
+  and shared by both `examples/tsc` and `native/typenative`).
+  - Unified AST parsing (`src/parse-ast.ts`) and type-checking
+    (`src/typecheck.ts`) across the Node CLI (`src/cli.ts`), conformance workers
+    (`scripts/conformance-worker.mjs`), and the self-hosted native entrypoint
+    (`src/native/main.ts` + `src/native/ts-vendor.ts`), reusing `SourceFile`s
+    parsed during type-checking.
+  - `npm run build:native` now emits a single standalone `native/typenative`
+    binary plus `native/lib/lib.*.d.ts` (resolved automatically via
+    `$TS_LIB_DIR`, adjacent `native/lib/`, or `node_modules/typescript/lib/`,
+    with `GOFLAGS=-gcflags=-l` by default to keep Go compilation under 2 GB RAM
+    on CI runners).
+  - Updated `scripts/bootstrap-check.mjs` to verify both the Node vs native
+    byte-for-byte Go fixpoint (158 Go files) and type-check parity across
+    default `types/` and standard-lib `tsconfig.json` projects.
+- **`tsc` & dynamic runtime performance and memory (`src/transpiler.ts`):**
+  - **Compact `TnMap` layout & shape caches:** moved rare dictionary/accessor
+    fields into a lazy `dict *tnMapDict[K, V]` pointer (shrinking `TnMap` from
+    152 B to 72 B / 5-pointer `ptrdata`), added dense typed `tnShapeSlot`
+    (`nums []float64` + `vals []interface{}`) with monotonic `generalize()`,
+    `tnFlagHasAccessor`, 32K `tnMegaCache`, and `ic.t0` transition caching on
+    `TnSetFloatIC`.
+  - **Inline caches & dynamic expression fast paths:** lowered numeric/enum
+    int32 `switch` statements to Go jump tables (`TnGetSwitchIntIC`,
+    `TnSwitchInt`), added strict equality and nil/undefined/truthy peek ICs
+    (`TnGetEqFloatIC`, `TnGetEqStrIC`, `TnGetIsUndefinedIC`, `TnGetIsNilIC`,
+    `TnGetTruthyIC`), IC-backed dynamic compound assignment & `++`/`--`,
+    missing-slot PIC caching, and concrete fast paths in
+    `TnTruthy`/`TnIsNil`/`TnSame`.
+  - **Constructor shapes, dispatch tables & transpiler speed:** pre-shaped
+    constructor prologues (1+ leading `this.k = v` assignments via immutable
+    `tnBuildCtorShape`) with constructor-root prefix shape matching
+    (`tnShape.ctorRoot` + inline `s0` fast path in `tnPIC.find`), non-variadic
+    `TnNew0..3` / `TnCallValue0..3`, dense integer-keyed read-only `const`
+    lookup slices (`forEachChildTable` / `visitEachChildTable`), phantom-brand
+    union unwrapping (`__String` → `string`), compile-time int32 enum bitwise
+    folding, `Map` type propagation + `TnCloneJS()`, and an O(1)
+    `blockBindingsCache` / `functionScopeNameSets` eliminating an O(N²) block
+    binding scan (cutting `npm run build:native` from 126 s to ~70 s).
+  - On `examples/tsc`, warm incremental builds now beat Node.js (warm no-op
+    377 ms vs 394 ms, 1.05x faster; 1-file edit 396 ms vs 436 ms, 1.10x
+    faster), single-file strict improved 2,097 ms → 1,389 ms (1.87x vs Node),
+    medium 22-file cold improved 2,426 ms → 1,676 ms (1.93x vs Node), and large
+    `--noEmit` on `src/` improved from 11.63 s / 1,811 MB to 7.50–8.78 s /
+    ~1.2 GB (Bind 1.07 s → 0.51 s), with 23/23 byte-for-byte parity.
+
+### Fixed
+
+- **Interface adapter variadic forwarding:** fixed `emitInterfaceAdapter` to
+  forward variadic parameters with `...` (`args...`) instead of wrapping them in
+  a length-1 slice.
+- **UTF-16 surrogate pairs in `String.fromCharCode`:** decoded multi-argument,
+  spread, and `.apply` `String.fromCharCode` calls through `unicode/utf16.Decode`
+  so non-BMP surrogate pairs (e.g. `'\u{1F600}'`) decode accurately.
+- **Union-member interface identity & escaping parameter mutations:** kept
+  non-discriminated pure-data interface union hierarchies cast via non-literal
+  `as Sub` open in `collectOpenObjectTypes()` (fixing `FlowNode` / `FlowLabel`
+  narrowing after `while (true)` and `switch`) and treated escaping parameter
+  assignments as mutating in `mutatesParameterFields()`.
+- **Shared `never[]` empty-slice sentinel identity:** preserved `===` identity
+  of shared empty-array sentinels (such as TypeScript's `emptyArray`) across
+  typed slice conversions in `TnConvertDynamic`, `TnSliceAs`, and `TnSame` via
+  weak-tracked zero-len/zero-cap sentinel slices (`make([]T, 1)[:0:0]`).
+- **Typed-nil normalization on dynamic objects:** normalized typed-nil pointers
+  and slices in `tnMapSetStr` to `nil` (`undefined`), matching `TnIsNil` and
+  preventing unset optional slice fields from serializing as `[]` in
+  `JSON.stringify`.
+- **Cross-transpilation state isolation:** cleared 27 module-level caches and
+  recursion guards (`openObjectTypeNames`, `valueShadowedTypeNames`,
+  `topLevelClassNames`, `emittedMethodResults`, `enumMemberGoTypes`, etc.) at
+  the start of `transpileToNative` so persistent worker processes do not leak
+  state across compilations.
+
+### Removed
+
+- **External `tsparser` Go binary:** deleted `tsparser/` (including its
+  `github.com/buke/typescript-go-internal` dependency), `TYPENATIVE_TSPARSER`,
+  and the separate parser/checker entrypoints (`src/parse-native.ts`,
+  `src/parse-node.ts`, `src/typecheck-node.ts`, `src/main.ts`).
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

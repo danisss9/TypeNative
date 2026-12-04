@@ -1,7 +1,7 @@
 // Core compiler logic — kept free of Node-only dependencies (inquirer, execa,
 // fs-extra) so this module transpiles with TypeNative itself.
 // Node-only interactive prompting lives in src/cli.ts; the self-hosted entry
-// point is src/main.ts.
+// point is src/native/main.ts.
 
 import path from 'node:path';
 import * as fs from 'node:fs';
@@ -47,10 +47,10 @@ export interface RunOptions {
   scriptMode: boolean;
   tsCode: string | null;
   // Parses TypeScript source into the normalized JSON AST
-  // (src/parse-node.ts under Node, src/parse-native.ts self-hosted)
+  // (src/parse-ast.ts, backed by npm typescript under Node or vendored TypeScript self-hosted)
   parse: (code: string, tsx: boolean) => any;
-  // Type-checks the program rooted at a file (src/typecheck-node.ts under
-  // Node, `tsparser --check` self-hosted); null skips it (--no-typecheck)
+  // Type-checks the program rooted at a file (src/typecheck.ts, backed by npm
+  // typescript under Node or vendored TypeScript self-hosted); null skips it (--no-typecheck)
   typeCheck: ((fileName: string) => TypeCheckDiagnostic[]) | null;
   // The package's govendor/ directory: third-party Go modules generated
   // programs may import (node:sqlite's driver), see scripts/vendor-go.mjs
@@ -140,7 +140,7 @@ const MIN_GO_MINOR = 26;
 const MIN_NODE_MAJOR = 26;
 
 // Parsed command line, shared by the Node CLI (src/cli.ts) and the
-// self-hosted one (src/main.ts)
+// self-hosted one (src/native/main.ts)
 export interface CliArgs {
   help: boolean;
   version: boolean;

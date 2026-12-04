@@ -1,12 +1,15 @@
-// Self-hosting entry point: this file is what TypeNative compiles to produce
-// the native compiler binary. Interactive prompts use the transpilable
-// prompt module (sync stdin) instead of inquirer.
+// Self-hosting entry point: TypeNative compiles this file into the standalone
+// native compiler binary (`native/typenative`). Parsing and type-checking run
+// directly in-process via the vendored TypeScript 6.0.3 compiler (zero external
+// parser process), and interactive prompts use the transpilable sync stdin module.
 
 import path from 'node:path';
-import { run, createProject, addPlatformConfig, parseCliArgs, usage, checkEnvironment } from './index.js';
-import { ask, askMultiline, confirm } from './prompt.js';
-import { parseAstJsonNative, typeCheckNative } from './parse-native.js';
-import { VERSION } from './version.js';
+import { run, createProject, addPlatformConfig, parseCliArgs, usage, checkEnvironment } from '../index.js';
+import { ask, askMultiline, confirm } from '../prompt.js';
+import { VERSION } from '../version.js';
+import { createAstParser } from '../parse-ast.js';
+import { createTypeChecker, resolveTsLibDir } from '../typecheck.js';
+import { createVendorTs } from './ts-vendor.ts';
 
 (function main() {
   const args = parseCliArgs(process.argv.slice(2));
@@ -60,16 +63,21 @@ import { VERSION } from './version.js';
   }
 
   // The native compiler lives in native/, next to the package's govendor/ and types/
-  const packageDir = path.join(path.dirname(path.resolve(process.argv[0])), '..');
+  const packageDir = path.join(path.dirname(path.resolve(process.execPath || process.argv[0])), '..');
   const vendorDir = path.join(packageDir, 'govendor');
   const typesDir = path.join(packageDir, 'types');
-  const typeCheck = args.noTypeCheck ? null : (fileName: string) => typeCheckNative(fileName, typesDir);
+
+  const tsCompiler = createVendorTs();
+  const checker = createTypeChecker(tsCompiler, resolveTsLibDir);
+  const parse = createAstParser(tsCompiler, checker.getCachedSourceFile);
+  const typeCheck = args.noTypeCheck ? null : (fileName: string) => checker.typeCheck(fileName, typesDir);
+
   run({
     source,
     output,
     scriptMode,
     tsCode,
-    parse: parseAstJsonNative,
+    parse,
     typeCheck,
     vendorDir,
     target: args.target,

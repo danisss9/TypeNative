@@ -12,14 +12,14 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as ts from './vendor/typescript/src/compiler/_namespaces/ts.ts';
+import * as ts from '../../vendor/typescript/src/compiler/_namespaces/ts.ts';
 
 function resolveLibDir(): string | null {
   const candidates: string[] = [];
   const envDir = process.env.TS_LIB_DIR;
   if (envDir) candidates.push(path.resolve(envDir));
 
-  // Under Node (`run-node.mjs`), process.argv[1] is `.cache/node/main.js`.
+  // Under Node (`run-node.mjs`), process.argv[1] is `.cache/node/examples/tsc/main.js`.
   // Under TypeNative, process.execPath (or process.argv[0]) is the binary path.
   const entry = process.argv[1] && (process.argv[1].endsWith('.js') || process.argv[1].endsWith('.ts'))
     ? path.resolve(process.argv[1])
@@ -30,6 +30,7 @@ function resolveLibDir(): string | null {
     path.join(entryDir, 'lib'),
     entryDir,
     path.resolve(entryDir, '..', 'lib'),
+    path.resolve(entryDir, '..', '..', '..', 'lib'),
     path.resolve(process.cwd(), 'node_modules', 'typescript', 'lib'),
   );
 

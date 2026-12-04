@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..', '..');
 const outDir = path.join(here, '.cache', 'node');
-export const nodeMain = path.join(outDir, 'main.js');
+export const nodeMain = path.join(outDir, 'examples', 'tsc', 'main.js');
 export const tsLibSrc = path.join(repoRoot, 'node_modules', 'typescript', 'lib');
 
 function newestSource(dir, newest = 0) {
@@ -41,7 +41,10 @@ export function copyLibFiles(destLibDir) {
 }
 
 export function buildNode() {
-  const sources = Math.max(fs.statSync(path.join(here, 'main.ts')).mtimeMs, newestSource(path.join(here, 'vendor')));
+  const sources = Math.max(
+    fs.statSync(path.join(here, 'main.ts')).mtimeMs,
+    newestSource(path.join(repoRoot, 'vendor', 'typescript')),
+  );
   const libDir = path.join(here, '.cache', 'lib');
   const staleNodeLib = path.join(outDir, 'lib');
   if (fs.existsSync(staleNodeLib)) fs.rmSync(staleNodeLib, { recursive: true, force: true });
@@ -66,7 +69,7 @@ export function buildNode() {
     noLib: true,
     noCheck: true,
     skipLibCheck: true,
-    rootDir: here,
+    rootDir: repoRoot,
     outDir,
   });
   const result = program.emit();

@@ -84,16 +84,14 @@ import {
   GoNamedImport
 } from './go/bridge.js';
 
-// Normalized JSON AST node (see src/parse-node.ts and tsparser/main.go)
+// Normalized JSON AST node (see src/parse-ast.ts)
 type AstNode = any;
-// Parser injected by the caller: Node CLI uses the typescript npm package,
-// the self-hosted binary spawns the tsparser Go tool.
+// Parser injected by the caller (src/parse-ast.ts over npm typescript under
+// Node or over the embedded vendored TypeScript compiler in native/typenative).
 type ParseFunction = (code: string, tsx: boolean) => AstNode;
 
-// Shim over the removed `typescript` import: predicates and kind names operate
-// on the normalized JSON AST ({kind: 'Xxx', ...} plain objects) produced by
-// src/parse-node.ts (Node) or the tsparser Go tool (self-hosted).
-// Kept as a `ts` object so the transpiler code keeps its shape.
+// Predicates and kind names operating on the normalized JSON AST
+// ({kind: 'Xxx', ...} plain objects) produced by src/parse-ast.ts.
 function isArrayBindingPattern(n: AstNode): boolean {
   return n?.kind === 'ArrayBindingPattern';
 }
@@ -437,6 +435,9 @@ const declaredInterfaces = new Map<string, AstNode>();
 // Interfaces registered under their collision-renamed names, by the original
 // name a type reference that wasn't renamed still uses (a File under File_3)
 const interfacesByOriginalName = new Map<string, AstNode[]>();
+// Interfaces dropped because a value shares their Go name (e.g. interface Symbol
+// + function Symbol): kept only as member-type metadata for collection lowering
+const shadowedInterfaces = new Map<string, AstNode>();
 const declaredTypeAliases = new Map<string, AstNode>();
 // Package-level declarations of the main file's top-level variables
 const mainPackageVariables: string[] = [];
@@ -486,11 +487,19 @@ function collectMainGlobalVarNames(sf: AstNode): void {
 }
 const hoistedBigInts = new Map<string, string>();
 let propICCount = 0;
+let ctorShapeCount = 0;
+const denseIntTables = new Map<string, { elemType: string; maxKey: number; entries: { key: number; expr: AstNode }[] }>();
 function allocPropIC(): string {
   const idx = propICCount++;
   importedPackages.add('sync/atomic');
   useHelper('orderedMap');
   return `__tnICs[${idx}]`;
+}
+function allocCtorShape(): number {
+  const idx = ctorShapeCount++;
+  importedPackages.add('sync/atomic');
+  useHelper('orderedMap');
+  return idx;
 }
 
 // String variables proven all-ASCII inside an active fast-path loop branch
@@ -1038,6 +1047,8 @@ const interfacePropertyTypes = new Map<string, Map<string, string>>();
 const typeAliases = new Map<string, AstNode>();
 const enumNames = new Set<string>();
 const enumBaseTypes = new Map<string, 'string' | 'float64' | 'interface{}'>();
+const enumNumericConstants = new Map<string, number>();
+let activeSwitchInt32Cases: Map<AstNode, number> | undefined;
 const emittedFunctionReturnTypes = new Map<string, string>();
 // Member types of heterogeneous enums ("E.A" → float64 / string)
 const enumMemberGoTypes = new Map<string, string>();
@@ -3993,6 +4004,57 @@ const objectLiteralMethodNames = new Set<string>();
 // top-level function of the same name, see calledFunctionDeclaration)
 const nestedFunctionNames = new Set<string>();
 
+interface BlockBindings {
+  stmtCount: number;
+  vars: Set<string>;
+  nonVarDecls: Set<string>;
+  nestedFns: Map<string, AstNode>;
+  fnsWithBody: Map<string, AstNode>;
+  fnsAny: Map<string, AstNode>;
+}
+
+const blockBindingsCache = new Map<AstNode, BlockBindings>();
+const functionScopeNameSets = new Map<AstNode, Set<string>>();
+
+function getBlockBindings(block: AstNode): BlockBindings {
+  const stmts = block.statements ?? [];
+  const stmtCount: number = stmts.length;
+  const cached = blockBindingsCache.get(block);
+  if (cached && cached.stmtCount === stmtCount) return cached;
+  const vars = new Set<string>();
+  const nonVarDecls = new Set<string>();
+  const nestedFns = new Map<string, AstNode>();
+  const fnsWithBody = new Map<string, AstNode>();
+  const fnsAny = new Map<string, AstNode>();
+  const addBinding = (target: Set<string>, name: AstNode | undefined): void => {
+    if (!name) return;
+    if (isIdentifier(name)) {
+      target.add(name.text);
+      return;
+    }
+    for (const el of name.elements ?? []) {
+      if (!isOmittedExpression(el)) addBinding(target, el.name);
+    }
+  };
+  for (const st of stmts) {
+    if (isFunctionDeclaration(st) && st.name?.text) {
+      const fnName: string = st.name.text;
+      if (!fnsAny.has(fnName)) fnsAny.set(fnName, st);
+      if (st.body && !fnsWithBody.has(fnName)) fnsWithBody.set(fnName, st);
+      if (isNestedFunctionDeclaration(st) && !nestedFns.has(fnName)) nestedFns.set(fnName, st);
+    } else if (isVariableStatement(st) && st.declarationList) {
+      const isNonVar = st.declarationList.declarationKind !== 'var';
+      for (const d of st.declarationList.declarations ?? []) {
+        addBinding(vars, d.name);
+        if (isNonVar) addBinding(nonVarDecls, d.name);
+      }
+    }
+  }
+  const entry: BlockBindings = { stmtCount, vars, nonVarDecls, nestedFns, fnsWithBody, fnsAny };
+  blockBindingsCache.set(block, entry);
+  return entry;
+}
+
 // The function declaration a call of `name` at `at` runs: a declaration in an
 // enclosing block shadows a top-level one (undefined when a parameter or a
 // variable of an enclosing scope holds the name)
@@ -4001,11 +4063,10 @@ function calledFunctionDeclaration(name: string, at: AstNode): AstNode | undefin
   if (nestedFunctionNames.has(name) || variableGoTypes.has(name)) {
     for (let n = at.parent; n && n.kind !== 'SourceFile'; n = n.parent) {
       if (Array.isArray(n.statements)) {
-        const found = n.statements.find((st: AstNode) => isFunctionDeclaration(st) && st.body && st.name?.text === name)
-          ?? n.statements.find((st: AstNode) => isFunctionDeclaration(st) && st.name?.text === name);
+        const b = getBlockBindings(n);
+        const found = b.fnsWithBody.get(name) ?? b.fnsAny.get(name);
         if (found) return found;
-        const variable = n.statements.some((st: AstNode) => isVariableStatement(st) && declarationListBinds(st.declarationList, name));
-        if (variable) return undefined;
+        if (b.vars.has(name)) return undefined;
       }
       if (FUNCTION_LIKE_KINDS.has(n.kind) && (n.parameters ?? []).some((p: AstNode) => {
         if (isIdentifier(p.name)) return p.name.text === name;
@@ -4233,6 +4294,36 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   erasedSpecializationCount = 0;
   declaredInterfaces.clear();
   interfacesByOriginalName.clear();
+  shadowedInterfaces.clear();
+  openObjectTypeNames.clear();
+  valueShadowedTypeNames.clear();
+  topLevelClassNames.clear();
+  emittedMethodResults.clear();
+  enumMemberGoTypes.clear();
+  blockLabels.clear();
+  assignmentNarrowed.clear();
+  hoistedTypedArraySlices.clear();
+  hoistedDataViewVars.clear();
+  generatorSeqCache.clear();
+  discardedExpressions.clear();
+  arrayBufferVariables.clear();
+  int32PrivateFieldCache.clear();
+  unionsMerging.clear();
+  implementedInterfacesInProgress.clear();
+  inferringNestedFunctions.clear();
+  inferringFunctions.clear();
+  aliasesExpanding.clear();
+  aliasCategoryCheck.clear();
+  dynamicArrayOrDispatch.clear();
+  typeQueryInProgress.clear();
+  voidCallCheck.clear();
+  asyncInlineCache.clear();
+  generatorYieldsInferring.clear();
+  pendingModules.clear();
+  typeOnlyRenamedNames.clear();
+  dualCallSubst.clear();
+  blockBindingsCache.clear();
+  functionScopeNameSets.clear();
   declaredTypeAliases.clear();
   // (rebuilt by linkParents while the files are parsed below)
   localGoTypes.clear();
@@ -4315,6 +4406,8 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   typeAliases.clear();
   enumNames.clear();
   enumBaseTypes.clear();
+  enumNumericConstants.clear();
+  activeSwitchInt32Cases = undefined;
   importAliases.clear();
   includedLocalImports.clear();
   requireFunctionNames.clear();
@@ -4359,6 +4452,8 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   asyncGeneratorSeqCache.clear();
   presizedPushTargets.clear();
   propICCount = 0;
+  ctorShapeCount = 0;
+  denseIntTables.clear();
   asciiStringGoVars.clear();
   unicodeStringGoVars.clear();
   keyOrderTables.clear();
@@ -4486,6 +4581,7 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
     }
   }
   collectObjectLiteralAccessors([...linkedModules.values()].map((m) => m.ast));
+  collectDenseIntTables([sourceFile, ...[...linkedModules.values()].map((m) => m.ast)]);
   collectMainGlobalVarNames(sourceFile);
   const transpiledCode = visit(sourceFile, { addFunctionOutside: true });
   const transpiledCodeOutside = emitOutsideNodes();
@@ -4522,6 +4618,10 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   if (propICCount > 0) {
     importedPackages.add('sync/atomic');
     helpersCode += `\n\nvar __tnICs [${propICCount}]tnPIC`;
+  }
+  if (ctorShapeCount > 0) {
+    importedPackages.add('sync/atomic');
+    helpersCode += `\n\nvar __tnCtorShapes [${ctorShapeCount}]atomic.Pointer[tnShape]`;
   }
   // Object literal allocations: TnLit where the struct may be a strict prefix
   // of a merged union the program converts objects to, else plain
@@ -5248,6 +5348,8 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     // (dynamic elements of a typed literal assert their type)
     return `[]${type} {${(node.elements ?? []).map((e) => (arrayElementNeedsConversion(e, type) ? toGoValueOfType(e, type) : visit(e))).join(', ')}}`;
   } else if (isBlock(node)) {
+    const preShaped = tryPreShapedCtorBody(node, options);
+    if (preShaped !== undefined) return preShaped;
     return `{\n\t\t${coverageEnter(node)}${options.prefixBlockContent ?? ''}${visitBlockStatements(
       node.statements ?? []
     )}${options.extraBlockContent ?? ''}${fallbackReturn(node)}}${options.inline ? '' : '\n\t'}`;
@@ -5279,6 +5381,15 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
   } else if (node.kind === 'TnGeneratorItems') {
     return visitGeneratorItems(node);
   } else if (isElementAccessExpression(node)) {
+      // Dense integer-keyed read-only const lookup table (e.g. forEachChildTable[node.kind])
+      if (!hasQuestionDot(node) && !isAssignmentTarget(node)) {
+        const dt = unwrapDenseTableTarget(node.expression);
+        if (dt) {
+          useHelper('dynamic');
+          const keyCode = asFloatOperand(node.argumentExpression, visit(node.argumentExpression));
+          return `tnDenseLookup(${getSafeName(dt.name)}, ${keyCode})`;
+        }
+      }
       // a?.[k].c (the chain goes on past the guard): all of it runs only if a is set
       if (!isCallee(node) && !isAssignmentTarget(node) && isOptionalChainContinuation(node)) {
         const continuation = visitOptionalChainContinuation(node);
@@ -6193,6 +6304,27 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     // const a = m.get(k)! of a Map holding arrays by reference: the variable
     // is that reference (a.push(x) changes the array in the map)
     const isTopLevelDecl = isVariableStatement(node.parent?.parent) && isSourceFile(node.parent?.parent?.parent);
+    if (isTopLevelDecl && isIdentifier(node.name) && denseIntTables.has(node.name.text)) {
+      const dt = denseIntTables.get(node.name.text)!;
+      const sliceType = `[]${dt.elemType}`;
+      variableGoTypes.set(node.name.text, sliceType);
+      topLevelGoTypes.set(node.name.text, sliceType);
+      referenceArrays.delete(node.name.text);
+      topLevelReferenceArrays.delete(node.name.text);
+      ensureGoTypePackages(sliceType);
+      const goName = getSafeName(node.name.text);
+      const sets = dt.entries.map((e) => `__t[${e.key}] = ${toGoValueOfType(e.expr, dt.elemType)}`).join('; ');
+      const initExpr = `func() ${sliceType} { __t := make(${sliceType}, ${dt.maxKey + 1}); ${sets}; return __t }()`;
+      if (emittingModuleFile && moduleInitAssignments) {
+        moduleInitAssignments.push(`${goName} = ${initExpr}`);
+        return `var ${goName} ${goLocalType(sliceType)}`;
+      }
+      if (emittingModuleFile) {
+        return `var ${goName} ${goLocalType(sliceType)} = ${initExpr}`;
+      }
+      mainPackageVariables.push(`var ${goName} ${goLocalType(sliceType)}`);
+      return `${goName} = ${initExpr}`;
+    }
     // (as is a call's *[]T result: a generic V bound to a Map's array values)
     // (or an object's array field read by a computed key: old[phase])
     const callResultReference = isIdentifier(node.name) && !node.type && !!node.initializer && (isCallExpression(unwrapParentheses(node.initializer)) || isElementAccessExpression(unwrapParentheses(node.initializer))) &&
@@ -6561,14 +6693,14 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       node.expression.expression.name.text === 'fromCharCode' &&
       (node.arguments ?? []).length >= 2
     ) {
-      importedPackages.add('strings');
+      importedPackages.add('unicode/utf16');
       useHelper('dynamic');
       const codesArg = node.arguments[1];
       const codesType = inferExpressionType(codesArg) ?? '';
-      const codesCode = codesType.startsWith('[]') || codesType.startsWith('*[]') ? visit(codesArg) : `TnToArray(${visit(codesArg)})`;
+      const codesCode = codesType.startsWith('*[]') ? `TnDerefSlice(${visit(codesArg)})` : codesType.startsWith('[]') ? visit(codesArg) : `TnToArray(${visit(codesArg)})`;
       if (!codesType.startsWith('[]') && !codesType.startsWith('*[]')) useHelper('arraySubclass');
-      const toRune = codesType === '[]float64' || codesType === '*[]float64' ? 'rune(int(__c))' : 'rune(int(TnNumber(__c)))';
-      return `func() string { var __b strings.Builder; for _, __c := range ${codesCode} { __b.WriteRune(${toRune}) }; return __b.String() }()`;
+      const toU16 = codesType === '[]float64' || codesType === '*[]float64' ? 'uint16(int64(__c))' : 'uint16(int64(TnNumber(__c)))';
+      return `func() string { var __u []uint16; for _, __c := range ${codesCode} { __u = append(__u, ${toU16}) }; return string(utf16.Decode(__u)) }()`;
     }
     // f(…)(…) / tag`…`(…) / obj.unionField(…) whose callee is a dynamic value (interface{}): called reflectively
     if ((isCallExpression(node.expression) || node.expression.kind === 'TaggedTemplateExpression' || (isPropertyAccessExpression(node.expression) && !hasQuestionDot(node.expression) && !isDynamicValue(node.expression.expression))) && inferExpressionType(node.expression) === 'interface{}' &&
@@ -6664,7 +6796,10 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         return `TnCallValueString(${visit(node.expression)}, ${visit(node.arguments[0])})`;
       }
       const callArgs = (node.arguments ?? []).map((a: AstNode) => toGoValueOfType(a, 'interface{}'));
-      const call = `TnCallValue(${[visit(node.expression), ...callArgs].join(', ')})`;
+      const fnExpr = visit(node.expression);
+      const call = callArgs.length <= 3
+        ? `TnCallValue${callArgs.length}(${[fnExpr, ...callArgs].join(', ')})`
+        : `TnCallValue(${[fnExpr, ...callArgs].join(', ')})`;
       const callType = inferExpressionType(node);
       if (callType && callType !== 'interface{}' && callType !== 'any' && callType !== 'nil' && !isDiscardedValue(node)) {
         return NULLABLE_PRIMITIVE_TYPES.includes(callType) ? `TnAsPtr[${callType.slice(1)}](${call})` : `TnAs[${callType}](${call})`;
@@ -6680,7 +6815,11 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       if (isStructReceiver && getStructFieldGoType(structType, node.expression.name.text) === 'interface{}' && !isStructMethodField(structType, node.expression.name.text)) {
         useHelper('dynamic');
         useHelper('error');
-        return `TnCallValue(${[visit(node.expression), ...(node.arguments ?? []).map((a: AstNode) => toGoValueOfType(a, 'interface{}'))].join(', ')})`;
+        const callArgs = (node.arguments ?? []).map((a: AstNode) => toGoValueOfType(a, 'interface{}'));
+        const fnExpr = visit(node.expression);
+        return callArgs.length <= 3
+          ? `TnCallValue${callArgs.length}(${[fnExpr, ...callArgs].join(', ')})`
+          : `TnCallValue(${[fnExpr, ...callArgs].join(', ')})`;
       }
     }
     const regexReplace = visitRegexReplace(node);
@@ -7026,7 +7165,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       useHelper('dynamic');
       // (~x of an any value: of its number)
       const operandType = inferExpressionType(node.operand);
-      const operand = operandType === 'float64' ? visit(node.operand) : NULLABLE_PRIMITIVE_TYPES.includes(operandType ?? '') ? `TnNumber(TnPtrValue(${visit(node.operand)}))` : `TnNumber(${visit(node.operand)})`;
+      const operand = operandType === 'float64' ? visit(node.operand) : NULLABLE_PRIMITIVE_TYPES.includes(operandType ?? '') ? `TnNumber(TnPtrValue(${visit(node.operand)}))` : readAsNumber(visit(node.operand));
       return `float64(^TnInt32(${operand}))`;
     }
     // -10n / -x on bigints (*big.Int)
@@ -7041,7 +7180,11 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     if (node.operator === 'PlusToken' || node.operator === 'MinusToken') {
       const operandType = inferExpressionType(node.operand) ?? '';
       // (-n of a number | undefined: its number, NaN when unset)
-      if (['string', 'bool', 'interface{}', '*string', '*bool', '*float64'].includes(operandType)) {
+      if (operandType === 'interface{}') {
+        useHelper('dynamic');
+        return `${node.operator === 'MinusToken' ? '-' : ''}${readAsNumber(visit(node.operand))}`;
+      }
+      if (['string', 'bool', '*string', '*bool', '*float64'].includes(operandType)) {
         useHelper('dynamic');
         const value = operandType.startsWith('*') ? `TnPtrValue(${visit(node.operand)})` : `interface{}(${visit(node.operand)})`;
         return `${node.operator === 'MinusToken' ? '-' : ''}TnNumber(${value})`;
@@ -7059,7 +7202,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     }
     if (node.operator === 'ExclamationToken' && (!inferExpressionType(node.operand) || isDynamicValue(node.operand))) {
       useHelper('dynamic');
-      return `!TnTruthy(${peekRead(visit(node.operand))})`;
+      return `!${readAsTruthy(visit(node.operand))}`;
     }
     return `${getOperatorText(node.operator)}${visit(node.operand)}`;
   } else if (isPostfixUnaryExpression(node)) {
@@ -7592,6 +7735,53 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
           if (isPropertyAccessExpression(u) && !hasQuestionDot(u) && (inferRawExpressionType(u) ?? '').startsWith('*[]')) return visit(u, { rawArrayField: true });
           return visit(side);
         };
+        if (!loose) {
+          const lt = inferExpressionType(node.left);
+          const rt = inferExpressionType(node.right);
+          const leftDyn = isDynamicValue(node.left);
+          const rightDyn = isDynamicValue(node.right);
+          if (leftDyn && !rightDyn && (rt === 'float64' || rt === 'string' || rt === 'bool')) {
+            const lCode = operand(node.left);
+            const rCode = visit(node.right);
+            if ((rt === 'float64' || rt === 'string') && isPureCompareConstant(node.right)) {
+              const ic = unwrapWholeCall(lCode, 'TnGetRefIC') ?? unwrapWholeCall(lCode, 'TnGetPeekIC');
+              if (ic !== undefined) {
+                const parts = splitTopLevelArgs(ic);
+                if (parts.length === 3) {
+                  const fn = rt === 'float64' ? 'TnGetEqFloatIC' : 'TnGetEqStrIC';
+                  const eq = `${fn}(${parts[0]}, ${parts[1]}, ${rCode}, ${parts[2]})`;
+                  return op === '==' ? eq : `!${eq}`;
+                }
+              }
+            }
+            const fn = rt === 'float64' ? 'TnEqFloat' : rt === 'string' ? 'TnEqStr' : 'TnEqBool';
+            const eq = `${fn}(${peekRead(lCode)}, ${rCode})`;
+            return op === '==' ? eq : `!${eq}`;
+          }
+          if (rightDyn && !leftDyn && (lt === 'float64' || lt === 'string' || lt === 'bool')) {
+            const lCode = visit(node.left);
+            const rCode = operand(node.right);
+            if (isPureCompareConstant(node.left)) {
+              if (lt === 'float64' || lt === 'string') {
+                const ic = unwrapWholeCall(rCode, 'TnGetRefIC') ?? unwrapWholeCall(rCode, 'TnGetPeekIC');
+                if (ic !== undefined) {
+                  const parts = splitTopLevelArgs(ic);
+                  if (parts.length === 3) {
+                    const fn = lt === 'float64' ? 'TnGetEqFloatIC' : 'TnGetEqStrIC';
+                    const eq = `${fn}(${parts[0]}, ${parts[1]}, ${lCode}, ${parts[2]})`;
+                    return op === '==' ? eq : `!${eq}`;
+                  }
+                }
+              }
+              const fn = lt === 'float64' ? 'TnEqFloat' : lt === 'string' ? 'TnEqStr' : 'TnEqBool';
+              const eq = `${fn}(${peekRead(rCode)}, ${lCode})`;
+              return op === '==' ? eq : `!${eq}`;
+            }
+            const fn = lt === 'float64' ? 'TnEqFloatR' : lt === 'string' ? 'TnEqStrR' : 'TnEqBoolR';
+            const eq = `${fn}(${lCode}, ${peekRead(rCode)})`;
+            return op === '==' ? eq : `!${eq}`;
+          }
+        }
         const same = `${loose ? 'TnLooseEqual' : 'TnSame'}(${peekRead(operand(node.left))}, ${peekRead(operand(node.right))})`;
         return op === '==' ? same : `!${same}`;
       }
@@ -7614,7 +7804,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
           const operandType = inferExpressionType(operand);
           if (!operandType || operandType === 'interface{}' || NULLABLE_PRIMITIVE_TYPES.includes(operandType) || isTypeParameterInScope(operandType, node)) {
             useHelper('typeOf');
-            return `${op === '!=' ? '!' : ''}${pred}(${visit(operand)})`;
+            return `${op === '!=' ? '!' : ''}${pred}(${peekRead(visit(operand))})`;
           }
         }
       }
@@ -7633,7 +7823,11 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         // two told apart, null not matching an unset value)
         const strictNull = strict && unwrapParentheses(nilNode).kind === 'NullKeyword' && comparedStrictlyToUndefined(nilOther);
         const test = strict && unwrapParentheses(nilNode).kind !== 'NullKeyword' ? 'TnIsUndefined' : strictNull ? 'TnIsNullStrict' : 'TnIsNil';
-        return `${op === '!=' ? '!' : ''}${test}(${visit(nilOther)})`;
+        const nilCode = visit(nilOther);
+        const nilIc = unwrapWholeCall(nilCode, 'TnGetRefIC') ?? unwrapWholeCall(nilCode, 'TnGetPeekIC');
+        if (nilIc !== undefined && test === 'TnIsUndefined') return `${op === '!=' ? '!' : ''}TnGetIsUndefinedIC(${nilIc})`;
+        if (nilIc !== undefined && test === 'TnIsNil') return `${op === '!=' ? '!' : ''}TnGetIsNilIC(${nilIc})`;
+        return `${op === '!=' ? '!' : ''}${test}(${peekRead(nilCode)})`;
       }
       const conditionalNull = visitConditionalNullUndefinedTest(node, op);
       if (conditionalNull) return conditionalNull;
@@ -8677,8 +8871,36 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     } else if (hasNilCase && discriminantType && !isNilableGoType(discriminantType)) {
       discriminant = `interface{}(${discriminant})`;
     }
-    // (a dynamic tag against string literals: Go's string switch, not an
-    // interface comparison per case; no literal is "", a non-string's tag)
+    // (a dynamic or float64 tag against integer constants: Go int32 jump-table switch;
+    // dynamic tag against numeric cases: float64 switch; dynamic tag against strings: Go string switch)
+    let int32Cases: Map<AstNode, number> | undefined;
+    if (!hasNilCase && (!discriminantType || discriminantType === 'interface{}' || discriminantType === 'float64')) {
+      int32Cases = switchInt32CaseConstants(node);
+    }
+    if (int32Cases) {
+      useHelper('dynamic');
+      if (discriminantType === 'float64') {
+        discriminant = `tnFloatToSwitchInt(${discriminant})`;
+      } else {
+        const ic = unwrapWholeCall(discriminant, 'TnGetRefIC') ?? unwrapWholeCall(discriminant, 'TnGetPeekIC');
+        discriminant = ic !== undefined ? `TnGetSwitchIntIC(${ic})` : `TnSwitchInt(${peekRead(discriminant)})`;
+      }
+      const prevSwitchCases = activeSwitchInt32Cases;
+      activeSwitchInt32Cases = int32Cases;
+      let blockCode = '';
+      try {
+        blockCode = visit(node.caseBlock);
+      } finally {
+        activeSwitchInt32Cases = prevSwitchCases;
+      }
+      return `switch ${discriminant} ${blockCode}` + (options.inline ? '' : '\n\t');
+    }
+    if ((!discriminantType || discriminantType === 'interface{}') && !hasNilCase && switchHasOnlyNumericCases(node)) {
+      useHelper('dynamic');
+      const ic = unwrapWholeCall(discriminant, 'TnGetRefIC') ?? unwrapWholeCall(discriminant, 'TnGetPeekIC');
+      discriminant = ic !== undefined ? `TnGetSwitchFloatIC(${ic})` : `TnSwitchFloat(${peekRead(discriminant)})`;
+      return `switch ${discriminant} ${visit(node.caseBlock)}` + (options.inline ? '' : '\n\t');
+    }
     if ((!discriminantType || discriminantType === 'interface{}') && !hasNilCase && switchHasOnlyStringCases(node)) {
       useHelper('dynamic');
       discriminant = `TnSwitchString(${peekRead(discriminant)})`;
@@ -8706,8 +8928,9 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     const siblingClauses: AstNode[] = node.parent?.clauses ?? [];
     const isFallThrough = !jumps && siblingClauses[siblingClauses.length - 1] !== node;
     // (a string enum member where the switch is on a plain string: its string)
-    let caseValue = isCaseClause(node) ? visit(node.expression, { inline: true }) : '';
-    if (isCaseClause(node) && isSwitchStatement(node.parent?.parent)) {
+    const int32CaseVal = isCaseClause(node) ? activeSwitchInt32Cases?.get(node) : undefined;
+    let caseValue = int32CaseVal !== undefined ? `int32(${int32CaseVal})` : isCaseClause(node) ? visit(node.expression, { inline: true }) : '';
+    if (int32CaseVal === undefined && isCaseClause(node) && isSwitchStatement(node.parent?.parent)) {
       const switchType = inferExpressionType(node.parent.parent.expression);
       const caseType = inferExpressionType(node.expression) ?? '';
       if (switchType === 'string' && caseType !== 'string' && enumNames.has(caseType) && enumBaseTypes.get(caseType) === 'string') caseValue = `string(${caseValue})`;
@@ -10016,7 +10239,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       useHelper('error');
       // (the constructed value is the signature's return type)
       const resultType = goFuncReturnType(ctorType);
-      const constructed = `TnNew(${[className, ...converted].join(', ')})`;
+      const constructed = emitTnNewCall(className, node.arguments ?? [], converted);
       return !resultType || resultType === 'interface{}' ? constructed : `TnAs[${resultType}](${constructed})`;
     }
     // omitted parameters are zero values (nil for pointers): optional ones
@@ -10055,7 +10278,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       useHelper('classes');
       useHelper('dynamic');
       useHelper('error');
-      return `TnNew(${[visit(node.expression), ...args].join(', ')})`;
+      return emitTnNewCall(visit(node.expression), node.arguments ?? [], args);
     }
     // (class type parameters are erased)
     return `New${className}${classNames.has(className) ? '' : typeArgs}(${args.join(', ')})`;
@@ -10109,7 +10332,8 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       // (an ordered record, so the keys keep their order — a Go map's keys
       // come out sorted, and JS's Object.keys keeps insertion order)
       useHelper('orderedMap');
-      const valsCap = entries.length > 0 ? ` __obj.vals = make([]interface{}, 0, ${entries.length});` : '';
+      const nonFloatEntries = entries.filter((e) => !e.startsWith('tnMapSetFloat(')).length;
+      const valsCap = nonFloatEntries > 0 ? ` __obj.vals = make([]interface{}, 0, ${nonFloatEntries});` : '';
       const literal = `func() *TnMap[string, interface{}] { __obj := TnNewMap[string, interface{}]();${valsCap} ${entries.join('; ')}; return __obj }()`;
       // x = {} for an any variable (Babel's addExtra: extra = {}; node.extra =
       // extra; extra[key] = value): an ordered dynamic object — stored into a
@@ -11485,8 +11709,9 @@ function toGoValueOfType(expr: AstNode, goType: string | undefined): string {
   if (!goType || !NULLABLE_PRIMITIVE_TYPES.includes(goType) || isNilLiteral(expr)) {
     return code;
   }
+  if (code.startsWith(`func() ${goType} `) || code.startsWith(`(func() ${goType} `)) return code;
   // (a conditional emitted as the slot's type already, when its context says so)
-  if (isConditionalExpression(expr) && (inferExpectedTypeFromContext(expr) === goType || inferExpressionType(expr) !== goType.slice(1))) return code;
+  if (isConditionalExpression(unwrapParentheses(expr)) && (inferExpectedTypeFromContext(unwrapParentheses(expr)) === goType || inferExpressionType(expr) !== goType.slice(1))) return code;
   if (
     isBinaryExpression(expr) &&
     expr.operatorToken.kind === 'QuestionQuestionToken' &&
@@ -11494,8 +11719,10 @@ function toGoValueOfType(expr: AstNode, goType: string | undefined): string {
   ) {
     return code;
   }
-  if (inferExpressionType(expr) !== goType.slice(1)) return code;
-  return `func() ${goType} { v := ${code}; return &v }()`;
+  const exprType = inferExpressionType(expr);
+  const isStringEnum = goType === '*string' && !!exprType && (enumBaseTypes.get(exprType) === 'string' || primitiveEnumGoTypes.get(exprType) === 'string');
+  if (exprType !== goType.slice(1) && !isStringEnum) return code;
+  return `func() ${goType} { v := ${isStringEnum ? `string(${code})` : code}; return &v }()`;
 }
 
 const NULLABLE_PRIMITIVE_TYPES = ['*string', '*float64', '*bool'];
@@ -13073,7 +13300,7 @@ function asFloatOperand(node: AstNode, code: string): string {
   // (an any value: its number, as JS converts it)
   if (goType === 'interface{}' || goType === 'any') {
     useHelper('dynamic');
-    return `TnNumber(${code})`;
+    return readAsNumber(code);
   }
   if (goType && goType !== 'float64' && isGoNumericKind(goType)) return `float64(${code})`;
   return code;
@@ -13651,7 +13878,7 @@ function bitwiseMutVarIn(name: string, scopes: AstNode[]): { reads: AstNode[]; w
 
 // Emits a Go int32 expression for a Math.imul or bitwise operand (folding literals & nested ops)
 function int32Operand(node: AstNode): string {
-  const c = literalInt32(node);
+  const c = literalInt32(node) ?? evalCompileTimeInt32(node);
   if (c !== undefined) return `int32(${c})`;
   const n = nestedBitwise(node);
   if (n) return n.unsigned ? `int32(${n.code})` : n.code;
@@ -14053,6 +14280,14 @@ function nestedBitwise(side: AstNode): { code: string; unsigned: boolean } | und
       return { code: `TnTAI32Get32(${visit(side.expression)}, ${intIdx})`, unsigned: false };
     }
   }
+  if (isPrefixUnaryExpression(side) && side.operator === 'TildeToken' && inferExpressionType(side.operand) !== '*tnbig.Int') {
+    const c = literalInt32(side.operand) ?? evalCompileTimeInt32(side.operand);
+    if (c !== undefined) return { code: `int32(${~c})`, unsigned: false };
+    const n = nestedBitwise(side.operand);
+    if (n) return { code: `^${n.unsigned ? `int32(${n.code})` : n.code}`, unsigned: false };
+    useHelper('dynamic');
+    return { code: `^TnInt32(${asFloatOperand(side.operand, visit(side.operand))})`, unsigned: false };
+  }
   if (!isBinaryExpression(side)) return undefined;
   const opKind = side.operatorToken.kind;
   // Exact int32 addition/subtraction inside bitwise ops: int32(a) +/- int32(b) wraps mod 2^32,
@@ -14075,15 +14310,15 @@ function nestedBitwise(side: AstNode): { code: string; unsigned: boolean } | und
 }
 
 // The Go int32 (or, for >>>, uint32) expression of a number bitwise op.
-// Literal operands convert at compile time (i & 1023, x >> 3); a compound
-// assignment passes its target's code as leftCode.
+// Literal & numeric-enum operands convert at compile time (i & 1023, flags & SymbolFlags.Class);
+// a compound assignment passes its target's code as leftCode.
 function bitwiseInt(node: AstNode, bitOp: string, leftCode?: string, leftIsInt32 = false): { code: string; unsigned: boolean } {
-  const leftConst = leftCode !== undefined ? undefined : literalInt32(node.left);
-  const rightConst = literalInt32(node.right);
+  const leftConst = leftCode !== undefined ? undefined : (literalInt32(node.left) ?? evalCompileTimeInt32(node.left));
+  const rightConst = literalInt32(node.right) ?? evalCompileTimeInt32(node.right);
   // (both literals: the whole result, as Go rejects a constant shift that overflows)
   if (leftConst !== undefined && rightConst !== undefined) {
     const folded: Record<string, number> = { '&': leftConst & rightConst, '|': leftConst | rightConst, '^': leftConst ^ rightConst, '<<': leftConst << rightConst, '>>': leftConst >> rightConst, '>>>': leftConst >>> rightConst };
-    return { code: `${folded[bitOp]}`, unsigned: bitOp === '>>>' };
+    return { code: bitOp === '>>>' ? `uint32(${folded[bitOp]})` : `int32(${folded[bitOp]})`, unsigned: bitOp === '>>>' };
   }
   const leftNested = leftIsInt32 && leftCode !== undefined ? { code: leftCode, unsigned: false } : (leftCode !== undefined || leftConst !== undefined ? undefined : nestedBitwise(node.left));
   const rightNested = rightConst !== undefined ? undefined : nestedBitwise(node.right);
@@ -15509,9 +15744,9 @@ function emitTypedDispatchers(): string {
     const icName = `__tnCallIC_${name}`;
     // (no class has the method — a structural type's objects —: the object's
     // own function, through the site's first IC entry, before the slow path)
-    const objectHit = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tif __s := ${icName}.s0.Load(); __s != nil && __s.shape == __m.shape && __s.mask != 0 && __m.isNum&__s.mask == 0 {\n\t\t\tif __f, __ok := __m.vals[__s.idx].(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
+    const objectHit = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tif __s := ${icName}.s0.Load(); __s != nil && __s.shape == __m.shape && __s.mask != 0 && !__s.isNum {\n\t\t\tif __f, __ok := __m.vals[__s.idx].(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
     const body = cases.length > 0 ? `\tswitch o := __recv.(type) {\n${cases.join('\n')}\n\t}\n` : objectHit;
-    const mapFast = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tvar __fn interface{}\n\t\tvar __has bool\n\t\tif __s := ${icName}.find(__m.shape); __s != nil {\n\t\t\t__fn, __has = __m.vals[__s.idx], true\n\t\t} else {\n\t\t\t__fn, __has = tnMapGetStrIC(__m, ${toGoStringLiteral(d.method)}, &${icName})\n\t\t}\n\t\tif __has {\n\t\t\tif __f, __ok := __fn.(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
+    const mapFast = `\tif __m, __ok := __recv.(*TnMap[string, interface{}]); __ok && __m != nil {\n\t\tvar __fn interface{}\n\t\tvar __has bool\n\t\tif __s := ${icName}.find(__m.shape); __s != nil {\n\t\t\tif __s.mask != 0 && !__s.isNum {\n\t\t\t\t__fn, __has = __m.vals[__s.idx], true\n\t\t\t}\n\t\t} else {\n\t\t\t__fn, __has = tnMapGetStrIC(__m, ${toGoStringLiteral(d.method)}, &${icName})\n\t\t}\n\t\tif __has {\n\t\t\tif __f, __ok := __fn.(${fnType}); __ok && __f != nil {\n\t\t\t\t${d.result ? `return __f(${argNames.join(', ')})` : `__f(${argNames.join(', ')})\n\t\t\t\treturn`}\n\t\t\t}\n\t\t}\n\t}\n`;
     const boxed = `TnCall_${dispatcherSuffix(d.method)}(${['__recv', ...argNames].join(', ')})`;
     const fallback = d.result === '' ? `\t${boxed}\n` : d.result === 'interface{}' ? `\treturn ${boxed}\n` : `\treturn TnAs[${d.result}](${boxed})\n`;
     const sigArgs = ['__recv interface{}', ...params].join(', ');
@@ -16170,15 +16405,18 @@ function visitIncrementOrDecrement(node: AstNode, isPrefix: boolean): string {
     const result = isPrefix ? `${arr}.Get(${index})` : old;
     return `func() float64 { ${arr}, ${index} := ${visit(node.operand.expression)}, ${visit(node.operand.argumentExpression)}; ${old} := ${arr}.Get(${index}); ${arr}.Set(${index}, ${old} ${sign} 1); return ${result} }()`;
   }
-  // (++o.n / o[k]++ on an any object: read, written back through TnSet)
+  // (++o.n / o[k]++ on an any object: read, written back through TnSet / IC)
   const operand = unwrapParentheses(node.operand);
   if ((isPropertyAccessExpression(operand) || isElementAccessExpression(operand)) && isDynamicValue(operand.expression)) {
     useHelper('dynamic');
     const sign = node.operator === 'PlusPlusToken' ? '+' : '-';
-    const key = isPropertyAccessExpression(operand) ? toGoStringLiteral(operand.name.text) : visit(operand.argumentExpression);
-    const read = isPropertyAccessExpression(operand) ? `TnGet(__o, ${key})` : `TnIndex(__o, __k)`;
-    const write = isPropertyAccessExpression(operand) ? `TnSet(__o, ${key}, __new)` : `TnSetIndex(__o, __k, __new)`;
-    return `func() float64 { __o := ${visit(operand.expression)}; __k := ${isPropertyAccessExpression(operand) ? '0' : key}; _ = __k; __old := TnNumber(${read}); __new := __old ${sign} 1; ${write}; return ${isPrefix ? '__new' : '__old'} }()`;
+    if (isPropertyAccessExpression(operand)) {
+      const key = toGoStringLiteral(operand.name.text);
+      const ic = `&${allocPropIC()}`;
+      return `func() float64 { __o := ${visit(operand.expression)}; __old := TnGetNumberIC(__o, ${key}, ${ic}); __new := __old ${sign} 1; TnSetFloatIC(__o, ${key}, __new, ${ic}); return ${isPrefix ? '__new' : '__old'} }()`;
+    }
+    const key = visit(operand.argumentExpression);
+    return `func() float64 { __o := ${visit(operand.expression)}; __k := ${key}; __old := TnNumber(TnIndex(__o, __k)); __new := __old ${sign} 1; TnSetIndex(__o, __k, __new); return ${isPrefix ? '__new' : '__old'} }()`;
   }
   // arr.length-- truncates the slice by 1
   if (
@@ -18557,7 +18795,7 @@ function getContextualTypeNode(node: AstNode): AstNode | undefined {
       const leftType = inferExpressionType(parent.left);
       return leftType && (leftType.startsWith('*struct{') || /^\*?\[\]/.test(leftType)) ? { kind: 'TnGoType', goType: leftType, parent: node } : undefined;
     }
-    if (op === 'EqualsToken' && parent.right === node) {
+    if ((op === 'EqualsToken' || op === 'QuestionQuestionEqualsToken' || op === 'BarBarEqualsToken') && parent.right === node) {
       // (else the Go type of the target: an anonymous object type, an array)
       const declared = getExpressionTypeNode(parent.left);
       if (declared) return declared;
@@ -20145,22 +20383,24 @@ function isAbsentGlobal(node: AstNode): boolean {
 
 // Whether an enclosing function (or catch clause) binds this identifier's name
 function isLocallyBound(expr: AstNode): boolean {
+  const name = expr.text;
   for (let n = expr.parent; n; n = n.parent) {
     if (FUNCTION_LIKE_KINDS.has(n.kind)) {
-      if (!n.tnScopeNames) n.tnScopeNames = functionScopeNames(n);
-      // (read back typed: an untyped string[] property is any natively)
-      const scopeNames: string[] = n.tnScopeNames;
-      if (scopeNames.includes(expr.text)) return true;
-      if (isFunctionExpression(n) && n.name && n.name.text === expr.text) return true;
-      if (n.body && isBlock(n.body) && (n.body.statements ?? []).some((st: AstNode) => isNestedFunctionDeclaration(st) && st.name.text === expr.text)) return true;
+      let scopeSet = functionScopeNameSets.get(n);
+      if (!scopeSet) {
+        scopeSet = new Set<string>(functionScopeNames(n));
+        functionScopeNameSets.set(n, scopeSet);
+      }
+      if (scopeSet.has(name)) return true;
+      if (isFunctionExpression(n) && n.name && n.name.text === name) return true;
+      if (n.body && isBlock(n.body) && getBlockBindings(n.body).nestedFns.has(name)) return true;
     }
-    if (n.kind === 'CatchClause' && n.variableDeclaration && isIdentifier(n.variableDeclaration.name) && n.variableDeclaration.name.text === expr.text) return true;
+    if (n.kind === 'CatchClause' && n.variableDeclaration && isIdentifier(n.variableDeclaration.name) && n.variableDeclaration.name.text === name) return true;
     // (a block's let / const, or a for loop's binding: block-scoped, at the
     // top level too — for (const { types } of all) { … types … })
-    if (isBlock(n) && !FUNCTION_LIKE_KINDS.has(n.parent?.kind) && (n.statements ?? []).some((st: AstNode) =>
-      st.kind === 'VariableStatement' && st.declarationList?.declarationKind !== 'var' && declarationListBinds(st.declarationList, expr.text))) return true;
+    if (isBlock(n) && !FUNCTION_LIKE_KINDS.has(n.parent?.kind) && getBlockBindings(n).nonVarDecls.has(name)) return true;
     if ((isForOfStatement(n) || n.kind === 'ForStatement' || n.kind === 'ForInStatement') && isVariableDeclarationList(n.initializer) &&
-      n.initializer.declarationKind !== 'var' && declarationListBinds(n.initializer, expr.text)) return true;
+      n.initializer.declarationKind !== 'var' && declarationListBinds(n.initializer, name)) return true;
   }
   return false;
 }
@@ -20390,13 +20630,15 @@ function inferExpressionTypeOf(expr: AstNode): string | undefined {
     // A nested function declaration in an enclosing block (not shadowed by a
     // closer parameter or local variable): its own Go func signature, not a
     // stale global variableGoTypes entry from another sibling function.
-    for (let n = expr.parent; n; n = n.parent) {
-      if (FUNCTION_LIKE_KINDS.has(n.kind) && (n.parameters ?? []).some((p: AstNode) => isIdentifier(p.name) && p.name.text === expr.text)) break;
-      if (isBlock(n)) {
-        const localVar = (n.statements ?? []).some((st: AstNode) => st.kind === 'VariableStatement' && declarationListBinds(st.declarationList, expr.text));
-        if (localVar) break;
-        const nestedFn = (n.statements ?? []).find((st: AstNode) => isNestedFunctionDeclaration(st) && st.name.text === expr.text);
-        if (nestedFn) return nestedFn.tnForwardGoType ?? (inferringNestedFunctions.has(nestedFn) ? undefined : nestedFunctionGoType(nestedFn));
+    if (nestedFunctionNames.has(expr.text)) {
+      for (let n = expr.parent; n; n = n.parent) {
+        if (FUNCTION_LIKE_KINDS.has(n.kind) && (n.parameters ?? []).some((p: AstNode) => isIdentifier(p.name) && p.name.text === expr.text)) break;
+        if (isBlock(n)) {
+          const b = getBlockBindings(n);
+          if (b.vars.has(expr.text)) break;
+          const nestedFn = b.nestedFns.get(expr.text);
+          if (nestedFn) return nestedFn.tnForwardGoType ?? (inferringNestedFunctions.has(nestedFn) ? undefined : nestedFunctionGoType(nestedFn));
+        }
       }
     }
     // (has() first: a native Map<string, string> gives '' for a missing key)
@@ -20489,11 +20731,11 @@ function inferExpressionTypeOf(expr: AstNode): string | undefined {
     if (ctorName === 'Map' && !classNames.has(ctorName)) {
       const contextual = getCollectionTypeArguments(expr);
       if (contextual.length === 2) return jsMapGoType(getType(contextual[0]), getType(contextual[1]));
+      const fallback = logicalFallbackCollectionType(expr);
+      if (fallback && extractMapValueType(fallback) !== 'struct{}') return fallback;
       // (a copy of another Map: its key and value types)
       const source = expr.arguments?.[0] && !isArrayLiteralExpression(expr.arguments[0]) ? inferExpressionType(expr.arguments[0]) ?? '' : '';
       if (source.startsWith('*TnMap[') && extractMapValueType(source) !== 'struct{}') return source;
-      const fallback = logicalFallbackCollectionType(expr);
-      if (fallback && extractMapValueType(fallback) !== 'struct{}') return fallback;
       return mapGoType('interface{}', 'interface{}');
     }
     if (ctorName === 'Set' && typeArguments.length === 1) {
@@ -20503,6 +20745,10 @@ function inferExpressionTypeOf(expr: AstNode): string | undefined {
   }
 
   if (isElementAccessExpression(expr)) {
+    if (!hasQuestionDot(expr)) {
+      const dt = unwrapDenseTableTarget(expr.expression);
+      if (dt) return dt.info.elemType;
+    }
     // (re.exec(s)?.[i] / a?.[i]: a missed match or an absent array is
     // undefined, so the element is nullable)
     const optionalBase = unwrapParentheses(expr.expression);
@@ -21861,6 +22107,12 @@ function toGoCondition(expr: AstNode): string {
   // (a call returning nothing — abort() of a tryParse callback —: it runs,
   // and is undefined: false)
   if (isCallExpression(unwrapParentheses(expr)) && emitsNoValue(expr)) return `func() bool { ${visit(expr, { inline: true })}; return false }()`;
+  // Bitwise ops produce exact int32/uint32 (never NaN): test != 0 directly without float64/TnNumTruthy
+  const uExpr = unwrapParentheses(expr);
+  if (isBinaryExpression(uExpr) && bitwiseOps[uExpr.operatorToken.kind] && inferExpressionType(uExpr.left) !== '*tnbig.Int' && inferExpressionType(uExpr.right) !== '*tnbig.Int') {
+    useHelper('dynamic');
+    return `(${bitwiseInt(uExpr, bitwiseOps[uExpr.operatorToken.kind]).code} != 0)`;
+  }
   const type = inferExpressionType(expr);
   const code = visit(expr, { inline: true });
   // (an optional chain's primitive result for a truthiness operand is emitted
@@ -21879,6 +22131,89 @@ function switchHasOnlyStringCases(node: AstNode): boolean {
     seen.add(e.text);
   }
   return seen.size > 0;
+}
+
+// Compile-time exact int32 constant (strictly above MinInt32, reserved as non-int sentinel)
+function evalCompileTimeInt32(expr: AstNode): number | undefined {
+  let e = unwrapParentheses(expr);
+  if (isNumericLiteral(e)) {
+    const n = Number(e.text.replace(/_/g, ''));
+    if (Number.isInteger(n) && n > -2147483648 && n <= 2147483647) return n === 0 ? 0 : n;
+    return undefined;
+  }
+  if (isPrefixUnaryExpression(e) && (e.operator === 'MinusToken' || e.operator === 'PlusToken')) {
+    const inner = evalCompileTimeInt32(e.operand);
+    if (inner === undefined) return undefined;
+    const n = e.operator === 'MinusToken' ? -inner : inner;
+    if (Number.isInteger(n) && n > -2147483648 && n <= 2147483647) return n === 0 ? 0 : n;
+    return undefined;
+  }
+  if (isIdentifier(e) && constInt32Values.has(e)) {
+    const n = constInt32Values.get(e)!;
+    if (Number.isInteger(n) && n > -2147483648 && n <= 2147483647) return n === 0 ? 0 : n;
+    return undefined;
+  }
+  if (isPropertyAccessExpression(e) && !hasQuestionDot(e)) {
+    let enumName: string | undefined;
+    if (isIdentifier(e.expression) && enumNames.has(e.expression.text) && !variableGoTypes.has(e.expression.text)) {
+      enumName = e.expression.text;
+    } else if (
+      isPropertyAccessExpression(e.expression) &&
+      !hasQuestionDot(e.expression) &&
+      isIdentifier(e.expression.expression) &&
+      defaultImportNamespaces.has(e.expression.expression.text) &&
+      !variableGoTypes.has(e.expression.expression.text) &&
+      isIdentifier(e.expression.name) &&
+      enumNames.has(e.expression.name.text)
+    ) {
+      enumName = e.expression.name.text;
+    }
+    if (enumName) {
+      const n = enumNumericConstants.get(`${enumName}.${getEnumMemberName(e.name)}`);
+      if (n !== undefined && Number.isInteger(n) && n > -2147483648 && n <= 2147483647) return n === 0 ? 0 : n;
+    }
+  }
+  return undefined;
+}
+
+// Whether every case of a switch is a distinct compile-time int32 constant (> MinInt32)
+function switchInt32CaseConstants(node: AstNode): Map<AstNode, number> | undefined {
+  const map = new Map<AstNode, number>();
+  const seen = new Set<number>();
+  for (const clause of node.caseBlock?.clauses ?? []) {
+    if (!isCaseClause(clause)) continue;
+    const n = evalCompileTimeInt32(clause.expression);
+    if (n === undefined || seen.has(n)) return undefined;
+    seen.add(n);
+    map.set(clause, n);
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+// Whether every case of a switch has Go type float64
+function switchHasOnlyNumericCases(node: AstNode): boolean {
+  let count = 0;
+  for (const clause of node.caseBlock?.clauses ?? []) {
+    if (!isCaseClause(clause)) continue;
+    if (inferExpressionType(clause.expression) !== 'float64') return false;
+    count++;
+  }
+  return count > 0;
+}
+
+// Whether an expression is a side-effect-free literal or enum constant (safe to evaluate after an IC receiver)
+function isPureCompareConstant(node: AstNode): boolean {
+  const e = unwrapParentheses(node);
+  if (isNumericLiteral(e) || isStringLiteral(e) || isNoSubstitutionTemplateLiteral(e) || e.kind === 'TrueKeyword' || e.kind === 'FalseKeyword') {
+    return true;
+  }
+  if (isPrefixUnaryExpression(e) && (e.operator === 'MinusToken' || e.operator === 'PlusToken')) {
+    return isNumericLiteral(unwrapParentheses(e.operand));
+  }
+  if (isPropertyAccessExpression(e) && !hasQuestionDot(e) && isIdentifier(e.expression) && enumNames.has(e.expression.text) && !variableGoTypes.has(e.expression.text)) {
+    return true;
+  }
+  return false;
 }
 
 // Find a literal discriminant value (`kind: 'num'` or `kind: 1`) on an interface or class declaration
@@ -22065,6 +22400,12 @@ function readLength(code: string): string {
   const ic = unwrapWholeCall(code, 'TnGetRefIC') ?? unwrapWholeCall(code, 'TnGetPeekIC');
   if (ic !== undefined) return `TnGetLengthIC(${ic})`;
   return `TnLength(${peekRead(code)})`;
+}
+
+function readAsTruthy(code: string): string {
+  const ic = unwrapWholeCall(code, 'TnGetRefIC') ?? unwrapWholeCall(code, 'TnGetPeekIC');
+  if (ic !== undefined) return `TnGetTruthyIC(${ic})`;
+  return `TnTruthy(${peekRead(code)})`;
 }
 
 function toDynValExpr(code: string): string | undefined {
@@ -22267,7 +22608,7 @@ function expandTopLevelIC(code: string): { pre: string[]; expr: string } {
                         const nmVar = getTempName('icm');
                         (activeLoopICScope.nestedInlineShapes ??= []).push(ent1.shVar);
                         pre.push(`${nmVar}, _ := ${obj1Var}.(*TnMap[string, interface{}])`);
-                        pre.push(`if ${nmVar} == nil || ${nmVar}.shape != ${ent1.shVar} || ${nmVar}.isNum&${ent1.maskVar} == 0 { ${activeLoopICScope.breakResumeVar} = ${activeLoopICScope.breakIdxVar}; break }`);
+                        pre.push(`if ${nmVar} == nil || ${nmVar}.shape != ${ent1.shVar} { ${activeLoopICScope.breakResumeVar} = ${activeLoopICScope.breakIdxVar}; break }`);
                         pre.push(`${sumVar} := ${mv0}_nums[${ent0.idxVar}] + ${nmVar}.inlineNums[${ent1.idxVar}]`);
                       } else {
                         pre.push(`var ${sumVar} float64`);
@@ -22342,7 +22683,7 @@ function expandTopLevelIC(code: string): { pre: string[]; expr: string } {
                 }
               } else if (fn === 'TnGetLengthIC') {
                 if (directMap) {
-                  out += `${mapVar}_nums[${icEnt!.idxVar}]`;
+                  out += `tnFastLen(${mapVar}_vals[${icEnt!.idxVar}])`;
                 } else {
                   pre.push(`${vName}, ${okName} := ${hitLen}; if !${okName} { ${vName} = tnGetLengthICSlow(${objVar}, ${keyExpr}, ${effIC}) }`);
                   out += vName;
@@ -22368,7 +22709,7 @@ function truthinessCheck(code: string, goType: string | undefined): string {
   // an unknown (or named Go) type: JS truthiness at run time
   if (!goType || goType === 'interface{}') {
     useHelper('dynamic');
-    return `TnTruthy(${peekRead(code)})`;
+    return readAsTruthy(code);
   }
   // (the value is read twice — set, then its value —: anything but a plain
   // read, a call included, is bound once so it runs once)
@@ -22713,7 +23054,10 @@ function emitInterfaceAdapter(node: AstNode, registerConverter = false): string 
   for (const member of collectAllInterfaceMethods(node)) {
     const methodName = visit(member.name);
     const params = (member.parameters ?? []).map((p: AstNode) => `${visit(p.name)} ${p.type ? getParameterGoType({ ...p, parent: member }) : 'interface{}'}`);
-    const args = (member.parameters ?? []).map((p: AstNode) => visit(p.name));
+    const args = (member.parameters ?? []).map((p: AstNode) => {
+      const paramType = p.type ? getParameterGoType({ ...p, parent: member }) : 'interface{}';
+      return paramType.startsWith('...') ? `${visit(p.name)}...` : visit(p.name);
+    });
     const returnType = member.type ? getType(member.type) : '';
     const signature = `func(${params.join(', ')})${returnType ? ` ${returnType}` : ''}`;
     fields.push(`\t${methodName}_fn ${signature}`);
@@ -24627,15 +24971,19 @@ function getEnumMemberName(name: AstNode): string {
 function getEnumBaseType(node: AstNode): 'string' | 'float64' | 'interface{}' {
   let hasString = false;
   let hasNumber = false;
+  const constVals = enumMemberValues(node);
   for (const member of (node.members ?? [])) {
     const initializer = member.initializer;
+    const memberKey = `${node.name.text}.${getEnumMemberName(member.name)}`;
     if (initializer && (isStringLiteral(initializer) || isNoSubstitutionTemplateLiteral(initializer))) {
       hasString = true;
     } else {
       hasNumber = true;
+      const numVal = constVals.get(member);
+      if (numVal !== undefined) enumNumericConstants.set(memberKey, numVal);
     }
     enumMemberGoTypes.set(
-      `${node.name.text}.${getEnumMemberName(member.name)}`,
+      memberKey,
       initializer && (isStringLiteral(initializer) || isNoSubstitutionTemplateLiteral(initializer)) ? 'string' : 'float64'
     );
   }
@@ -25035,11 +25383,17 @@ function getType(typeNode: AstNode, getArrayType = false): string {
         t.kind !== 'UndefinedKeyword' &&
         !(isLiteralTypeNode(t) && t.literal.kind === 'NullKeyword')
     );
-    if (nonNullTypes.length === 1 && nonNullTypes.length < typeNode.types.length) {
+    const hadNullOrUndef = nonNullTypes.length < typeNode.types.length;
+    // Unwrap phantom-brand members like `(void & { __brand: void })` or `(never & { __brand: void })`
+    // (e.g. TypeScript's `__String = (string & { __escapedIdentifier: void }) | (void & { __escapedIdentifier: void }) | InternalSymbolName`)
+    const nonPhantomTypes = nonNullTypes.filter((t) => !isPhantomBrandType(t));
+    const effectiveTypes = nonPhantomTypes.length > 0 ? nonPhantomTypes : nonNullTypes;
+    const hadPhantom = effectiveTypes.length < nonNullTypes.length;
+    if (effectiveTypes.length === 1 && hadNullOrUndef) {
       // This is a nullable type T | null or T | undefined
-      const innerType = getType(nonNullTypes[0]);
+      const innerType = getType(effectiveTypes[0]);
       // (a string enum's named type can't hold nil: Effect | null is any)
-      const inner = nonNullTypes[0];
+      const inner = effectiveTypes[0];
       if ((isTypeReferenceNode(inner) && isIdentifier(inner.typeName) && enumNames.has(inner.typeName.text) && innerType === getSafeName(inner.typeName.text)) || (inner.kind === 'TnGoType' && enumNames.has(innerType))) return 'interface{}';
       if (['float64', 'string', 'bool'].includes(innerType) || isStructGoType(innerType)) {
         return `*${innerType}`;
@@ -25047,27 +25401,42 @@ function getType(typeNode: AstNode, getArrayType = false): string {
       // Pointer/interface types already support nil
       return innerType;
     }
+    if (effectiveTypes.length === 1 && hadPhantom) {
+      return getType(effectiveTypes[0]);
+    }
+    // Branded / string-enum union where a phantom brand member was stripped and
+    // every remaining member is string or a string enum alias (e.g. TypeScript's __String)
+    if (
+      effectiveTypes.length > 1 &&
+      hadPhantom &&
+      effectiveTypes.every((t: AstNode) => {
+        const gt = getType(t);
+        return gt === 'string' || enumBaseTypes.get(gt) === 'string' || primitiveEnumGoTypes.get(gt) === 'string';
+      })
+    ) {
+      return hadNullOrUndef ? '*string' : 'string';
+    }
     // { kind: 'a', … } | { kind: 'b', … }: one object type with every
     // member's fields (JS objects of these shapes are interchangeable)
-    const merged = mergedObjectUnionType(nonNullTypes);
+    const merged = mergedObjectUnionType(effectiveTypes);
     if (merged) return merged;
     // (members that are all one Go func type — functions with different
     // properties of their own, as Babel's Validator: that func type)
-    if (nonNullTypes.length > 1 && nonNullTypes.some((t: AstNode) => isTypeReferenceNode(t) || t.kind === 'IntersectionType')) {
-      const goTypes = new Set<string>(nonNullTypes.map((t: AstNode) => getType(t)));
+    if (effectiveTypes.length > 1 && effectiveTypes.some((t: AstNode) => isTypeReferenceNode(t) || t.kind === 'IntersectionType')) {
+      const goTypes = new Set<string>(effectiveTypes.map((t: AstNode) => getType(t)));
       const only: string = [...goTypes][0];
       if (goTypes.size === 1 && only.startsWith('func(')) return only;
     }
     // Numeric literal unions (0 | 1 | -1): float64 (or *float64 when nullable)
     if (
-      nonNullTypes.length > 1 &&
-      nonNullTypes.every(
+      effectiveTypes.length > 1 &&
+      effectiveTypes.every(
         (t: AstNode) =>
           isLiteralTypeNode(t) &&
           (t.literal?.kind === 'NumericLiteral' || t.literal?.kind === 'PrefixUnaryExpression')
       )
     ) {
-      return nonNullTypes.length < typeNode.types.length ? '*float64' : 'float64';
+      return hadNullOrUndef ? '*float64' : 'float64';
     }
     // Non-nullable union or multi-type union → interface{}
     return 'interface{}';
@@ -26076,18 +26445,18 @@ const callHandlers: Record<string, CallHandler> = {
   'String': (_caller: string, args: string[], _typeArgs: string) => currentCallArgNodes[0] && unwrapParentheses(currentCallArgNodes[0]).kind === 'NullKeyword' ? '"null"' : jsStringOf(args[0] ?? '""', currentCallArgTypes[0]),
   'String.fromCharCode': (_caller: string, args: string[], _typeArgs: string) => {
     if (args.length === 1 && !args[0].endsWith('...')) {
-      return `string(rune(int(${numericArgument(args[0], 0)})))`;
+      return `string(rune(uint16(int64(${numericArgument(args[0], 0)}))))`;
     }
     if (args.length === 0) return '""';
     if (args.length === 1 && args[0].endsWith('...')) {
       const slice = args[0].slice(0, -3);
       useHelper('dynamic');
-      importedPackages.add('strings');
-      return `func() string { var __sb strings.Builder; for _, __c := range ${slice} { __sb.WriteRune(rune(int(TnNumber(__c)))) }; return __sb.String() }()`;
+      importedPackages.add('unicode/utf16');
+      return `func() string { var __u []uint16; for _, __c := range ${slice} { __u = append(__u, uint16(int64(TnNumber(__c)))) }; return string(utf16.Decode(__u)) }()`;
     }
-    importedPackages.add('strings');
-    const parts = args.map((a, i) => `__sb.WriteRune(rune(int(${numericArgument(a, i)})))`).join('; ');
-    return `func() string { var __sb strings.Builder; ${parts}; return __sb.String() }()`;
+    importedPackages.add('unicode/utf16');
+    const parts = args.map((a, i) => `uint16(int64(${numericArgument(a, i)}))`).join(', ');
+    return `string(utf16.Decode([]uint16{${parts}}))`;
   },
   // Symbol(description) — unique values for record keys
   Symbol: (_caller: string, args: string[], _typeArgs: string) => {
@@ -28231,6 +28600,346 @@ function thisPrologue(fn: AstNode): string {
   return thisType === 'interface{}' ? '__this := TnThis; _ = __this\n\t\t' : `__this, _ := TnThis.(${thisType}); _ = __this\n\t\t`;
 }
 
+// Whether a union member is an uninhabited phantom brand like `(void & { __brand: void })` or `(never & { ... })`
+function isPhantomBrandType(typeNode: AstNode): boolean {
+  let t = typeNode;
+  while (t?.kind === 'ParenthesizedType') t = t.type;
+  if (t?.kind !== 'IntersectionType') return false;
+  const members: AstNode[] = t.types ?? [];
+  const hasVoidOrNever = members.some((m) => m.kind === 'VoidKeyword' || m.kind === 'NeverKeyword');
+  const hasBrandObj = members.some((m) => m.kind === 'TypeLiteral');
+  return hasVoidOrNever && hasBrandObj;
+}
+
+// Fast non-variadic dynamic constructor invocation (`new Ctor(a, b, c)`)
+function emitTnNewCall(ctorCode: string, argNodes: AstNode[], argCodes: string[]): string {
+  if (argNodes.some((a) => isSpreadElement(a)) || argCodes.length !== argNodes.length) {
+    return `TnNew(${[ctorCode, ...argCodes].join(', ')})`;
+  }
+  const n = argCodes.length;
+  if (n === 0) return `TnNew0(${ctorCode})`;
+  if (n === 1) {
+    const t0 = inferExpressionType(argNodes[0]);
+    if (t0 === 'float64') return `TnNew1F(${ctorCode}, ${argCodes[0]})`;
+    return `TnNew1(${ctorCode}, ${argCodes[0]})`;
+  }
+  if (n === 2) {
+    const t0 = inferExpressionType(argNodes[0]);
+    const t1 = inferExpressionType(argNodes[1]);
+    if (t0 === 'float64' && t1 === 'string') return `TnNew2FS(${ctorCode}, ${argCodes[0]}, ${argCodes[1]})`;
+    if (t0 === 'float64' && t1 === 'float64') return `TnNew2FF(${ctorCode}, ${argCodes[0]}, ${argCodes[1]})`;
+    if (t0 === 'float64') return `TnNew2FI(${ctorCode}, ${argCodes[0]}, ${argCodes[1]})`;
+    if (t1 === 'float64') return `TnNew2IF(${ctorCode}, ${argCodes[0]}, ${argCodes[1]})`;
+    return `TnNew2(${ctorCode}, ${argCodes[0]}, ${argCodes[1]})`;
+  }
+  if (n === 3) {
+    const t0 = inferExpressionType(argNodes[0]);
+    const t1 = inferExpressionType(argNodes[1]);
+    const t2 = inferExpressionType(argNodes[2]);
+    if (t0 === 'float64' && t1 === 'float64' && t2 === 'float64') {
+      return `TnNew3FFF(${ctorCode}, ${argCodes[0]}, ${argCodes[1]}, ${argCodes[2]})`;
+    }
+    return `TnNew3(${ctorCode}, ${argCodes[0]}, ${argCodes[1]}, ${argCodes[2]})`;
+  }
+  return `TnNew(${[ctorCode, ...argCodes].join(', ')})`;
+}
+
+function isSimpleCtorRhs(expr: AstNode): boolean {
+  if (!expr || containsNode(expr, (n) => n.kind === 'ThisKeyword')) return false;
+  let e = expr;
+  while (
+    e.kind === 'ParenthesizedExpression' ||
+    e.kind === 'AsExpression' ||
+    e.kind === 'TypeAssertionExpression' ||
+    e.kind === 'NonNullExpression'
+  ) {
+    e = e.expression;
+  }
+  if (
+    isNumericLiteral(e) ||
+    isStringLiteral(e) ||
+    isNoSubstitutionTemplateLiteral(e) ||
+    e.kind === 'TrueKeyword' ||
+    e.kind === 'FalseKeyword' ||
+    e.kind === 'NullKeyword' ||
+    e.kind === 'UndefinedKeyword'
+  ) {
+    return true;
+  }
+  if (isIdentifier(e) && e.text !== 'arguments') return true;
+  if (isPrefixUnaryExpression(e) && (e.operator === 'MinusToken' || e.operator === 'PlusToken')) {
+    return isNumericLiteral(unwrapParentheses(e.operand));
+  }
+  if (
+    isPropertyAccessExpression(e) &&
+    !hasQuestionDot(e) &&
+    isIdentifier(e.expression) &&
+    enumNames.has(e.expression.text) &&
+    !variableGoTypes.has(e.expression.text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// Pre-shaped constructor prologue: when a plain function using `this` begins with
+// >= 2 distinct unconditional `this.<ident> = <simpleExpr>` assignments, populate
+// a fresh empty `*TnMap[string, interface{}]` with its final shape and exact slot
+// buffers in one step instead of N sequential IC transitions.
+function tryPreShapedCtorBody(block: AstNode, options: VisitNodeOptions): string | undefined {
+  if (coverageEnter(block) !== '') return undefined;
+  const fn = block.parent;
+  if (!fn || (!isFunctionDeclaration(fn) && !isFunctionExpression(fn))) return undefined;
+  if (!fn.tnThisPrologue || plainFunctionThisType(fn) !== 'interface{}') return undefined;
+  if (fn.asteriskToken || (fn.modifiers ?? []).some((m: AstNode) => m.kind === 'AsyncKeyword')) return undefined;
+  const stmts: AstNode[] = block.statements ?? [];
+  if (stmts.length < 1) return undefined;
+
+  const entries: { key: string; rhs: AstNode; stmt: AstNode }[] = [];
+  const seenKeys = new Set<string>();
+  for (const st of stmts) {
+    if (st.kind !== 'ExpressionStatement') break;
+    const expr = st.expression;
+    if (!isBinaryExpression(expr) || expr.operatorToken.kind !== 'EqualsToken') break;
+    const lhs = expr.left;
+    if (!isPropertyAccessExpression(lhs) || hasQuestionDot(lhs) || !isIdentifier(lhs.name)) break;
+    let recv = lhs.expression;
+    while (isParenthesizedExpression(recv) || isAsExpression(recv) || isNonNullExpression(recv)) recv = recv.expression;
+    if (recv.kind !== 'ThisKeyword') break;
+    const key = lhs.name.text;
+    if (seenKeys.has(key) || key === '__proto__' || /^\d+$/.test(key)) break;
+    if (!isSimpleCtorRhs(expr.right)) break;
+    seenKeys.add(key);
+    entries.push({ key, rhs: expr.right, stmt: st });
+    if (entries.length >= 32) break;
+  }
+  if (entries.length < 1) return undefined;
+
+  useHelper('dynamic');
+  const shIdx = allocCtorShape();
+  let numCount = 0;
+  let valCount = 0;
+  let numMask = 0;
+  const writes: string[] = [];
+  const keysCode = entries.map((e) => toGoStringLiteral(e.key)).join(', ');
+
+  const slotPlan: { isNum: boolean; idx: number; rhs: AstNode; rhsType: string | undefined; uRhs: AstNode }[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const rhsType = inferExpressionType(e.rhs);
+    let uRhs = e.rhs;
+    while (
+      uRhs.kind === 'ParenthesizedExpression' ||
+      uRhs.kind === 'AsExpression' ||
+      uRhs.kind === 'TypeAssertionExpression' ||
+      uRhs.kind === 'NonNullExpression'
+    ) {
+      uRhs = uRhs.expression;
+    }
+    if (rhsType === 'float64') {
+      numMask = (numMask | (1 << i)) >>> 0;
+      slotPlan.push({ isNum: true, idx: numCount++, rhs: e.rhs, rhsType, uRhs });
+    } else {
+      slotPlan.push({ isNum: false, idx: valCount++, rhs: e.rhs, rhsType, uRhs });
+    }
+  }
+
+  const useInlineNums = numCount > 0 && numCount <= 7;
+  if (useInlineNums) writes.push(`__cm.nums = __cm.inlineNums[:${numCount}:7]`);
+  else if (numCount > 7) writes.push(`__cm.nums = make([]float64, ${numCount})`);
+  if (valCount > 0) writes.push(`__cm.vals = make([]interface{}, ${valCount})`);
+
+  for (const s of slotPlan) {
+    if (s.isNum) {
+      const target = useInlineNums ? `__cm.inlineNums[${s.idx}]` : `__cm.nums[${s.idx}]`;
+      writes.push(`${target} = ${visit(s.rhs)}`);
+      continue;
+    }
+    const isUndef = s.uRhs.kind === 'UndefinedKeyword' || (isIdentifier(s.uRhs) && s.uRhs.text === 'undefined');
+    if (isUndef) continue;
+    if (s.uRhs.kind === 'NullKeyword') {
+      writes.push(`__cm.vals[${s.idx}] = TnNull`);
+    } else if (s.rhsType === 'string') {
+      const mask = (1 << s.idx) >>> 0;
+      writes.push(`{ __sv := ${visit(s.rhs)}; __cm.vals[${s.idx}] = __sv; if len(__sv) < 64 && tnStrIsASCII(__sv) { __cm.isASCII |= ${mask} } }`);
+    } else if (s.rhsType === 'bool') {
+      writes.push(`__cm.vals[${s.idx}] = ${visit(s.rhs)}`);
+    } else {
+      writes.push(`tnInitCtorVal(__cm, ${s.idx}, ${toGoValueOfType(s.rhs, 'interface{}')})`);
+    }
+  }
+
+  const fallback = visitBlockStatements(entries.map((e) => e.stmt));
+  const rest = visitBlockStatements(stmts.slice(entries.length));
+  const fastBranch =
+    `if __cm, __ok := __this.(*TnMap[string, interface{}]); __ok && __cm != nil && __cm.shape == nil && __cm.dict == nil && __cm.js == nil && __cm.flags&(tnFlagJSMask|tnFlagHasAccessor) == 0 {\n` +
+    `\t\t\t__sh := __tnCtorShapes[${shIdx}].Load()\n` +
+    `\t\t\tif __sh == nil {\n` +
+    `\t\t\t\t__sh = tnBuildCtorShape(&__tnCtorShapes[${shIdx}], []string{${keysCode}}, uint32(${numMask >>> 0}))\n` +
+    `\t\t\t}\n` +
+    `\t\t\t__cm.shape = __sh\n` +
+    `\t\t\t__cm.flags = (__cm.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete\n` +
+    `\t\t\t${writes.join('\n\t\t\t')}\n` +
+    `\t\t} else {\n` +
+    `\t\t\t${fallback}\n` +
+    `\t\t}\n\t\t`;
+
+  return `{\n\t\t${options.prefixBlockContent ?? ''}${fastBranch}${rest}${options.extraBlockContent ?? ''}${fallbackReturn(block)}}${options.inline ? '' : '\n\t'}`;
+}
+
+function unwrapDenseTableTarget(expr: AstNode): { name: string; info: { elemType: string; maxKey: number; entries: { key: number; expr: AstNode }[] } } | undefined {
+  let u = expr;
+  while (
+    u.kind === 'ParenthesizedExpression' ||
+    u.kind === 'AsExpression' ||
+    u.kind === 'TypeAssertionExpression' ||
+    u.kind === 'NonNullExpression'
+  ) {
+    u = u.expression;
+  }
+  if (!isIdentifier(u)) return undefined;
+  const info = denseIntTables.get(u.text);
+  if (!info) return undefined;
+  const localT = variableGoTypes.get(u.text);
+  if (localT && localT !== `[]${info.elemType}`) return undefined;
+  return { name: u.text, info };
+}
+
+// Lower top-level read-only `const tbl = { [k1]: fn1, ... }` with non-negative
+// compile-time integer keys (<= 1024) and uniform func value type to a dense Go slice
+function collectDenseIntTables(asts: AstNode[]): void {
+  const exportedNames = new Set<string>();
+  for (const mod of linkedModules.values()) {
+    for (const goName of mod.exports.values()) exportedNames.add(goName);
+  }
+  const candidates = new Map<string, { decl: AstNode; elemType: string; maxKey: number; entries: { key: number; expr: AstNode }[] }>();
+  for (const ast of asts) {
+    for (const st of ast.statements ?? []) {
+      if (!isVariableStatement(st) || st.declarationList?.declarationKind !== 'const') continue;
+      for (const decl of st.declarationList.declarations ?? []) {
+        if (!isIdentifier(decl.name) || !decl.initializer) continue;
+        const name: string = decl.name.text;
+        if (exportedNames.has(name) || candidates.has(name)) continue;
+        let init = decl.initializer;
+        while (
+          init.kind === 'ParenthesizedExpression' ||
+          init.kind === 'AsExpression' ||
+          init.kind === 'TypeAssertionExpression' ||
+          init.kind === 'SatisfiesExpression'
+        ) {
+          init = init.expression;
+        }
+        if (!isObjectLiteralExpression(init)) continue;
+        const props: AstNode[] = init.properties ?? [];
+        if (props.length < 4) continue;
+        let maxKey = -1;
+        let commonParams: string[] | undefined;
+        let commonRet = '';
+        let ok = true;
+        const entries: { key: number; expr: AstNode }[] = [];
+        for (const p of props) {
+          if (p.kind !== 'PropertyAssignment' || p.name?.kind !== 'ComputedPropertyName' || !p.initializer) {
+            ok = false;
+            break;
+          }
+          const k = evalCompileTimeInt32(p.name.expression);
+          if (k === undefined || k < 0 || k > 1024) {
+            ok = false;
+            break;
+          }
+          const rhs = unwrapParentheses(p.initializer);
+          let fnNode: AstNode | undefined;
+          if (isFunctionExpression(rhs) || isArrowFunction(rhs)) {
+            fnNode = rhs;
+          } else if (isIdentifier(rhs) && declaredFunctions.has(rhs.text)) {
+            fnNode = declaredFunctions.get(rhs.text);
+          }
+          if (!fnNode || !fnNode.body || fnNode.asteriskToken || (fnNode.modifiers ?? []).some((m: AstNode) => m.kind === 'AsyncKeyword')) {
+            ok = false;
+            break;
+          }
+          const ft = functionValueGoType(rhs);
+          if (!ft || !ft.startsWith('func(') || ft.includes('...')) {
+            ok = false;
+            break;
+          }
+          const fp = goFuncParamTypes(ft);
+          const fr = goFuncReturnType(ft) ?? '';
+          if (!commonParams) {
+            commonParams = fp;
+            commonRet = fr;
+          } else if (commonParams.length !== fp.length || commonRet !== fr) {
+            ok = false;
+            break;
+          } else {
+            for (let pi = 0; pi < fp.length; pi++) {
+              if (commonParams[pi] === fp[pi]) continue;
+              if (commonParams[pi] === 'interface{}') commonParams[pi] = fp[pi];
+              else if (fp[pi] !== 'interface{}') {
+                ok = false;
+                break;
+              }
+            }
+            if (!ok) break;
+          }
+          if (k > maxKey) maxKey = k;
+          entries.push({ key: k, expr: p.initializer });
+        }
+        const elemType = commonParams ? `func(${commonParams.join(', ')})${commonRet ? ` ${commonRet}` : ''}` : '';
+        if (ok && maxKey >= 0 && elemType) {
+          candidates.set(name, { decl, elemType, maxKey, entries });
+        }
+      }
+    }
+  }
+  if (candidates.size === 0) return;
+
+  // Verify every reference to a candidate across all files is a read-only ElementAccessExpression
+  const rejected = new Set<string>();
+  const checkNode = (n: AstNode): void => {
+    if (isIdentifier(n) && candidates.has(n.text) && !rejected.has(n.text)) {
+      const cand = candidates.get(n.text)!;
+      if (n !== cand.decl.name && !isFieldNameIdentifier(n)) {
+        const p = n.parent;
+        if (p?.kind === 'TypeReference' || p?.kind === 'TypeQuery') {
+          // type-level reference only
+        } else {
+          let cur: AstNode = n;
+          let par: AstNode | undefined = n.parent;
+          while (
+            par &&
+            (par.kind === 'ParenthesizedExpression' ||
+              par.kind === 'AsExpression' ||
+              par.kind === 'TypeAssertionExpression' ||
+              par.kind === 'NonNullExpression') &&
+            par.expression === cur
+          ) {
+            cur = par;
+            par = cur.parent;
+          }
+          if (
+            !par ||
+            !isElementAccessExpression(par) ||
+            par.expression !== cur ||
+            hasQuestionDot(par) ||
+            isAssignmentTarget(par) ||
+            par.parent?.kind === 'DeleteExpression'
+          ) {
+            rejected.add(n.text);
+          }
+        }
+      }
+    }
+    for (const c of childNodes(n)) checkNode(c);
+  };
+  for (const ast of asts) checkNode(ast);
+  for (const [name, cand] of candidates) {
+    if (!rejected.has(name)) {
+      denseIntTables.set(name, { elemType: cand.elemType, maxKey: cand.maxKey, entries: cand.entries });
+    }
+  }
+}
+
 function isThisOfPlainFunction(node: AstNode): boolean {
   for (let n = node.parent; n; n = n.parent) {
     if (isArrowFunction(n)) continue;
@@ -29098,25 +29807,30 @@ function registerClassMembers(node: AstNode): void {
 function visitDynamicCompoundAssignment(node: AstNode, target: AstNode): string {
   useHelper('dynamic');
   const obj = getTempName('o');
-  const key = isPropertyAccessExpression(target) ? toGoStringLiteral(target.name.text) : visit(target.argumentExpression);
-  const read = isPropertyAccessExpression(target) ? `TnGet(${obj}, ${key})` : `TnIndex(${obj}, ${key})`;
-  const write = (value: string) => (isPropertyAccessExpression(target) ? `TnSet(${obj}, ${key}, ${value})` : `TnSetIndex(${obj}, ${key}, ${value})`);
+  const isProp = isPropertyAccessExpression(target);
+  const key = isProp ? toGoStringLiteral(target.name.text) : visit(target.argumentExpression);
+  const ic = isProp ? `&${allocPropIC()}` : '';
+  const read = isProp ? `TnGetPeekIC(${obj}, ${key}, ${ic})` : `TnIndex(${obj}, ${key})`;
+  const write = (value: string) => (isProp ? `TnSetIC(${obj}, ${key}, ${value}, ${ic})` : `TnSetIndex(${obj}, ${key}, ${value})`);
   const rhs = visit(node.right);
+  const rhsType = inferExpressionType(node.right);
   const kind = node.operatorToken.kind;
   let step: string;
-  if (kind === 'BarBarEqualsToken') step = `if !TnTruthy(${read}) { ${write(rhs)} }`;
-  else if (kind === 'AmpersandAmpersandEqualsToken') step = `if TnTruthy(${read}) { ${write(rhs)} }`;
-  else if (kind === 'QuestionQuestionEqualsToken') step = `if TnIsNil(${read}) { ${write(rhs)} }`;
+  if (kind === 'BarBarEqualsToken') step = isProp ? `if !TnGetTruthyIC(${obj}, ${key}, ${ic}) { ${write(rhs)} }` : `if !TnTruthy(${read}) { ${write(rhs)} }`;
+  else if (kind === 'AmpersandAmpersandEqualsToken') step = isProp ? `if TnGetTruthyIC(${obj}, ${key}, ${ic}) { ${write(rhs)} }` : `if TnTruthy(${read}) { ${write(rhs)} }`;
+  else if (kind === 'QuestionQuestionEqualsToken') step = isProp ? `if TnGetIsNilIC(${obj}, ${key}, ${ic}) { ${write(rhs)} }` : `if TnIsNil(${read}) { ${write(rhs)} }`;
   else if (kind === 'PlusEqualsToken') step = write(`TnDynamicAdd(${read}, ${rhs})`);
   else {
     const op = operatorTokenText(node.operatorToken).slice(0, -1);
     importedPackages.add('math');
+    const lhsNum = isProp ? `TnGetNumberIC(${obj}, ${key}, ${ic})` : `TnNumber(${read})`;
+    const rhsNum = rhsType === 'float64' ? rhs : readAsNumber(rhs);
     const combined =
-      op === '%' ? `TnMod(TnNumber(${read}), TnNumber(${rhs}))`
-        : op === '**' ? `math.Pow(TnNumber(${read}), TnNumber(${rhs}))`
-          : ['&', '|', '^', '<<', '>>', '>>>'].includes(op) ? `float64(TnInt32(TnNumber(${read})) ${op === '>>>' ? '>>' : op} TnInt32(TnNumber(${rhs})))`
-            : `TnNumber(${read}) ${op} TnNumber(${rhs})`;
-    step = write(combined);
+      op === '%' ? `TnMod(${lhsNum}, ${rhsNum})`
+        : op === '**' ? `math.Pow(${lhsNum}, ${rhsNum})`
+          : ['&', '|', '^', '<<', '>>', '>>>'].includes(op) ? `float64(${bitwiseInt(node, op, lhsNum).code})`
+            : `${lhsNum} ${op} ${rhsNum}`;
+    step = isProp ? `TnSetFloatIC(${obj}, ${key}, ${combined}, ${ic})` : write(combined);
   }
   return `func() { ${obj} := ${visit(target.expression)}; ${step} }()`;
 }
@@ -30948,6 +31662,10 @@ function mutatesParameterFields(fn: AstNode, name: string, passedOn = new WeakSe
   containsNode(fn.body, (n) => {
     if (isBinaryExpression(n) && isAssignmentOperatorKind(n.operatorToken.kind)) {
       local ||= isMember(n.left) && rootIsParam(n.left);
+      // Assigning the parameter itself to another variable/property lets callers/callees mutate it
+      if (n.operatorToken.kind === 'EqualsToken' && isIdentifier(unwrapParentheses(n.right)) && unwrapParentheses(n.right).text === name) {
+        local = true;
+      }
     } else if ((isPrefixUnaryExpression(n) || n.kind === 'PostfixUnaryExpression') && ['PlusPlusToken', 'MinusMinusToken'].includes(n.operator)) {
       local ||= isMember(n.operand) && rootIsParam(n.operand);
     } else if (isCallExpression(n) && isPropertyAccessExpression(n.expression) && ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'set', 'add', 'delete', 'clear'].includes(n.expression.name.text)) {
@@ -32093,15 +32811,176 @@ function extractMapValueType(mapType: string): string {
   return 'interface{}';
 }
 
-// Type arguments of new Map/Set: explicit, else from the declared/contextual type
+function getCollectionMemberTypeNode(typeNode: AstNode | undefined, propName: string, depth = 0): AstNode | undefined {
+  if (!typeNode || depth > 8) return undefined;
+  let t = typeNode;
+  while (t?.kind === 'ParenthesizedType') t = t.type;
+  if (isUnionTypeNode(t)) {
+    const nonNull = (t.types ?? []).filter(
+      (m: AstNode) => m.kind !== 'NullKeyword' && m.kind !== 'UndefinedKeyword' && !(isLiteralTypeNode(m) && m.literal?.kind === 'NullKeyword')
+    );
+    if (nonNull.length === 1) return getCollectionMemberTypeNode(nonNull[0], propName, depth + 1);
+    for (const m of nonNull) {
+      const found = getCollectionMemberTypeNode(m, propName, depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (t.kind === 'IntersectionType') {
+    for (const part of t.types ?? []) {
+      const found = getCollectionMemberTypeNode(part, propName, depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (t.kind === 'TypeLiteral') {
+    for (const m of t.members ?? []) {
+      if (isPropertySignature(m) && isIdentifier(m.name) && m.name.text === propName) return m.type;
+    }
+    return undefined;
+  }
+  if (isTypeReferenceNode(t) && isIdentifier(t.typeName)) {
+    const name = t.typeName.text;
+    const alias = declaredTypeAliases.get(name);
+    if (alias) {
+      if (alias.kind === 'TypeLiteral') {
+        for (const m of alias.members ?? []) {
+          if (isPropertySignature(m) && isIdentifier(m.name) && m.name.text === propName) return m.type;
+        }
+      } else {
+        return getCollectionMemberTypeNode(instantiateAliasType(alias, t), propName, depth + 1);
+      }
+    }
+    const ifaces: AstNode[] = [];
+    const direct = declaredInterfaces.get(name);
+    if (direct) ifaces.push(direct);
+    const renamed = interfacesByOriginalName.get(name);
+    if (renamed) ifaces.push(...renamed);
+    const shadowed = shadowedInterfaces.get(name);
+    if (shadowed) ifaces.push(shadowed);
+    for (const iface of ifaces) {
+      for (const m of iface.members ?? []) {
+        if (isPropertySignature(m) && isIdentifier(m.name) && m.name.text === propName) return m.type;
+      }
+      for (const clause of iface.heritageClauses ?? []) {
+        for (const base of clause.types ?? []) {
+          const baseType = { kind: 'TypeReference', typeName: base.expression, typeArguments: base.typeArguments };
+          const inherited = getCollectionMemberTypeNode(baseType, propName, depth + 1);
+          if (inherited) return inherited;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function getCollectionExprTypeNode(expr: AstNode | undefined, depth = 0): AstNode | undefined {
+  if (!expr || depth > 8) return undefined;
+  let u = unwrapParentheses(expr);
+  while (u?.kind === 'NonNullExpression') u = unwrapParentheses(u.expression);
+  const direct = getExpressionTypeNode(u);
+  if (direct) return direct;
+  if (isCallExpression(u)) {
+    const sig = getCalleeSignature(u);
+    if (sig?.type) return sig.type;
+    return undefined;
+  }
+  if (isIdentifier(u)) {
+    const name = u.text;
+    let cur = u.parent;
+    while (cur) {
+      if (cur.kind === 'Block' || cur.kind === 'SourceFile') {
+        for (const st of cur.statements ?? []) {
+          if (isVariableStatement(st)) {
+            for (const d of st.declarationList?.declarations ?? []) {
+              if (isIdentifier(d.name) && d.name.text === name) {
+                if (d.type) return d.type;
+                if (d.initializer) return getCollectionExprTypeNode(d.initializer, depth + 1);
+                return undefined;
+              }
+            }
+          }
+        }
+      }
+      if (FUNCTION_LIKE_KINDS.has(cur.kind)) {
+        for (const p of cur.parameters ?? []) {
+          if (isIdentifier(p.name) && p.name.text === name) return p.type;
+        }
+      }
+      cur = cur.parent;
+    }
+    return undefined;
+  }
+  if (isPropertyAccessExpression(u) && isIdentifier(u.name)) {
+    const objType = getCollectionExprTypeNode(u.expression, depth + 1);
+    return objType ? getCollectionMemberTypeNode(objType, u.name.text) : undefined;
+  }
+  return undefined;
+}
+
+function unwrapCollectionTypeRef(typeNode: AstNode | undefined): AstNode | undefined {
+  let t = typeNode;
+  for (let hops = 0; hops < 8 && t; hops++) {
+    while (t?.kind === 'ParenthesizedType') t = t.type;
+    if (isUnionTypeNode(t)) {
+      const nonNull = (t.types ?? []).filter(
+        (m: AstNode) => m.kind !== 'NullKeyword' && m.kind !== 'UndefinedKeyword' && !(isLiteralTypeNode(m) && m.literal?.kind === 'NullKeyword')
+      );
+      if (nonNull.length === 1) {
+        t = nonNull[0];
+        continue;
+      }
+      return undefined;
+    }
+    if (isTypeReferenceNode(t) && isIdentifier(t.typeName)) {
+      const name = t.typeName.text;
+      if (name === 'Map' || name === 'ReadonlyMap' || name === 'Set' || name === 'ReadonlySet') return t;
+      const resolved = resolveTypeNode(t);
+      if (resolved && resolved !== t) {
+        t = resolved;
+        continue;
+      }
+    }
+    break;
+  }
+  return t && isTypeReferenceNode(t) ? t : undefined;
+}
+
+// Type arguments of new Map/Set: explicit, else from the declared/contextual type (or source collection)
 function getCollectionTypeArguments(node: AstNode): AstNode[] {
   if ((node.typeArguments ?? []).length > 0) return node.typeArguments;
-  const contextual = resolveTypeNode(getContextualTypeNode(node));
-  const args: AstNode[] = isTypeReferenceNode(contextual) ? (contextual.typeArguments ?? []) : [];
-  // (a generic callee's own type parameter — Set_equal<T>(a: ReadonlySet<T>) —
-  // is bound by this argument, not a type of its own)
-  if (args.some((a: AstNode) => isTypeParameterReference(a) && !isTypeParameterInScope(a.typeName.text, node))) return [];
-  return args;
+  const wantMap = isIdentifier(node.expression) && node.expression.text === 'Map';
+  const wantSet = isIdentifier(node.expression) && node.expression.text === 'Set';
+  const tryRef = (ref: AstNode | undefined): AstNode[] => {
+    if (!ref || !isTypeReferenceNode(ref)) return [];
+    const refName = isIdentifier(ref.typeName) ? ref.typeName.text : '';
+    if (wantMap && refName && refName !== 'Map' && refName !== 'ReadonlyMap') return [];
+    if (wantSet && refName && refName !== 'Set' && refName !== 'ReadonlySet') return [];
+    const args: AstNode[] = ref.typeArguments ?? [];
+    // (a generic callee's own type parameter — Set_equal<T>(a: ReadonlySet<T>) —
+    // is bound by this argument, not a type of its own)
+    if (args.some((a: AstNode) => isTypeParameterReference(a) && !isTypeParameterInScope(a.typeName.text, node))) return [];
+    return args;
+  };
+  const fromCtx = tryRef(unwrapCollectionTypeRef(getContextualTypeNode(node)));
+  if (fromCtx.length > 0) return fromCtx;
+  let at = node;
+  while (at.parent && isParenthesizedExpression(at.parent)) at = at.parent;
+  if (
+    at.parent &&
+    isBinaryExpression(at.parent) &&
+    at.parent.right === at &&
+    ['EqualsToken', 'QuestionQuestionEqualsToken', 'BarBarEqualsToken'].includes(at.parent.operatorToken.kind)
+  ) {
+    const fromTarget = tryRef(unwrapCollectionTypeRef(getCollectionExprTypeNode(at.parent.left)));
+    if (fromTarget.length > 0) return fromTarget;
+  }
+  const srcArg = node.arguments?.[0];
+  if (srcArg && !isArrayLiteralExpression(srcArg) && !isNilLiteral(srcArg)) {
+    const fromSrc = tryRef(unwrapCollectionTypeRef(getCollectionExprTypeNode(srcArg)));
+    if (fromSrc.length > 0) return fromSrc;
+  }
+  return [];
 }
 
 function visitNewMap(node: AstNode): string {
@@ -32124,10 +33003,10 @@ function visitNewMap(node: AstNode): string {
     [keyType, valueType] = splitMapTypeArgs(fallback) ?? [keyType, valueType];
   }
   // new Map(otherMap / entries() / a generator / Object.entries(o)): the
-  // pairs copied at run time
+  // pairs copied at run time (direct fast clone when source is already *TnMap[K, V])
   if (args.length > 0 && !isNilLiteral(args[0]) && (!isArrayLiteralExpression(args[0]) || (args[0].elements ?? []).some((e: AstNode) => isSpreadElement(e)))) {
     const sourceType = inferExpressionType(args[0]) ?? '';
-    if (typeArguments.length !== 2 && sourceType.startsWith('*TnMap[') && extractMapValueType(sourceType) !== 'struct{}') {
+    if (typeArguments.length !== 2 && !(fallback && extractMapValueType(fallback) !== 'struct{}') && sourceType.startsWith('*TnMap[') && extractMapValueType(sourceType) !== 'struct{}') {
       const [k, v] = splitMapTypeArgs(sourceType) ?? ['interface{}', 'interface{}'];
       keyType = k;
       valueType = v;
@@ -32137,7 +33016,7 @@ function visitNewMap(node: AstNode): string {
     useHelper('arraySubclass');
     const key = keyType === 'interface{}' ? '__e[0]' : `TnAs[${keyType}](__e[0])`;
     const value = valueType === 'interface{}' ? '__e[1]' : valueType.startsWith('*[]') ? `TnArrayRef[${valueType.slice(3)}](__e[1])` : `TnAs[${valueType}](__e[1])`;
-    return `func() *TnMap[${keyType}, ${valueType}] { __m := TnNewMap[${keyType}, ${valueType}](); for _, __p := range TnToArray(${visit(args[0])}) { __e := append(TnToArray(__p), nil, nil); __m.Set(${key}, ${value}) }; return __m }()`;
+    return `func() *TnMap[${keyType}, ${valueType}] { __src := interface{}(${visit(args[0])}); if __sm, __ok := __src.(*TnMap[${keyType}, ${valueType}]); __ok && __sm != nil && __sm.js != nil { return __sm.TnCloneJS() }; __m := TnNewMap[${keyType}, ${valueType}](); for _, __p := range TnToArray(__src) { __e := append(TnToArray(__p), nil, nil); __m.Set(${key}, ${value}) }; return __m }()`;
   }
   const entries: string[] =
     args.length > 0 && isArrayLiteralExpression(args[0])
@@ -32161,12 +33040,10 @@ function newSetElementType(node: AstNode): string {
 function newSetElementTypeOf(node: AstNode): string {
   const typeArguments = getCollectionTypeArguments(node);
   if (typeArguments.length === 1) return getType(typeArguments[0]);
+  const fallback = logicalFallbackCollectionType(node);
+  if (fallback && extractMapValueType(fallback) === 'struct{}') return splitMapTypeArgs(fallback)?.[0] ?? 'interface{}';
   const source = node.arguments?.[0];
-  if (!source) {
-    // (s.get(k) || new Set(): the left side's element type)
-    const fallback = logicalFallbackCollectionType(node);
-    return fallback && extractMapValueType(fallback) === 'struct{}' ? splitMapTypeArgs(fallback)?.[0] ?? 'interface{}' : 'interface{}';
-  }
+  if (!source) return 'interface{}';
   if (isArrayLiteralExpression(source)) return getArrayLiteralElementType(source);
   const sourceType = (inferExpressionType(source) ?? '').replace(/^\*\[\]/, '[]');
   if (sourceType === 'string') return 'string';
@@ -32175,18 +33052,18 @@ function newSetElementTypeOf(node: AstNode): string {
   return 'interface{}';
 }
 
-// `x || new Set()` / `x ?? new Map()` with nothing to go by in the new
-// collection itself: the type of x (a TnMap), so both sides agree
+// `x || new Set()` / `x ?? new Map()` / `x = new Map()` / `x ??= new Map()` with
+// nothing to go by in the new collection itself: the type of x (a TnMap), so both sides agree
 function logicalFallbackCollectionType(node: AstNode): string | undefined {
-  if ((node.arguments ?? []).length > 0 || (node.typeArguments ?? []).length > 0) return undefined;
+  if ((node.typeArguments ?? []).length > 0) return undefined;
   let at = node;
   while (at.parent && isParenthesizedExpression(at.parent)) at = at.parent;
   const parent = at.parent;
   // (const next = new Map(); stack.push(next): the collection type the
   // value is pushed into or set as)
-  if (parent?.kind === 'VariableDeclaration' && parent.initializer === at && isIdentifier(parent.name) && !parent.type) return usageCollectionType(parent);
+  if ((node.arguments ?? []).length === 0 && parent?.kind === 'VariableDeclaration' && parent.initializer === at && isIdentifier(parent.name) && !parent.type) return usageCollectionType(parent);
   if (!parent || !isBinaryExpression(parent) || parent.right !== at) return undefined;
-  if (!['BarBarToken', 'QuestionQuestionToken'].includes(parent.operatorToken.kind)) return undefined;
+  if (!['BarBarToken', 'QuestionQuestionToken', 'EqualsToken', 'BarBarEqualsToken', 'QuestionQuestionEqualsToken'].includes(parent.operatorToken.kind)) return undefined;
   const left = inferExpressionType(parent.left) ?? '';
   return left.startsWith('*TnMap[') ? left : undefined;
 }
@@ -32488,6 +33365,8 @@ function collectCrossModuleShadowedTypes(mainAst: AstNode): void {
   const newlyShadowed = new Set<string>();
   for (const name of [...declaredInterfaces.keys()]) {
     if (allValues.has(name)) {
+      const shadowedDecl = declaredInterfaces.get(name);
+      if (shadowedDecl) shadowedInterfaces.set(name, shadowedDecl);
       valueShadowedTypeNames.add(name);
       newlyShadowed.add(name);
       declaredInterfaces.delete(name);
@@ -32619,6 +33498,70 @@ function collectOpenObjectTypes(): void {
       }
     }
   };
+  // Interfaces that belong to a non-discriminated union of pure-data interfaces
+  // (e.g. `type FlowNode = FlowUnreachable | FlowStart | FlowLabel | ...`) are
+  // constructed dynamically as `interface{}` (`*TnMap`) and narrowed via `as Sub`
+  // assertions; keeping those interfaces open preserves JS object identity and
+  // shared mutations across union <-> member conversions without struct copying.
+  const interfaceHasMethods = (iface: AstNode): boolean =>
+    (iface.members ?? []).some((m: AstNode) =>
+      m.kind === 'MethodSignature' || m.kind === 'CallSignature' || m.kind === 'ConstructSignature'
+    );
+  const directLiteralTag = (iface: AstNode, prop: string): string | undefined => {
+    for (const m of iface.members ?? []) {
+      if (isPropertySignature(m) && isIdentifier(m.name) && m.name.text === prop && !m.questionToken) {
+        const t = m.type;
+        if (isLiteralTypeNode(t) && t.literal) {
+          if (isStringLiteral(t.literal) || isNoSubstitutionTemplateLiteral(t.literal)) return `s:${t.literal.text}`;
+          if (isNumericLiteral(t.literal)) return `n:${Number(t.literal.text)}`;
+        }
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+  const nonDiscrimUnionGroups = new Map<string, Set<string>>();
+  for (const alias of declaredTypeAliases.values()) {
+    if (alias?.kind !== 'UnionType' || (alias.types ?? []).length < 2) continue;
+    const memberNames: string[] = [];
+    let allPureIfaces = true;
+    for (const member of alias.types) {
+      if (member?.kind === 'TypeReference' && isIdentifier(member.typeName)) {
+        const mn: string = member.typeName.text;
+        const mi = declaredInterfaces.get(mn);
+        if (mi && !arrayExtendingInterfaces.has(mn) && !interfaceHasMethods(mi)) {
+          memberNames.push(mn);
+          continue;
+        }
+      }
+      allPureIfaces = false;
+      break;
+    }
+    if (!allPureIfaces || memberNames.length < 2) continue;
+    const firstDecl = declaredInterfaces.get(memberNames[0])!;
+    let isDiscriminated = false;
+    for (const m of firstDecl.members ?? []) {
+      if (!isPropertySignature(m) || !isIdentifier(m.name) || m.questionToken) continue;
+      const prop: string = m.name.text;
+      const seenTags = new Set<string>();
+      let allTagged = true;
+      for (const mn of memberNames) {
+        const tag = directLiteralTag(declaredInterfaces.get(mn)!, prop);
+        if (!tag || seenTags.has(tag)) { allTagged = false; break; }
+        seenTags.add(tag);
+      }
+      if (allTagged) { isDiscriminated = true; break; }
+    }
+    if (isDiscriminated) continue;
+    for (const mn of memberNames) {
+      let grp = nonDiscrimUnionGroups.get(mn);
+      if (!grp) {
+        grp = new Set<string>();
+        nonDiscrimUnionGroups.set(mn, grp);
+      }
+      for (const x of memberNames) grp.add(x);
+    }
+  }
   const scanArrayAsCasts = (n: AstNode | undefined): void => {
     if (!n || typeof n !== 'object') return;
     if (n.kind === 'AsExpression' || n.kind === 'TypeAssertionExpression') {
@@ -32637,6 +33580,12 @@ function collectOpenObjectTypes(): void {
             c.token === 'ExtendsKeyword' && (c.types ?? []).some((t: AstNode) => isIdentifier(t.expression) && declaredInterfaces.has(t.expression.text))
           );
           if (hasDeclaredBase) openHierarchy(subName);
+        }
+      }
+      if (ty?.kind === 'TypeReference' && isIdentifier(ty.typeName)) {
+        const group = nonDiscrimUnionGroups.get(ty.typeName.text);
+        if (group && !isObjectLiteralExpression(unwrapParentheses(n.expression))) {
+          for (const memberName of group) openHierarchy(memberName);
         }
       }
     }
@@ -32927,7 +33876,16 @@ function linkModule(key: string, code: string, dir: string | null, tsx: boolean,
   const isShadowedType = (st: AstNode) =>
     (st.kind === 'InterfaceDeclaration' || st.kind === 'TypeAliasDeclaration') && isIdentifier(st.name) && valueNames.has(st.name.text);
   if (statements.some(isShadowedType)) {
-    for (const st of statements) if (isShadowedType(st)) valueShadowedTypeNames.add(renames.get(st.name.text) ?? st.name.text);
+    for (const st of statements) {
+      if (isShadowedType(st)) {
+        const goName = renames.get(st.name.text) ?? st.name.text;
+        valueShadowedTypeNames.add(goName);
+        if (st.kind === 'InterfaceDeclaration') {
+          shadowedInterfaces.set(goName, st);
+          if (goName !== st.name.text) shadowedInterfaces.set(st.name.text, st);
+        }
+      }
+    }
     ast.statements = statements.filter((st: AstNode) => !isShadowedType(st));
   }
   if (Array.isArray(ast.flattenedNamespaces) && ast.flattenedNamespaces.length > 0) {
@@ -36602,55 +37560,61 @@ func tnBoxFloat(f float64) interface{} {
 	return f
 }
 
+type tnEface struct {
+	typ  unsafe.Pointer
+	data unsafe.Pointer
+}
+
 func tnPeekFloat(p *float64) interface{} {
-	var v interface{}
-	e := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))
-	e[0], e[1] = tnFloat64TypePtr, unsafe.Pointer(p)
-	return v
+	ef := tnEface{tnFloat64TypePtr, unsafe.Pointer(p)}
+	return *(*interface{})(unsafe.Pointer(&ef))
 }
 
 func tnMapGetStr(m *TnMap[string, interface{}], key string) (interface{}, bool) {
-	if m.values == nil {
-		if m.shape != nil && m.shape.idxMap != nil {
-			if idx, ok := m.shape.idxMap[key]; ok {
-				if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-					return tnBoxFloat(m.nums[idx]), true
-				}
-				return m.vals[idx], true
+	if sh := m.shape; sh != nil {
+		if idx := sh.find(key); idx >= 0 {
+			sl := sh.slots[idx]
+			if sl.isNum {
+				return tnBoxFloat(m.nums[sl.idx]), true
 			}
-			return nil, false
+			return m.vals[sl.idx], true
 		}
-		keys := m.keys
+		return nil, false
+	}
+	d := m.dict
+	if d == nil {
+		return nil, false
+	}
+	if d.values == nil {
+		keys := d.keys
 		for i := 0; i < len(keys); i++ {
 			if keys[i] == key {
-				if m.isNum&(uint32(1)<<uint(i)) != 0 {
-					return tnBoxFloat(m.nums[i]), true
-				}
 				return m.vals[i], true
 			}
 		}
 		return nil, false
 	}
-	if m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[key]; ok {
+	if d.extra != nil && d.extra.accessors != nil {
+		if a, ok := d.extra.accessors[key]; ok {
 			if a.Get == nil {
 				return nil, true
 			}
 			return a.Get(), true
 		}
 	}
-	v, ok := m.values[key]
+	v, ok := d.values[key]
 	return v, ok
 }
 
 func tnMapGetStrIC(m *TnMap[string, interface{}], key string, ic *tnPIC) (interface{}, bool) {
-	if m.shape != nil {
-		if idx := m.shape.find(key); idx >= 0 {
-			ic.store(&m.shape.slots[idx])
-			if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-				return tnBoxFloat(m.nums[idx]), true
+	if sh := m.shape; sh != nil {
+		if idx := sh.find(key); idx >= 0 {
+			sl := &sh.slots[idx]
+			ic.store(sl)
+			if sl.isNum {
+				return tnBoxFloat(m.nums[sl.idx]), true
 			}
-			return m.vals[idx], true
+			return m.vals[sl.idx], true
 		}
 		return nil, false
 	}
@@ -36687,8 +37651,8 @@ func tnMapEnsureNums(m *TnMap[string, interface{}], n int) {
 	if c < n {
 		c = n
 	}
-	if c < 4 {
-		c = 4
+	if c < 8 {
+		c = 8
 	}
 	ns := make([]float64, n, c)
 	copy(ns, m.nums)
@@ -36696,92 +37660,80 @@ func tnMapEnsureNums(m *TnMap[string, interface{}], n int) {
 }
 
 func tnMapSetFloat(m *TnMap[string, interface{}], key string, val float64) {
-	if m.values == nil {
-		keys := m.keys
-		if m.shape != nil && m.shape.idxMap != nil {
-			if i, ok := m.shape.idxMap[key]; ok {
-				tnMapEnsureNums(m, len(keys))
-				mask := uint32(1) << uint(i)
-				if m.isNum&mask == 0 {
-					if i < len(m.vals) {
-						m.vals[i] = nil
-					}
-					m.isNum |= mask
-					m.isASCII &^= mask
-				}
-				m.nums[i] = val
-				return
-			}
-		} else {
-			for i, k := range keys {
-				if k == key {
-					tnMapEnsureNums(m, len(keys))
-					mask := uint32(1) << uint(i)
-					if m.isNum&mask == 0 {
-						if i < len(m.vals) {
-							m.vals[i] = nil
-						}
-						m.isNum |= mask
-						m.isASCII &^= mask
-					}
-					m.nums[i] = val
+	if m.dict == nil && m.flags&tnFlagJSMask == 0 {
+		if sh := m.shape; sh != nil {
+			if i := sh.find(key); i >= 0 {
+				sl := sh.slots[i]
+				if sl.isNum {
+					m.nums[sl.idx] = val
 					return
 				}
+				m.vals[sl.idx] = tnBoxFloat(val)
+				m.isASCII &^= sl.mask
+				return
 			}
-		}
-		if len(keys) < 32 {
-			idx := len(keys)
-			m.keyMode = 1
-			if m.jsKind == 0 && (idx == 0 || m.shape != nil) {
-				if idx == 0 {
-					m.shape = tnRootShape.transition(key)
-				} else {
-					m.shape = m.shape.transition(key)
+			if len(sh.keys) < 32 {
+				next := sh.transition(key, true)
+				idx := int(next.numCount) - 1
+				m.shape = next
+				m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+				if next.hasIdx {
+					m.flags |= tnFlagIndexKeys
 				}
-				m.keys = m.shape.keys
-				m.indexKeys = m.shape.hasIdx
-			} else {
-				if idx == 0 && cap(keys) == 0 {
-					m.keys = make([]string, 1, 4)
-					m.keys[0] = key
-				} else {
-					m.keys = append(keys, key)
-				}
-				if !m.indexKeys && tnIndexKeyStr(key) {
-					m.indexKeys = true
-				}
+				tnMapEnsureNums(m, idx+1)
+				m.nums[idx] = val
+				return
 			}
-			if len(m.vals) > 0 {
-				m.vals = append(m.vals, nil)
+			m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+			m.promote()
+		} else {
+			next := tnRootShape.transition(key, true)
+			m.shape = next
+			m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+			if next.hasIdx {
+				m.flags |= tnFlagIndexKeys
 			}
-			tnMapEnsureNums(m, idx+1)
-			m.nums[idx] = val
-			m.isNum |= uint32(1) << uint(idx)
+			m.nums = m.inlineNums[:1:len(m.inlineNums)]
+			m.nums[0] = val
 			return
 		}
-		m.keyMode = 1
+	}
+	if m.dict == nil || m.dict.values == nil {
+		m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
 		m.promote()
 	}
-	if m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[key]; ok {
+	d := m.dict
+	if d.extra != nil && d.extra.accessors != nil {
+		if a, ok := d.extra.accessors[key]; ok {
 			if a.Set != nil {
 				a.Set(val)
 			}
 			return
 		}
 	}
-	if _, ok := m.values[key]; !ok {
+	if _, ok := d.values[key]; !ok {
 		m.pushKey(key)
-		if !m.indexKeys && tnIndexKeyStr(key) {
-			m.indexKeys = true
+		if m.flags&tnFlagIndexKeys == 0 && tnIndexKeyStr(key) {
+			m.flags |= tnFlagIndexKeys
 		}
 	}
-	m.values[key] = val
+	d.values[key] = val
 }
 
 func tnMapSetStr(m *TnMap[string, interface{}], key string, val interface{}) {
-	// Unwrap nullable primitive pointers (*string/*float64/*bool) stored into dynamic objects
+	// Unwrap nullable primitive pointers (*string/*float64/*bool) and normalize
+	// typed-nil pointers/slices (which represent JS undefined) stored into dynamic objects
 	switch p := val.(type) {
+	case nil, string, bool, *tnNullValue:
+	case float64:
+		if m.dict == nil && m.flags&tnFlagJSMask == 0 {
+			tnMapSetFloat(m, key, p)
+			return
+		}
+	case *TnMap[string, interface{}]:
+		if p == nil {
+			val = nil
+		}
 	case *string:
 		if p == nil {
 			val = nil
@@ -36801,131 +37753,155 @@ func tnMapSetStr(m *TnMap[string, interface{}], key string, val interface{}) {
 		} else {
 			val = *p
 		}
+	case []interface{}:
+		if p == nil {
+			val = nil
+		}
+	case []float64:
+		if p == nil {
+			val = nil
+		}
+	case []string:
+		if p == nil {
+			val = nil
+		}
+	case *[]interface{}:
+		if p == nil {
+			val = nil
+		}
+	case *[]float64:
+		if p == nil {
+			val = nil
+		}
+	case *[]string:
+		if p == nil {
+			val = nil
+		}
+	default:
+		if (*[2]unsafe.Pointer)(unsafe.Pointer(&val))[1] == nil {
+			val = nil
+		} else if rv := reflect.ValueOf(val); rv.Kind() == reflect.Slice && rv.IsNil() {
+			val = nil
+		}
 	}
-	if m.values == nil {
+	if m.dict == nil && m.flags&tnFlagJSMask == 0 {
 		if f, ok := val.(float64); ok {
 			tnMapSetFloat(m, key, f)
 			return
 		}
 		isASCII := false
-		var cachedLen float64
 		if s, ok := val.(string); ok && len(s) < 64 && tnStrIsASCII(s) {
 			isASCII = true
-			cachedLen = float64(len(s))
-		} else if a, ok := val.([]string); ok {
+		} else if _, ok := val.([]string); ok {
 			isASCII = true
-			cachedLen = float64(len(a))
 		}
-		keys := m.keys
-		if m.shape != nil && m.shape.idxMap != nil {
-			if i, ok := m.shape.idxMap[key]; ok {
-				if len(m.vals) < len(keys) {
-					vs := make([]interface{}, len(keys), max(len(keys), 4))
-					copy(vs, m.vals)
-					m.vals = vs
-				}
-				m.vals[i] = val
-				mask := uint32(1) << uint(i)
-				m.isNum &^= mask
-				if isASCII {
-					tnMapEnsureNums(m, len(keys))
-					m.nums[i] = cachedLen
-					m.isASCII |= mask
-				} else {
-					m.isASCII &^= mask
-				}
-				return
-			}
-		} else {
-			for i, k := range keys {
-				if k == key {
-					if len(m.vals) < len(keys) {
-						vs := make([]interface{}, len(keys), max(len(keys), 4))
-						copy(vs, m.vals)
-						m.vals = vs
-					}
-					m.vals[i] = val
-					mask := uint32(1) << uint(i)
-					m.isNum &^= mask
+		if sh := m.shape; sh != nil {
+			if i := sh.find(key); i >= 0 {
+				sl := sh.slots[i]
+				if !sl.isNum {
+					m.vals[sl.idx] = val
 					if isASCII {
-						tnMapEnsureNums(m, len(keys))
-						m.nums[i] = cachedLen
-						m.isASCII |= mask
+						m.isASCII |= sl.mask
 					} else {
-						m.isASCII &^= mask
+						m.isASCII &^= sl.mask
 					}
 					return
 				}
-			}
-		}
-		if len(keys) < 32 {
-			idx := len(keys)
-			m.keyMode = 1
-			if m.jsKind == 0 && (idx == 0 || m.shape != nil) {
-				if idx == 0 {
-					m.shape = tnRootShape.transition(key)
+				// Numeric slot overwritten by non-float: generalize slot from isNum -> val
+				gen := sh.generalize(key)
+				m.shape = gen
+				idx := int(gen.valCount) - 1
+				if len(m.vals) == 0 && cap(m.vals) == 0 {
+					m.vals = make([]interface{}, 1, 4)
+					m.vals[0] = val
 				} else {
-					m.shape = m.shape.transition(key)
+					m.vals = append(m.vals, val)
 				}
-				m.keys = m.shape.keys
-				m.indexKeys = m.shape.hasIdx
-			} else {
-				if idx == 0 && cap(keys) == 0 {
-					m.keys = make([]string, 1, 4)
-					m.keys[0] = key
-				} else {
-					m.keys = append(keys, key)
+				if isASCII {
+					m.isASCII |= uint32(1) << uint(idx)
 				}
-				if !m.indexKeys && tnIndexKeyStr(key) {
-					m.indexKeys = true
-				}
+				return
 			}
-			if len(m.vals) < idx {
-				vs := make([]interface{}, idx+1, max(idx+1, 4))
-				copy(vs, m.vals)
-				vs[idx] = val
-				m.vals = vs
-			} else if idx == 0 && cap(m.vals) == 0 {
+			if len(sh.keys) < 32 {
+				next := sh.transition(key, false)
+				idx := int(next.valCount) - 1
+				m.shape = next
+				m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+				if next.hasIdx {
+					m.flags |= tnFlagIndexKeys
+				}
+				if len(m.vals) == 0 && cap(m.vals) == 0 {
+					m.vals = make([]interface{}, 1, 4)
+					m.vals[0] = val
+				} else {
+					m.vals = append(m.vals, val)
+				}
+				if isASCII {
+					m.isASCII |= uint32(1) << uint(idx)
+				}
+				return
+			}
+			m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+			m.promote()
+		} else {
+			next := tnRootShape.transition(key, false)
+			m.shape = next
+			m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+			if next.hasIdx {
+				m.flags |= tnFlagIndexKeys
+			}
+			if cap(m.vals) == 0 {
 				m.vals = make([]interface{}, 1, 4)
 				m.vals[0] = val
 			} else {
 				m.vals = append(m.vals, val)
 			}
 			if isASCII {
-				tnMapEnsureNums(m, idx+1)
-				m.nums[idx] = cachedLen
-				m.isASCII |= uint32(1) << uint(idx)
-			} else if m.nums != nil {
-				tnMapEnsureNums(m, idx+1)
+				m.isASCII |= 1
 			}
 			return
 		}
-		m.keyMode = 1
+	}
+	if m.dict == nil || m.dict.values == nil {
+		m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
 		m.promote()
 	}
-	if m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[key]; ok {
+	d := m.dict
+	if d.extra != nil && d.extra.accessors != nil {
+		if a, ok := d.extra.accessors[key]; ok {
 			if a.Set != nil {
 				a.Set(val)
 			}
 			return
 		}
 	}
-	if _, ok := m.values[key]; !ok {
+	if _, ok := d.values[key]; !ok {
 		m.pushKey(key)
-		if !m.indexKeys && tnIndexKeyStr(key) {
-			m.indexKeys = true
+		if m.flags&tnFlagIndexKeys == 0 && tnIndexKeyStr(key) {
+			m.flags |= tnFlagIndexKeys
 		}
 	}
-	m.values[key] = val
+	d.values[key] = val
+}
+
+func tnFastLen(v interface{}) float64 {
+	if s, ok := v.(string); ok {
+		return float64(len(s))
+	}
+	if a, ok := v.([]string); ok {
+		return float64(len(a))
+	}
+	return 0
 }
 
 // Inlineable monomorphic fast-hit helpers (each under Go's inline budget so
 // callers inline the shape check directly into hot loops and CSE m / m.shape).
 func tnHitFloat(obj interface{}, ic *tnPIC) (float64, bool) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
-		if s := ic.s0.Load(); s != nil && m.shape == s.shape && m.isNum&s.mask != 0 {
-			return m.nums[s.idx], true
+		if s := ic.s0.Load(); s != nil && s.isNum {
+			if sh := m.shape; sh != nil && (sh == s.shape || sh.ctorRoot == s.shape) {
+				return m.nums[s.idx], true
+			}
 		}
 	}
 	return 0, false
@@ -36933,11 +37909,16 @@ func tnHitFloat(obj interface{}, ic *tnPIC) (float64, bool) {
 
 func tnHitAny(obj interface{}, ic *tnPIC) (interface{}, bool) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
-		if s := ic.s0.Load(); s != nil && m.shape == s.shape && m.isNum&s.mask == 0 {
-			if s.mask == 0 {
-				return nil, true
+		if s := ic.s0.Load(); s != nil {
+			if sh := m.shape; sh != nil && (sh == s.shape || (sh.ctorRoot == s.shape && s.mask != 0)) {
+				if s.isNum {
+					return tnPeekFloat(&m.nums[s.idx]), true
+				}
+				if s.mask == 0 {
+					return nil, true
+				}
+				return m.vals[s.idx], true
 			}
-			return m.vals[s.idx], true
 		}
 	}
 	return nil, false
@@ -36945,9 +37926,11 @@ func tnHitAny(obj interface{}, ic *tnPIC) (interface{}, bool) {
 
 func tnHitSetFloat(obj interface{}, val float64, ic *tnPIC) bool {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
-		if s := ic.s0.Load(); s != nil && m.shape == s.shape && m.isNum&s.mask != 0 {
-			m.nums[s.idx] = val
-			return true
+		if s := ic.s0.Load(); s != nil && s.isNum {
+			if sh := m.shape; sh != nil && (sh == s.shape || sh.ctorRoot == s.shape) {
+				m.nums[s.idx] = val
+				return true
+			}
 		}
 	}
 	return false
@@ -36955,19 +37938,9 @@ func tnHitSetFloat(obj interface{}, val float64, ic *tnPIC) bool {
 
 func tnHitLen(obj interface{}, ic *tnPIC) (float64, bool) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
-		if s := ic.s0.Load(); s != nil && m.shape == s.shape && s.mask != 0 {
-			if m.isASCII&s.mask != 0 && m.isNum&s.mask == 0 {
-				return m.nums[s.idx], true
-			}
-			v := m.vals[s.idx]
-			if t, ok := v.(string); ok {
-				if m.isASCII&s.mask != 0 {
-					return float64(len(t)), true
-				}
-				return 0, false
-			}
-			if t, ok := v.([]string); ok {
-				return float64(len(t)), true
+		if s := ic.s0.Load(); s != nil && !s.isNum && m.isASCII&s.mask != 0 {
+			if sh := m.shape; sh != nil && (sh == s.shape || sh.ctorRoot == s.shape) {
+				return tnFastLen(m.vals[s.idx]), true
 			}
 		}
 	}
@@ -36977,7 +37950,7 @@ func tnHitLen(obj interface{}, ic *tnPIC) (float64, bool) {
 // Hoisted-slot & pre-unwrapped *TnMap fast-hit helpers (all inlineable)
 func tnHitSlotFloat(obj interface{}, s *tnShapeSlot) (float64, bool) {
 	if s != nil {
-		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && m.isNum&s.mask != 0 {
+		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && s.isNum {
 			return m.nums[s.idx], true
 		}
 	}
@@ -36986,7 +37959,10 @@ func tnHitSlotFloat(obj interface{}, s *tnShapeSlot) (float64, bool) {
 
 func tnHitSlotAny(obj interface{}, s *tnShapeSlot) (interface{}, bool) {
 	if s != nil {
-		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && m.isNum&s.mask == 0 {
+		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape {
+			if s.isNum {
+				return tnPeekFloat(&m.nums[s.idx]), true
+			}
 			if s.mask == 0 {
 				return nil, true
 			}
@@ -36998,16 +37974,8 @@ func tnHitSlotAny(obj interface{}, s *tnShapeSlot) (interface{}, bool) {
 
 func tnHitSlotLen(obj interface{}, s *tnShapeSlot) (float64, bool) {
 	if s != nil {
-		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && s.mask != 0 {
-			if t, ok := m.vals[s.idx].(string); ok {
-				if m.isASCII&s.mask != 0 {
-					return float64(len(t)), true
-				}
-				return 0, false
-			}
-			if t, ok := m.vals[s.idx].([]string); ok {
-				return float64(len(t)), true
-			}
+		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && !s.isNum && m.isASCII&s.mask != 0 {
+			return tnFastLen(m.vals[s.idx]), true
 		}
 	}
 	return 0, false
@@ -37015,7 +37983,7 @@ func tnHitSlotLen(obj interface{}, s *tnShapeSlot) (float64, bool) {
 
 func tnHitSlotSetFloat(obj interface{}, val float64, s *tnShapeSlot) bool {
 	if s != nil {
-		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && m.isNum&s.mask != 0 {
+		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == s.shape && s.isNum {
 			m.nums[s.idx] = val
 			return true
 		}
@@ -37024,14 +37992,17 @@ func tnHitSlotSetFloat(obj interface{}, val float64, s *tnShapeSlot) bool {
 }
 
 func tnHitMapSlotFloat(m *TnMap[string, interface{}], s *tnShapeSlot) (float64, bool) {
-	if m != nil && s != nil && m.shape == s.shape && m.isNum&s.mask != 0 {
+	if m != nil && s != nil && m.shape == s.shape && s.isNum {
 		return m.nums[s.idx], true
 	}
 	return 0, false
 }
 
 func tnHitMapSlotAny(m *TnMap[string, interface{}], s *tnShapeSlot) (interface{}, bool) {
-	if m != nil && s != nil && m.shape == s.shape && m.isNum&s.mask == 0 {
+	if m != nil && s != nil && m.shape == s.shape {
+		if s.isNum {
+			return tnPeekFloat(&m.nums[s.idx]), true
+		}
 		if s.mask == 0 {
 			return nil, true
 		}
@@ -37041,29 +38012,21 @@ func tnHitMapSlotAny(m *TnMap[string, interface{}], s *tnShapeSlot) (interface{}
 }
 
 func tnHitMapSlotLen(m *TnMap[string, interface{}], s *tnShapeSlot) (float64, bool) {
-	if m != nil && s != nil && m.shape == s.shape && s.mask != 0 {
-		if t, ok := m.vals[s.idx].(string); ok {
-			if m.isASCII&s.mask != 0 {
-				return float64(len(t)), true
-			}
-			return 0, false
-		}
-		if t, ok := m.vals[s.idx].([]string); ok {
-			return float64(len(t)), true
-		}
+	if m != nil && s != nil && m.shape == s.shape && !s.isNum && m.isASCII&s.mask != 0 {
+		return tnFastLen(m.vals[s.idx]), true
 	}
 	return 0, false
 }
 
-func tnHitMapFieldsFloat(m *TnMap[string, interface{}], sh *tnShape, idx uint16, mask uint32) (float64, bool) {
-	if m != nil && m.shape == sh && m.isNum&mask != 0 {
+func tnHitMapFieldsFloat(m *TnMap[string, interface{}], sh *tnShape, idx uint16, _ uint32) (float64, bool) {
+	if m != nil && m.shape == sh {
 		return m.nums[idx], true
 	}
 	return 0, false
 }
 
 func tnHitMapFieldsAny(m *TnMap[string, interface{}], sh *tnShape, idx uint16, mask uint32) (interface{}, bool) {
-	if m != nil && m.shape == sh && m.isNum&mask == 0 {
+	if m != nil && m.shape == sh {
 		if mask == 0 {
 			return nil, true
 		}
@@ -37072,51 +38035,30 @@ func tnHitMapFieldsAny(m *TnMap[string, interface{}], sh *tnShape, idx uint16, m
 	return nil, false
 }
 
-func tnLenOfVal(v interface{}, isASCII bool) (float64, bool) {
-	if isASCII {
-		if s, ok := v.(string); ok {
-			return float64(len(s)), true
-		}
-		return 0, false
-	}
-	if a, ok := v.([]string); ok {
-		return float64(len(a)), true
-	}
-	return 0, false
-}
-
 func tnHitMapFieldsLen(m *TnMap[string, interface{}], sh *tnShape, idx uint16, mask uint32) (float64, bool) {
-	if m != nil && m.shape == sh && mask != 0 {
-		if t, ok := m.vals[idx].(string); ok {
-			if m.isASCII&mask != 0 {
-				return float64(len(t)), true
-			}
-			return 0, false
-		}
-		if t, ok := m.vals[idx].([]string); ok {
-			return float64(len(t)), true
-		}
+	if m != nil && m.shape == sh && m.isASCII&mask != 0 {
+		return tnFastLen(m.vals[idx]), true
 	}
 	return 0, false
 }
 
-func tnHitMapFieldsSetFloat(m *TnMap[string, interface{}], val float64, sh *tnShape, idx uint16, mask uint32) bool {
-	if m != nil && m.shape == sh && m.isNum&mask != 0 {
+func tnHitMapFieldsSetFloat(m *TnMap[string, interface{}], val float64, sh *tnShape, idx uint16, _ uint32) bool {
+	if m != nil && m.shape == sh {
 		m.nums[idx] = val
 		return true
 	}
 	return false
 }
 
-func tnHitObjFieldsFloat(obj interface{}, sh *tnShape, idx uint16, mask uint32) (float64, bool) {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh && m.isNum&mask != 0 {
+func tnHitObjFieldsFloat(obj interface{}, sh *tnShape, idx uint16, _ uint32) (float64, bool) {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh {
 		return m.nums[idx], true
 	}
 	return 0, false
 }
 
 func tnHitObjFieldsAny(obj interface{}, sh *tnShape, idx uint16, mask uint32) (interface{}, bool) {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh && m.isNum&mask == 0 {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh {
 		if mask == 0 {
 			return nil, true
 		}
@@ -37126,26 +38068,14 @@ func tnHitObjFieldsAny(obj interface{}, sh *tnShape, idx uint16, mask uint32) (i
 }
 
 func tnHitObjFieldsLen(obj interface{}, sh *tnShape, idx uint16, mask uint32) (float64, bool) {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh && mask != 0 {
-		// (a short ASCII string's length is kept in nums)
-		if m.isASCII&mask != 0 && m.isNum&mask == 0 {
-			return m.nums[idx], true
-		}
-		if t, ok := m.vals[idx].(string); ok {
-			if m.isASCII&mask != 0 {
-				return float64(len(t)), true
-			}
-			return 0, false
-		}
-		if t, ok := m.vals[idx].([]string); ok {
-			return float64(len(t)), true
-		}
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh && m.isASCII&mask != 0 {
+		return tnFastLen(m.vals[idx]), true
 	}
 	return 0, false
 }
 
-func tnHitObjFieldsSetFloat(obj interface{}, val float64, sh *tnShape, idx uint16, mask uint32) bool {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh && m.isNum&mask != 0 {
+func tnHitObjFieldsSetFloat(obj interface{}, val float64, sh *tnShape, idx uint16, _ uint32) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape == sh {
 		m.nums[idx] = val
 		return true
 	}
@@ -37153,7 +38083,7 @@ func tnHitObjFieldsSetFloat(obj interface{}, val float64, sh *tnShape, idx uint1
 }
 
 func tnHitMapSlotSetFloat(m *TnMap[string, interface{}], val float64, s *tnShapeSlot) bool {
-	if m != nil && s != nil && m.shape == s.shape && m.isNum&s.mask != 0 {
+	if m != nil && s != nil && m.shape == s.shape && s.isNum {
 		m.nums[s.idx] = val
 		return true
 	}
@@ -37192,62 +38122,73 @@ func tnDynamicAddFloatVSlow(a tnDynVal, b tnDynVal) float64 {
 	return TnAs[float64](TnDynamicAdd(av, bv))
 }
 
-// Megamorphic stub cache: a global 8192-slot direct-mapped (shape, key) →
-// slot table for load sites that overflow their 4-slot PIC. Caches both
-// present slots (idx >= 0) and absent keys (idx == -1). String-literal keys
-// hit via a single data-pointer + length comparison without reading bytes.
+// Megamorphic stub cache: a global 32768-slot direct-mapped (shape, key) →
+// slot table for load sites that overflow their 8-slot PIC. Caches both
+// present slots (mask != 0) and absent keys (missingSlot, mask == 0).
 type tnMegaEntry struct {
 	shape *tnShape
 	key   string
-	idx   int16
+	slot  *tnShapeSlot
 }
 
-var tnMegaCache [8192]atomic.Pointer[tnMegaEntry]
+var tnMegaCache [32768]atomic.Pointer[tnMegaEntry]
 
 func tnMegaHash(sh *tnShape, key string) uint64 {
 	h := (uint64(uintptr(unsafe.Pointer(sh))) >> 5) * 0x9E3779B97F4A7C15
 	if len(key) > 0 {
 		h ^= uint64(uintptr(unsafe.Pointer(unsafe.StringData(key)))) * 0xC2B2AE3D27D4EB4F
 	}
-	return (h ^ (h >> 32)) & 8191
+	return (h ^ (h >> 32)) & 32767
 }
 
-func tnMegaLookup(sh *tnShape, key string) (int, bool) {
+func tnMegaLookup(sh *tnShape, key string) (*tnShapeSlot, bool) {
 	e := tnMegaCache[tnMegaHash(sh, key)].Load()
 	if e != nil && e.shape == sh && ((len(e.key) == len(key) && unsafe.StringData(e.key) == unsafe.StringData(key)) || e.key == key) {
-		return int(e.idx), true
+		return e.slot, true
 	}
-	return 0, false
+	return nil, false
 }
 
-func tnMegaStore(sh *tnShape, key string, idx int) {
-	tnMegaCache[tnMegaHash(sh, key)].Store(&tnMegaEntry{shape: sh, key: key, idx: int16(idx)})
+func tnMegaStore(sh *tnShape, key string, slot *tnShapeSlot) {
+	tnMegaCache[tnMegaHash(sh, key)].Store(&tnMegaEntry{shape: sh, key: key, slot: slot})
 }
 
 // Resolves a load site's slot after the fast-path ic.find already missed:
 // checks the megamorphic cache first, else falls back to shape.find and
-// populates the PIC (or the megamorphic cache once the 4-slot PIC is full).
-func tnLoadSlotMiss(sh *tnShape, key string, ic *tnPIC, cacheMissing bool) int {
-	if i, ok := tnMegaLookup(sh, key); ok {
-		return i
+// populates the PIC (or the megamorphic cache once the 8-slot PIC is full).
+func tnLoadSlotMiss(sh *tnShape, key string, ic *tnPIC, cacheMissing bool) *tnShapeSlot {
+	if sl, ok := tnMegaLookup(sh, key); ok {
+		if sl.mask != 0 || cacheMissing {
+			return sl
+		}
+		return nil
 	}
 	idx := sh.find(key)
 	if idx >= 0 {
-		if !ic.store(&sh.slots[idx]) {
-			tnMegaStore(sh, key, idx)
+		var sl *tnShapeSlot
+		if sh.ctorRoot != nil && idx < int(sh.ctorLen) {
+			sl = &sh.ctorRoot.slots[idx]
+		} else {
+			sl = &sh.slots[idx]
 		}
-	} else if cacheMissing {
-		if !ic.store(&sh.missingSlot) {
-			tnMegaStore(sh, key, -1)
+		if !ic.store(sl) {
+			tnMegaStore(sh, key, sl)
 		}
+		return sl
 	}
-	return idx
+	if cacheMissing {
+		if !ic.store(&sh.missingSlot) {
+			tnMegaStore(sh, key, &sh.missingSlot)
+		}
+		return &sh.missingSlot
+	}
+	return nil
 }
 
 func TnGetRefIC(obj interface{}, key string, ic *tnPIC) interface{} {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
 		if s := ic.find(m.shape); s != nil {
-			if m.isNum&s.mask != 0 {
+			if s.isNum {
 				return tnBoxFloat(m.nums[s.idx])
 			}
 			if s.mask == 0 {
@@ -37267,34 +38208,34 @@ func tnGetRefICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 		if m.shape != nil {
 			cacheMissing := key != "length" && key != "size"
-			idx := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
-			if idx >= 0 {
-				if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-					return tnBoxFloat(m.nums[idx])
+			sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
+			if sl != nil {
+				if sl.isNum {
+					return tnBoxFloat(m.nums[sl.idx])
 				}
-				v := m.vals[idx]
+				if sl.mask == 0 {
+					return nil
+				}
+				v := m.vals[sl.idx]
 				switch v.(type) {
 				case nil, float64, string, bool, *TnMap[string, interface{}], *[]interface{}:
 					return v
 				}
 				if box, boxed := tnBoxSliceRef(v); boxed {
-					m.vals[idx] = box
-					m.isASCII &^= uint32(1) << uint(idx)
+					m.vals[sl.idx] = box
+					m.isASCII &^= sl.mask
 					return box
 				}
 				return v
 			}
-			if cacheMissing {
-				return nil
-			}
-		} else if m.values != nil && (m.extra == nil || m.extra.accessors == nil) && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
-			if v, present := m.values[key]; present {
+		} else if d := m.dict; d != nil && d.values != nil && (d.extra == nil || d.extra.accessors == nil) && m.flags&tnFlagHasAccessor == 0 {
+			if v, present := d.values[key]; present {
 				switch v.(type) {
 				case nil, float64, string, bool, *TnMap[string, interface{}], *[]interface{}:
 					return v
 				}
 				if box, boxed := tnBoxSliceRef(v); boxed {
-					m.values[key] = box
+					d.values[key] = box
 					return box
 				}
 				return v
@@ -37302,6 +38243,8 @@ func tnGetRefICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 			if key != "length" && key != "size" {
 				return nil
 			}
+		} else if m.dict == nil && m.js == nil && m.flags&tnFlagHasAccessor == 0 && key != "length" && key != "size" {
+			return nil
 		}
 	}
 	return TnGetRef(obj, key)
@@ -37310,7 +38253,7 @@ func tnGetRefICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 func TnGetPeekIC(obj interface{}, key string, ic *tnPIC) interface{} {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
 		if s := ic.find(m.shape); s != nil {
-			if m.isNum&s.mask != 0 {
+			if s.isNum {
 				return tnPeekFloat(&m.nums[s.idx])
 			}
 			if s.mask == 0 {
@@ -37326,23 +38269,25 @@ func tnGetPeekICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 		if m.shape != nil {
 			cacheMissing := key != "length" && key != "size"
-			idx := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
-			if idx >= 0 {
-				if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-					return tnPeekFloat(&m.nums[idx])
+			sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
+			if sl != nil {
+				if sl.isNum {
+					return tnPeekFloat(&m.nums[sl.idx])
 				}
-				return m.vals[idx]
+				if sl.mask == 0 {
+					return nil
+				}
+				return m.vals[sl.idx]
 			}
-			if cacheMissing {
-				return nil
-			}
-		} else if m.values != nil && (m.extra == nil || m.extra.accessors == nil) && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
-			if v, present := m.values[key]; present {
+		} else if d := m.dict; d != nil && d.values != nil && (d.extra == nil || d.extra.accessors == nil) && m.flags&tnFlagHasAccessor == 0 {
+			if v, present := d.values[key]; present {
 				return v
 			}
 			if key != "length" && key != "size" {
 				return nil
 			}
+		} else if m.dict == nil && m.js == nil && m.flags&tnFlagHasAccessor == 0 && key != "length" && key != "size" {
+			return nil
 		}
 	}
 	return TnGetPeek(obj, key)
@@ -37350,7 +38295,7 @@ func tnGetPeekICSlow(obj interface{}, key string, ic *tnPIC) interface{} {
 
 func TnGetValIC(obj interface{}, key string, ic *tnPIC) tnDynVal {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && m.isNum&s.mask != 0 {
+		if s := ic.find(m.shape); s != nil && s.isNum {
 			return tnDynVal{num: m.nums[s.idx], isNum: true}
 		}
 	}
@@ -37360,7 +38305,7 @@ func TnGetValIC(obj interface{}, key string, ic *tnPIC) tnDynVal {
 func tnGetValICSlow(obj interface{}, key string, ic *tnPIC) tnDynVal {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
 		if s := ic.find(m.shape); s != nil {
-			if m.isNum&s.mask != 0 {
+			if s.isNum {
 				return tnDynVal{num: m.nums[s.idx], isNum: true}
 			}
 			if s.mask == 0 {
@@ -37368,12 +38313,16 @@ func tnGetValICSlow(obj interface{}, key string, ic *tnPIC) tnDynVal {
 			}
 			return tnDynValOf(m.vals[s.idx])
 		}
-		idx := tnLoadSlotMiss(m.shape, key, ic, false)
-		if idx >= 0 {
-			if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-				return tnDynVal{num: m.nums[idx], isNum: true}
+		cacheMissing := key != "length" && key != "size"
+		sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
+		if sl != nil {
+			if sl.isNum {
+				return tnDynVal{num: m.nums[sl.idx], isNum: true}
 			}
-			return tnDynValOf(m.vals[idx])
+			if sl.mask == 0 {
+				return tnDynVal{}
+			}
+			return tnDynValOf(m.vals[sl.idx])
 		}
 	}
 	return tnDynValOf(TnGetPeek(obj, key))
@@ -37381,7 +38330,7 @@ func tnGetValICSlow(obj interface{}, key string, ic *tnPIC) tnDynVal {
 
 func TnGetNumberIC(obj interface{}, key string, ic *tnPIC) float64 {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && m.isNum&s.mask != 0 {
+		if s := ic.find(m.shape); s != nil && s.isNum {
 			return m.nums[s.idx]
 		}
 	}
@@ -37390,15 +38339,25 @@ func TnGetNumberIC(obj interface{}, key string, ic *tnPIC) float64 {
 
 func tnGetNumberICSlow(obj interface{}, key string, ic *tnPIC) float64 {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && m.isNum&s.mask != 0 {
-			return m.nums[s.idx]
-		}
-		idx := tnLoadSlotMiss(m.shape, key, ic, false)
-		if idx >= 0 {
-			if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-				return m.nums[idx]
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return m.nums[s.idx]
 			}
-			return TnNumber(m.vals[idx])
+			if s.mask == 0 {
+				return math.NaN()
+			}
+			return TnNumber(m.vals[s.idx])
+		}
+		cacheMissing := key != "length" && key != "size"
+		sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
+		if sl != nil {
+			if sl.isNum {
+				return m.nums[sl.idx]
+			}
+			if sl.mask == 0 {
+				return math.NaN()
+			}
+			return TnNumber(m.vals[sl.idx])
 		}
 	}
 	return TnNumber(TnGetPeek(obj, key))
@@ -37406,7 +38365,7 @@ func tnGetNumberICSlow(obj interface{}, key string, ic *tnPIC) float64 {
 
 func TnGetFloatIC(obj interface{}, key string, ic *tnPIC) float64 {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && m.isNum&s.mask != 0 {
+		if s := ic.find(m.shape); s != nil && s.isNum {
 			return m.nums[s.idx]
 		}
 	}
@@ -37415,25 +38374,472 @@ func TnGetFloatIC(obj interface{}, key string, ic *tnPIC) float64 {
 
 func tnGetFloatICSlow(obj interface{}, key string, ic *tnPIC) float64 {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && m.isNum&s.mask != 0 {
-			return m.nums[s.idx]
-		}
-		idx := tnLoadSlotMiss(m.shape, key, ic, false)
-		if idx >= 0 {
-			if m.isNum&(uint32(1)<<uint(idx)) != 0 {
-				return m.nums[idx]
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return m.nums[s.idx]
 			}
-			return TnAs[float64](m.vals[idx])
+			if s.mask == 0 {
+				return 0
+			}
+			return TnAs[float64](m.vals[s.idx])
+		}
+		cacheMissing := key != "length" && key != "size"
+		sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing)
+		if sl != nil {
+			if sl.isNum {
+				return m.nums[sl.idx]
+			}
+			if sl.mask == 0 {
+				return 0
+			}
+			return TnAs[float64](m.vals[sl.idx])
 		}
 	}
 	return TnAs[float64](TnGetPeek(obj, key))
 }
 
+func tnFloatToSwitchInt(f float64) int32 {
+	i := int32(f)
+	if float64(i) == f {
+		return i
+	}
+	return math.MinInt32
+}
+
+func TnSwitchInt(v interface{}) int32 {
+	if f, ok := v.(float64); ok {
+		return tnFloatToSwitchInt(f)
+	}
+	return math.MinInt32
+}
+
+func TnGetSwitchIntIC(obj interface{}, key string, ic *tnPIC) int32 {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return tnFloatToSwitchInt(m.nums[s.idx])
+			}
+			if s.mask == 0 {
+				return math.MinInt32
+			}
+			if f, ok := m.vals[s.idx].(float64); ok {
+				return tnFloatToSwitchInt(f)
+			}
+			return math.MinInt32
+		}
+	}
+	return tnGetSwitchIntICSlow(obj, key, ic)
+}
+
+func tnGetSwitchIntICSlow(obj interface{}, key string, ic *tnPIC) int32 {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum {
+				return tnFloatToSwitchInt(m.nums[sl.idx])
+			}
+			if sl.mask == 0 {
+				return math.MinInt32
+			}
+			if f, ok := m.vals[sl.idx].(float64); ok {
+				return tnFloatToSwitchInt(f)
+			}
+			return math.MinInt32
+		}
+	}
+	return TnSwitchInt(TnGetPeek(obj, key))
+}
+
+func TnSwitchFloat(v interface{}) float64 {
+	if f, ok := v.(float64); ok {
+		return f
+	}
+	return math.NaN()
+}
+
+func TnGetSwitchFloatIC(obj interface{}, key string, ic *tnPIC) float64 {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return m.nums[s.idx]
+			}
+			if s.mask == 0 {
+				return math.NaN()
+			}
+			if f, ok := m.vals[s.idx].(float64); ok {
+				return f
+			}
+			return math.NaN()
+		}
+	}
+	return tnGetSwitchFloatICSlow(obj, key, ic)
+}
+
+func tnGetSwitchFloatICSlow(obj interface{}, key string, ic *tnPIC) float64 {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum {
+				return m.nums[sl.idx]
+			}
+			if sl.mask == 0 {
+				return math.NaN()
+			}
+			if f, ok := m.vals[sl.idx].(float64); ok {
+				return f
+			}
+			return math.NaN()
+		}
+	}
+	return TnSwitchFloat(TnGetPeek(obj, key))
+}
+
+func TnEqFloat(v interface{}, rhs float64) bool {
+	f, ok := v.(float64)
+	return ok && f == rhs
+}
+
+func TnEqFloatR(lhs float64, v interface{}) bool {
+	f, ok := v.(float64)
+	return ok && lhs == f
+}
+
+func TnGetEqFloatIC(obj interface{}, key string, rhs float64, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return m.nums[s.idx] == rhs
+			}
+			if s.mask == 0 {
+				return false
+			}
+			f, ok := m.vals[s.idx].(float64)
+			return ok && f == rhs
+		}
+	}
+	return tnGetEqFloatICSlow(obj, key, rhs, ic)
+}
+
+func tnGetEqFloatICSlow(obj interface{}, key string, rhs float64, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum {
+				return m.nums[sl.idx] == rhs
+			}
+			if sl.mask == 0 {
+				return false
+			}
+			f, ok := m.vals[sl.idx].(float64)
+			return ok && f == rhs
+		}
+	}
+	f, ok := TnGetPeek(obj, key).(float64)
+	return ok && f == rhs
+}
+
+func TnEqStr(v interface{}, rhs string) bool {
+	s, ok := v.(string)
+	return ok && s == rhs
+}
+
+func TnEqStrR(lhs string, v interface{}) bool {
+	s, ok := v.(string)
+	return ok && lhs == s
+}
+
+func TnGetEqStrIC(obj interface{}, key string, rhs string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum || s.mask == 0 {
+				return false
+			}
+			t, ok := m.vals[s.idx].(string)
+			return ok && t == rhs
+		}
+	}
+	return tnGetEqStrICSlow(obj, key, rhs, ic)
+}
+
+func tnGetEqStrICSlow(obj interface{}, key string, rhs string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum || sl.mask == 0 {
+				return false
+			}
+			t, ok := m.vals[sl.idx].(string)
+			return ok && t == rhs
+		}
+	}
+	t, ok := TnGetPeek(obj, key).(string)
+	return ok && t == rhs
+}
+
+func TnEqBool(v interface{}, rhs bool) bool {
+	b, ok := v.(bool)
+	return ok && b == rhs
+}
+
+func TnEqBoolR(lhs bool, v interface{}) bool {
+	b, ok := v.(bool)
+	return ok && lhs == b
+}
+
+func TnGetIsUndefinedIC(obj interface{}, key string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return false
+			}
+			if s.mask == 0 {
+				return true
+			}
+			v := m.vals[s.idx]
+			if v == nil {
+				return true
+			}
+			switch t := v.(type) {
+			case string, float64, bool, *tnNullValue:
+				return false
+			case *TnMap[string, interface{}]:
+				return t == nil
+			case *[]interface{}:
+				return t == nil
+			case []interface{}:
+				return t == nil
+			case []string:
+				return t == nil
+			}
+			return TnIsUndefined(v)
+		}
+	}
+	return tnGetIsUndefinedICSlow(obj, key, ic)
+}
+
+func tnGetIsUndefinedICSlow(obj interface{}, key string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum {
+				return false
+			}
+			if sl.mask == 0 {
+				return true
+			}
+			return TnIsUndefined(m.vals[sl.idx])
+		}
+	}
+	return TnIsUndefined(TnGetPeek(obj, key))
+}
+
+func TnGetIsNilIC(obj interface{}, key string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				return false
+			}
+			if s.mask == 0 {
+				return true
+			}
+			v := m.vals[s.idx]
+			if v == nil {
+				return true
+			}
+			switch t := v.(type) {
+			case *tnNullValue:
+				return true
+			case string, float64, bool:
+				return false
+			case *TnMap[string, interface{}]:
+				return t == nil
+			case *[]interface{}:
+				return t == nil
+			case []interface{}:
+				return t == nil
+			case []string:
+				return t == nil
+			}
+			return TnIsNil(v)
+		}
+	}
+	return tnGetIsNilICSlow(obj, key, ic)
+}
+
+func tnGetIsNilICSlow(obj interface{}, key string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum {
+				return false
+			}
+			if sl.mask == 0 {
+				return true
+			}
+			return TnIsNil(m.vals[sl.idx])
+		}
+	}
+	return TnIsNil(TnGetPeek(obj, key))
+}
+
+func TnGetTruthyIC(obj interface{}, key string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		if s := ic.find(m.shape); s != nil {
+			if s.isNum {
+				f := m.nums[s.idx]
+				return f != 0 && !math.IsNaN(f)
+			}
+			if s.mask == 0 {
+				return false
+			}
+			v := m.vals[s.idx]
+			switch t := v.(type) {
+			case nil, *tnNullValue:
+				return false
+			case *TnMap[string, interface{}]:
+				return t != nil
+			case *[]interface{}:
+				return t != nil
+			case string:
+				return t != ""
+			case bool:
+				return t
+			case float64:
+				return t != 0 && !math.IsNaN(t)
+			case []interface{}:
+				return t != nil
+			case []string:
+				return t != nil
+			}
+			return TnTruthy(v)
+		}
+	}
+	return tnGetTruthyICSlow(obj, key, ic)
+}
+
+func tnGetTruthyICSlow(obj interface{}, key string, ic *tnPIC) bool {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
+		cacheMissing := key != "length" && key != "size"
+		if sl := tnLoadSlotMiss(m.shape, key, ic, cacheMissing); sl != nil {
+			if sl.isNum {
+				f := m.nums[sl.idx]
+				return f != 0 && !math.IsNaN(f)
+			}
+			if sl.mask == 0 {
+				return false
+			}
+			return TnTruthy(m.vals[sl.idx])
+		}
+	}
+	return TnTruthy(TnGetPeek(obj, key))
+}
+
+func tnBuildCtorShape(slot *atomic.Pointer[tnShape], keys []string, numMask uint32) *tnShape {
+	if existing := slot.Load(); existing != nil {
+		return existing
+	}
+	n := len(keys)
+	kCopy := make([]string, n)
+	copy(kCopy, keys)
+	var idxMap map[string]int
+	if n > 8 {
+		idxMap = make(map[string]int, n)
+		for i, k := range kCopy {
+			idxMap[k] = i
+		}
+	}
+	sh := &tnShape{
+		ctorLen: uint16(n),
+		keys:    kCopy,
+		slots:   make([]tnShapeSlot, n),
+		idxMap:  idxMap,
+	}
+	sh.ctorRoot = sh
+	sh.missingSlot = tnShapeSlot{shape: sh, idx: 0xffff, mask: 0}
+	var numCount, valCount uint8
+	for i, k := range kCopy {
+		if tnIndexKeyStr(k) {
+			sh.hasIdx = true
+		}
+		if numMask&(uint32(1)<<uint(i)) != 0 {
+			idx := uint16(numCount)
+			numCount++
+			sh.slots[i] = tnShapeSlot{shape: sh, idx: idx, mask: uint32(1) << uint(idx), isNum: true}
+		} else {
+			idx := uint16(valCount)
+			valCount++
+			sh.slots[i] = tnShapeSlot{shape: sh, idx: idx, mask: uint32(1) << uint(idx), isNum: false}
+		}
+	}
+	sh.numCount = numCount
+	sh.valCount = valCount
+	if slot.CompareAndSwap(nil, sh) {
+		return sh
+	}
+	return slot.Load()
+}
+
+func tnInitCtorVal(m *TnMap[string, interface{}], idx int, val interface{}) {
+	switch p := val.(type) {
+	case nil:
+		return
+	case string:
+		m.vals[idx] = p
+		if len(p) < 64 && tnStrIsASCII(p) {
+			m.isASCII |= uint32(1) << uint(idx)
+		}
+		return
+	case []string:
+		m.vals[idx] = p
+		m.isASCII |= uint32(1) << uint(idx)
+		return
+	case bool, float64, *TnMap[string, interface{}], *[]interface{}:
+		m.vals[idx] = val
+		return
+	case *string:
+		if p != nil {
+			s := *p
+			m.vals[idx] = s
+			if len(s) < 64 && tnStrIsASCII(s) {
+				m.isASCII |= uint32(1) << uint(idx)
+			}
+		}
+		return
+	case *float64:
+		if p != nil {
+			m.vals[idx] = tnBoxFloat(*p)
+		}
+		return
+	case *bool:
+		if p != nil {
+			m.vals[idx] = *p
+		}
+		return
+	}
+	if box, boxed := tnBoxSliceRef(val); boxed {
+		m.vals[idx] = box
+		return
+	}
+	m.vals[idx] = val
+}
+
+func tnDenseLookup[T any](tbl []T, k float64) T {
+	i := int(k)
+	if i >= 0 && i < len(tbl) && float64(i) == k {
+		return tbl[i]
+	}
+	var zero T
+	return zero
+}
+
 func TnGetLengthIC(obj interface{}, key string, ic *tnPIC) float64 {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && s.mask != 0 && m.isNum&s.mask == 0 {
+		if s := ic.find(m.shape); s != nil && s.mask != 0 && !s.isNum {
 			switch t := m.vals[s.idx].(type) {
 			case string:
+				if m.isASCII&s.mask != 0 {
+					return float64(len(t))
+				}
 				n := len(t)
 				if n == 0 {
 					return 0
@@ -37472,50 +38878,85 @@ func TnGetLengthIC(obj interface{}, key string, ic *tnPIC) float64 {
 
 func tnGetLengthICSlow(obj interface{}, key string, ic *tnPIC) float64 {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if idx := tnLoadSlotMiss(m.shape, key, ic, false); idx >= 0 {
-			if m.isNum&(uint32(1)<<uint(idx)) != 0 {
+		if sl := tnLoadSlotMiss(m.shape, key, ic, false); sl != nil {
+			if sl.isNum {
 				return 0
 			}
-			return TnLength(m.vals[idx])
+			return TnLength(m.vals[sl.idx])
 		}
 	}
 	return TnLength(TnGetPeek(obj, key))
 }
 
+func tnAppendTransitionFloat(m *TnMap[string, interface{}], t *tnTransition, val float64) {
+	idx := int(t.idx)
+	m.shape = t.to
+	m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+	if t.to.hasIdx {
+		m.flags |= tnFlagIndexKeys
+	}
+	tnMapEnsureNums(m, idx+1)
+	m.nums[idx] = val
+}
+
 func TnSetFloatIC(obj interface{}, key string, val float64, ic *tnPIC) {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil && m.isNum&s.mask != 0 {
-			m.nums[s.idx] = val
-			return
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
+		if m.shape != nil {
+			if s := ic.find(m.shape); s != nil && s.isNum {
+				m.nums[s.idx] = val
+				return
+			}
+		}
+		if m.dict == nil && m.js == nil && m.flags&(tnFlagJSMask|tnFlagHasAccessor) == 0 {
+			if t := ic.t0.Load(); t != nil && t.isNum && t.key == key &&
+				((m.shape != nil && m.shape == t.from) || (m.shape == nil && t.from == tnRootShape)) {
+				tnAppendTransitionFloat(m, t, val)
+				return
+			}
 		}
 	}
 	tnSetFloatICSlow(obj, key, val, ic)
 }
 
 func tnSetFloatICSlow(obj interface{}, key string, val float64, ic *tnPIC) {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.jsKind == 0 && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.flags&(tnFlagJSMask|tnFlagHasAccessor) == 0 {
 		if m.shape != nil {
-			if s := ic.find(m.shape); s != nil && s.mask != 0 && m.isNum&s.mask != 0 {
-				m.nums[s.idx] = val
-				return
-			}
-			if idx := m.shape.find(key); idx >= 0 {
-				tnMapEnsureNums(m, len(m.shape.keys))
-				mask := uint32(1) << uint(idx)
-				if m.isNum&mask == 0 {
-					m.vals[idx] = nil
-					m.isNum |= mask
-					m.isASCII &^= mask
+			if s := ic.find(m.shape); s != nil && s.mask != 0 {
+				if s.isNum {
+					m.nums[s.idx] = val
+					return
 				}
-				m.nums[idx] = val
-				ic.store(&m.shape.slots[idx])
+				m.vals[s.idx] = tnBoxFloat(val)
+				m.isASCII &^= s.mask
 				return
 			}
 		}
+		if m.dict == nil && m.js == nil {
+			if t := ic.t0.Load(); t != nil && t.isNum && t.key == key &&
+				((m.shape != nil && m.shape == t.from) || (m.shape == nil && t.from == tnRootShape)) {
+				tnAppendTransitionFloat(m, t, val)
+				return
+			}
+		}
+		prevShape := m.shape
+		hadDict := m.dict != nil
 		tnMapSetFloat(m, key, val)
-		if m.shape != nil {
-			if idx := m.shape.find(key); idx >= 0 {
-				ic.store(&m.shape.slots[idx])
+		if sh := m.shape; sh != nil {
+			if idx := sh.find(key); idx >= 0 {
+				var sl *tnShapeSlot
+				if sh.ctorRoot != nil && idx < int(sh.ctorLen) {
+					sl = &sh.ctorRoot.slots[idx]
+				} else {
+					sl = &sh.slots[idx]
+				}
+				ic.store(sl)
+				if !hadDict && sh != prevShape && sl.isNum {
+					from := prevShape
+					if from == nil {
+						from = tnRootShape
+					}
+					ic.t0.Store(&tnTransition{from: from, to: sh, key: key, idx: sl.idx, isNum: true})
+				}
 			}
 		}
 		return
@@ -37610,33 +39051,30 @@ func TnSetIC(obj interface{}, key string, val interface{}, ic *tnPIC) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 		if m.shape != nil {
 			if s := ic.find(m.shape); s != nil && s.mask != 0 {
-				switch v := val.(type) {
-				case float64:
-					if len(m.nums) > int(s.idx) {
-						if m.isNum&s.mask == 0 {
-							m.vals[s.idx] = nil
-							m.isNum |= s.mask
-							m.isASCII &^= s.mask
-						}
+				if s.isNum {
+					if v, ok := val.(float64); ok {
 						m.nums[s.idx] = v
 						return
 					}
-				case string:
-					if len(m.vals) > int(s.idx) {
-						m.isNum &^= s.mask
+				} else {
+					switch v := val.(type) {
+					case float64:
+						m.vals[s.idx] = tnBoxFloat(v)
+						m.isASCII &^= s.mask
+						return
+					case string:
 						if len(v) < 64 && tnStrIsASCII(v) {
-							tnMapEnsureNums(m, int(s.idx)+1)
-							m.nums[s.idx] = float64(len(v))
 							m.isASCII |= s.mask
 						} else {
 							m.isASCII &^= s.mask
 						}
 						m.vals[s.idx] = v
 						return
-					}
-				case nil, bool, *TnMap[string, interface{}], *[]interface{}:
-					if len(m.vals) > int(s.idx) {
-						m.isNum &^= s.mask
+					case []string:
+						m.isASCII |= s.mask
+						m.vals[s.idx] = v
+						return
+					case nil, bool, *TnMap[string, interface{}], *[]interface{}:
 						m.isASCII &^= s.mask
 						m.vals[s.idx] = val
 						return
@@ -37646,11 +39084,14 @@ func TnSetIC(obj interface{}, key string, val interface{}, ic *tnPIC) {
 		}
 		// a learned add transition: append the value and take the child shape
 		// without the shape.transition lookup (constructor property adds)
-		if m.values == nil && m.jsKind == 0 && (m.extra == nil || m.extra.accessors == nil) && len(m.keys) < 32 {
-			if t := ic.t0.Load(); t != nil && t.key == key && len(m.keys) == int(t.idx) &&
-				((m.shape != nil && m.shape == t.from) || (m.shape == nil && t.from == tnRootShape && len(m.keys) == 0)) {
-				tnAppendTransition(m, t, val)
-				return
+		if m.dict == nil && m.js == nil && m.flags&(tnFlagJSMask|tnFlagHasAccessor) == 0 {
+			if t := ic.t0.Load(); t != nil && t.key == key &&
+				((m.shape != nil && m.shape == t.from) || (m.shape == nil && t.from == tnRootShape)) {
+				_, isF := val.(float64)
+				if isF == t.isNum {
+					tnAppendTransition(m, t, val)
+					return
+				}
 			}
 		}
 	}
@@ -37661,66 +39102,64 @@ func TnSetIC(obj interface{}, key string, val interface{}, ic *tnPIC) {
 // its shared key list, as tnMapSetStr's add branch does (no map promotion)
 func tnAppendTransition(m *TnMap[string, interface{}], t *tnTransition, val interface{}) {
 	idx := int(t.idx)
-	mask := uint32(1) << uint(idx)
 	m.shape = t.to
-	m.keys = t.to.keys
-	m.indexKeys = t.to.hasIdx
-	m.keyMode = 1
-	switch v := val.(type) {
-	case float64:
-		if len(m.vals) > 0 {
-			m.vals = append(m.vals, nil)
-		}
+	m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+	if t.to.hasIdx {
+		m.flags |= tnFlagIndexKeys
+	}
+	if t.isNum {
 		tnMapEnsureNums(m, idx+1)
-		m.nums[idx] = v
-		m.isNum |= mask
+		m.nums[idx] = val.(float64)
 		return
+	}
+	mask := uint32(1) << uint(idx)
+	switch v := val.(type) {
 	case string:
-		if len(m.vals) < idx {
-			vs := make([]interface{}, idx+1, max(idx+1, 4))
-			copy(vs, m.vals)
-			vs[idx] = v
-			m.vals = vs
+		if len(m.vals) == 0 && cap(m.vals) == 0 {
+			m.vals = make([]interface{}, 1, 4)
+			m.vals[0] = v
 		} else {
 			m.vals = append(m.vals, v)
 		}
 		if len(v) < 64 && tnStrIsASCII(v) {
-			tnMapEnsureNums(m, idx+1)
-			m.nums[idx] = float64(len(v))
 			m.isASCII |= mask
-			return
 		}
+	case []string:
+		if len(m.vals) == 0 && cap(m.vals) == 0 {
+			m.vals = make([]interface{}, 1, 4)
+			m.vals[0] = v
+		} else {
+			m.vals = append(m.vals, v)
+		}
+		m.isASCII |= mask
 	case nil, bool, *TnMap[string, interface{}], *[]interface{}:
-		if len(m.vals) < idx {
-			vs := make([]interface{}, idx+1, max(idx+1, 4))
-			copy(vs, m.vals)
-			vs[idx] = val
-			m.vals = vs
+		if len(m.vals) == 0 && cap(m.vals) == 0 {
+			m.vals = make([]interface{}, 1, 4)
+			m.vals[0] = val
 		} else {
 			m.vals = append(m.vals, val)
 		}
 	default:
-		if len(m.vals) < idx {
-			vs := make([]interface{}, idx+1, max(idx+1, 4))
-			copy(vs, m.vals)
-			m.vals = vs[:idx]
-		}
 		if box, boxed := tnBoxSliceRef(val); boxed {
-			m.vals = append(m.vals, box)
+			val = box
+		}
+		if len(m.vals) == 0 && cap(m.vals) == 0 {
+			m.vals = make([]interface{}, 1, 4)
+			m.vals[0] = val
 		} else {
 			m.vals = append(m.vals, val)
 		}
 	}
-	if m.nums != nil {
-		tnMapEnsureNums(m, idx+1)
-	}
 }
 
 func tnSetICSlow(obj interface{}, key string, val interface{}, ic *tnPIC) {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.jsKind == 0 && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.flags&(tnFlagJSMask|tnFlagHasAccessor) == 0 {
 		prevShape := m.shape
-		prevN := len(m.keys)
-		hadValues := m.values != nil
+		prevN := 0
+		if prevShape != nil {
+			prevN = len(prevShape.keys)
+		}
+		hadDict := m.dict != nil
 		switch val.(type) {
 		case nil, float64, string, bool, *TnMap[string, interface{}], *[]interface{}:
 			tnMapSetStr(m, key, val)
@@ -37731,17 +39170,23 @@ func tnSetICSlow(obj interface{}, key string, val interface{}, ic *tnPIC) {
 				tnMapSetStr(m, key, val)
 			}
 		}
-		if m.shape != nil {
-			if idx := m.shape.find(key); idx >= 0 {
-				ic.store(&m.shape.slots[idx])
+		if sh := m.shape; sh != nil {
+			if idx := sh.find(key); idx >= 0 {
+				var sl *tnShapeSlot
+				if sh.ctorRoot != nil && idx < int(sh.ctorLen) {
+					sl = &sh.ctorRoot.slots[idx]
+				} else {
+					sl = &sh.slots[idx]
+				}
+				ic.store(sl)
 				// an add that transitioned the shape: remember it so the next
 				// object of the same shape appends without the lookup
-				if !hadValues && m.shape != prevShape && idx == prevN {
+				if !hadDict && sh != prevShape && idx == prevN {
 					from := prevShape
 					if from == nil {
 						from = tnRootShape
 					}
-					ic.t0.Store(&tnTransition{from: from, to: m.shape, key: key, idx: uint16(idx)})
+					ic.t0.Store(&tnTransition{from: from, to: sh, key: key, idx: sl.idx, isNum: sl.isNum})
 				}
 			}
 		}
@@ -37757,7 +39202,7 @@ func TnGetRef(obj interface{}, key string) interface{} {
 		if m == nil {
 			return nil
 		}
-		if !tnAnyAccessors.Load() || !tnAccessorTypes.has(obj) {
+		if m.flags&tnFlagHasAccessor == 0 {
 			if v, present := tnMapGetStr(m, key); present {
 				switch v.(type) {
 				case nil, float64, string, bool, *TnMap[string, interface{}], *[]interface{}:
@@ -37854,7 +39299,7 @@ func TnGetPeek(obj interface{}, key string) interface{} {
 		if m == nil {
 			return nil
 		}
-		if !tnAnyAccessors.Load() || !tnAccessorTypes.has(obj) {
+		if m.flags&tnFlagHasAccessor == 0 {
 			if v, present := tnMapGetStr(m, key); present {
 				return v
 			}
@@ -38819,6 +40264,7 @@ func TnRegisterAccessor(obj interface{}, key string, get func() interface{}, set
 	}
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 		m.promote()
+		m.flags |= tnFlagHasAccessor
 	}
 	tnAnyAccessors.Store(true)
 	tnAccessorTypes.add(obj)
@@ -39147,7 +40593,7 @@ func TnCallMember(obj interface{}, name string, args ...interface{}) interface{}
 	switch name {
 	case "get", "set", "has", "delete":
 		if !tnExpandoTypes.has(obj) {
-			if m, ok := obj.(*TnMap[interface{}, interface{}]); ok && m != nil && m.jsKind != 0 {
+			if m, ok := obj.(*TnMap[interface{}, interface{}]); ok && m != nil && m.flags&tnFlagJSMask != 0 {
 				var k interface{}
 				if len(args) > 0 {
 					k = args[0]
@@ -39168,7 +40614,7 @@ func TnCallMember(obj interface{}, name string, args ...interface{}) interface{}
 					return obj
 				}
 			}
-			if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.jsKind != 0 {
+			if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.flags&tnFlagJSMask != 0 {
 				// (a non-string key converts as the reflective path does: fall through)
 				k := ""
 				strKey := len(args) == 0
@@ -39587,6 +41033,109 @@ func TnCallValue(fn interface{}, args ...interface{}) interface{} {
 	return out[0].Interface()
 }
 
+// Non-variadic fast paths for dynamic function calls with 0..3 arguments
+func TnCallValue0(fn interface{}) interface{} {
+	switch f := fn.(type) {
+	case func():
+		f()
+		return nil
+	case func() interface{}:
+		return f()
+	case func() bool:
+		return f()
+	case func(interface{}):
+		f(nil)
+		return nil
+	case func(interface{}) interface{}:
+		return f(nil)
+	case func(interface{}) bool:
+		return f(nil)
+	}
+	return TnCallValue(fn)
+}
+
+func TnCallValue1(fn interface{}, a0 interface{}) interface{} {
+	switch f := fn.(type) {
+	case func(interface{}) interface{}:
+		return f(a0)
+	case func(interface{}):
+		f(a0)
+		return nil
+	case func(interface{}) bool:
+		return f(a0)
+	case func():
+		f()
+		return nil
+	case func() interface{}:
+		return f()
+	case func(string):
+		if s, ok := a0.(string); ok {
+			f(s)
+			return nil
+		}
+	case func(string) interface{}:
+		if s, ok := a0.(string); ok {
+			return f(s)
+		}
+	case func(float64) interface{}:
+		if n, ok := a0.(float64); ok {
+			return f(n)
+		}
+	case func(interface{}, interface{}) interface{}:
+		return f(a0, nil)
+	case func(interface{}, interface{}):
+		f(a0, nil)
+		return nil
+	}
+	return TnCallValue(fn, a0)
+}
+
+func TnCallValue2(fn interface{}, a0 interface{}, a1 interface{}) interface{} {
+	switch f := fn.(type) {
+	case func(interface{}, interface{}) interface{}:
+		return f(a0, a1)
+	case func(interface{}, interface{}):
+		f(a0, a1)
+		return nil
+	case func(interface{}, interface{}) bool:
+		return f(a0, a1)
+	case func(interface{}) interface{}:
+		return f(a0)
+	case func(interface{}):
+		f(a0)
+		return nil
+	case func(interface{}) bool:
+		return f(a0)
+	case func():
+		f()
+		return nil
+	case func() interface{}:
+		return f()
+	}
+	return TnCallValue(fn, a0, a1)
+}
+
+func TnCallValue3(fn interface{}, a0 interface{}, a1 interface{}, a2 interface{}) interface{} {
+	switch f := fn.(type) {
+	case func(interface{}, interface{}, interface{}) interface{}:
+		return f(a0, a1, a2)
+	case func(interface{}, interface{}, interface{}):
+		f(a0, a1, a2)
+		return nil
+	case func(interface{}, interface{}) interface{}:
+		return f(a0, a1)
+	case func(interface{}, interface{}):
+		f(a0, a1)
+		return nil
+	case func(interface{}) interface{}:
+		return f(a0)
+	case func(interface{}):
+		f(a0)
+		return nil
+	}
+	return TnCallValue(fn, a0, a1, a2)
+}
+
 // TnCallValue with a string argument, boxed only if the function needs it
 func TnCallValueString(fn interface{}, s string) interface{} {
 	switch f := fn.(type) {
@@ -39714,7 +41263,7 @@ func tnSetLength(obj interface{}, value interface{}) bool {
 func TnSet(obj interface{}, key string, value interface{}) {
 	// (a plain object / record held as any — *TnMap[string, interface{}]: concrete
 	// check avoids interface assertion, view lookup, and expando lookup)
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && (!tnAnyAccessors.Load() || !tnAccessorTypes.has(obj)) {
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.flags&tnFlagHasAccessor == 0 {
 		switch value.(type) {
 		case nil, float64, string, bool, *TnMap[string, interface{}], *[]interface{}:
 			tnMapSetStr(m, key, value)
@@ -40031,9 +41580,25 @@ func TnSame(a interface{}, b interface{}) bool {
 	case *TnMap[string, interface{}]:
 		y, ok := b.(*TnMap[string, interface{}])
 		return ok && x == y
+	case float64:
+		y, ok := b.(float64)
+		return ok && x == y
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case nil:
+		return b == nil
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
 	case *[]interface{}:
 		y, ok := b.(*[]interface{})
 		if !ok {
+			if x != nil && len(*x) == 0 && tnAnyEmptySliceAliases.Load() {
+				if oa := tnEmptySliceOriginOf(a); oa != 0 && oa == tnEmptySliceOriginOf(b) {
+					return true
+				}
+			}
 			return false
 		}
 		if x == y {
@@ -40047,23 +41612,17 @@ func TnSame(a interface{}, b interface{}) bool {
 	case *tnbig.Int:
 		y, ok := b.(*tnbig.Int)
 		return ok && y != nil && x != nil && x.Cmp(y) == 0
-	case nil:
-		return b == nil
-	case string:
-		y, ok := b.(string)
-		return ok && x == y
-	case float64:
-		y, ok := b.(float64)
-		return ok && x == y
-	case bool:
-		y, ok := b.(bool)
-		return ok && x == y
 	}
 	if b == nil {
 		return false
 	}
-	// (different types are never the same value)
+	// (different types are never the same value, except empty-slice sentinel aliases)
 	if (*[2]unsafe.Pointer)(unsafe.Pointer(&a))[0] != (*[2]unsafe.Pointer)(unsafe.Pointer(&b))[0] {
+		if tnAnyEmptySliceAliases.Load() {
+			if oa := tnEmptySliceOriginOf(a); oa != 0 && oa == tnEmptySliceOriginOf(b) {
+				return true
+			}
+		}
 		return false
 	}
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
@@ -40080,7 +41639,14 @@ func TnSame(a interface{}, b interface{}) bool {
 		}
 		if !va.IsNil() && !vb.IsNil() && va.Elem().Kind() == reflect.Slice {
 			sa, sb := va.Elem(), vb.Elem()
-			return sa.Len() > 0 && sa.Len() == sb.Len() && sa.Cap() == sb.Cap() && sa.Pointer() == sb.Pointer()
+			if sa.Len() > 0 && sa.Len() == sb.Len() && sa.Cap() == sb.Cap() && sa.Pointer() == sb.Pointer() {
+				return true
+			}
+			if sa.Len() == 0 && sb.Len() == 0 && tnAnyEmptySliceAliases.Load() {
+				if oa := tnEmptySliceOriginOf(a); oa != 0 && oa == tnEmptySliceOriginOf(b) {
+					return true
+				}
+			}
 		}
 		return false
 	}
@@ -42816,6 +44382,132 @@ func tnConvPlanOf(v interface{}, t reflect.Type) *tnConvPlan {
 	return p
 }
 
+// Empty-slice identity across element-type conversions (e.g. a shared
+// const emptyArray: never[] = [] converted to number[] and compared with
+// === emptyArray). Each converted empty sentinel gets a unique zero-len,
+// zero-cap backing address (make([]T, 1)[:0:0]) per target slice type so
+// append still reallocates while TnSame recognizes both as the same array.
+type tnEmptyAliasKey struct {
+	origin uintptr
+	dst    reflect.Type
+}
+
+type tnEmptyAliasEntry struct {
+	slice      reflect.Value
+	originSelf weak.Pointer[byte]
+}
+
+type tnEmptyOriginEntry struct {
+	origin     uintptr
+	originSelf weak.Pointer[byte]
+	self       weak.Pointer[byte]
+}
+
+var tnAnyEmptySliceAliases atomic.Bool
+var tnEmptySliceMu sync.Mutex
+var tnEmptySliceByOrigin = map[tnEmptyAliasKey]tnEmptyAliasEntry{}
+var tnEmptySliceOrigins = map[uintptr]tnEmptyOriginEntry{}
+var tnEmptySliceSweepAt = 1 << 10
+
+func tnEmptySliceOriginOf(v interface{}) uintptr {
+	if v == nil {
+		return 0
+	}
+	if p, ok := v.(*[]interface{}); ok {
+		if p == nil || len(*p) != 0 {
+			return 0
+		}
+		if tnAnyEmptySliceAliases.Load() {
+			if ptr := uintptr(unsafe.Pointer(unsafe.SliceData(*p))); ptr != 0 {
+				tnEmptySliceMu.Lock()
+				e, has := tnEmptySliceOrigins[ptr]
+				tnEmptySliceMu.Unlock()
+				if has && e.self.Value() == (*byte)(unsafe.Pointer(ptr)) {
+					return e.origin
+				}
+			}
+		}
+		return uintptr(unsafe.Pointer(p))
+	}
+	rv := reflect.ValueOf(v)
+	var ptrFallback uintptr
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() || rv.Elem().Kind() != reflect.Slice {
+			return 0
+		}
+		ptrFallback = rv.Pointer()
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Slice || rv.Len() != 0 {
+		return 0
+	}
+	if dataPtr := rv.Pointer(); dataPtr != 0 && tnAnyEmptySliceAliases.Load() {
+		tnEmptySliceMu.Lock()
+		e, has := tnEmptySliceOrigins[dataPtr]
+		tnEmptySliceMu.Unlock()
+		if has && e.self.Value() == (*byte)(unsafe.Pointer(dataPtr)) {
+			return e.origin
+		}
+	}
+	return ptrFallback
+}
+
+func tnEmptySliceOriginWithSelf(rv reflect.Value, srcPtr uintptr, srcSelf *byte) (uintptr, *byte) {
+	if dataPtr := rv.Pointer(); dataPtr != 0 && tnAnyEmptySliceAliases.Load() {
+		tnEmptySliceMu.Lock()
+		e, has := tnEmptySliceOrigins[dataPtr]
+		tnEmptySliceMu.Unlock()
+		if has && e.self.Value() == (*byte)(unsafe.Pointer(dataPtr)) {
+			if os := e.originSelf.Value(); os != nil {
+				return e.origin, os
+			}
+		}
+	}
+	return srcPtr, srcSelf
+}
+
+func tnEmptySliceAlias(origin uintptr, originSelf *byte, dst reflect.Type) (reflect.Value, bool) {
+	if origin == 0 || originSelf == nil || dst.Kind() != reflect.Slice || dst.Elem().Size() == 0 {
+		return reflect.Value{}, false
+	}
+	key := tnEmptyAliasKey{origin: origin, dst: dst}
+	tnEmptySliceMu.Lock()
+	defer tnEmptySliceMu.Unlock()
+	if e, ok := tnEmptySliceByOrigin[key]; ok && e.originSelf.Value() == originSelf {
+		return e.slice, true
+	}
+	if len(tnEmptySliceByOrigin) >= tnEmptySliceSweepAt {
+		for k, e := range tnEmptySliceByOrigin {
+			if e.originSelf.Value() == nil {
+				delete(tnEmptySliceByOrigin, k)
+			}
+		}
+		for k, e := range tnEmptySliceOrigins {
+			if e.self.Value() == nil {
+				delete(tnEmptySliceOrigins, k)
+			}
+		}
+		tnEmptySliceSweepAt = max(1<<10, 2*len(tnEmptySliceByOrigin))
+	}
+	s := reflect.MakeSlice(dst, 1, 1).Slice3(0, 0, 0)
+	dataPtr := s.Pointer()
+	if dataPtr == 0 {
+		return reflect.Value{}, false
+	}
+	origWeak := weak.Make(originSelf)
+	tnEmptySliceByOrigin[key] = tnEmptyAliasEntry{slice: s, originSelf: origWeak}
+	tnEmptySliceOrigins[dataPtr] = tnEmptyOriginEntry{origin: origin, originSelf: origWeak, self: weak.Make((*byte)(unsafe.Pointer(dataPtr)))}
+	tnAnyEmptySliceAliases.Store(true)
+	return s, true
+}
+
+func tnEmptySliceAliasFor(list *[]interface{}, dst reflect.Type) (reflect.Value, bool) {
+	if list == nil || len(*list) != 0 {
+		return reflect.Value{}, false
+	}
+	return tnEmptySliceAlias(uintptr(unsafe.Pointer(list)), (*byte)(unsafe.Pointer(list)), dst)
+}
+
 func TnConvertDynamic(v interface{}, t reflect.Type) (reflect.Value, bool) {
 	if v != nil {
 		if p := tnConvPlanOf(v, t); p.ok && (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1] != nil {
@@ -42836,7 +44528,11 @@ func TnConvertDynamic(v interface{}, t reflect.Type) (reflect.Value, bool) {
 	rv := reflect.ValueOf(v)
 	// an array reference where an array is expected: its elements; a T | undefined
 	// (*T) where a T is: its value (the zero value when unset)
+	var srcSlicePtr uintptr
+	var srcSliceSelf *byte
 	if rv.Kind() == reflect.Pointer && t.Kind() == reflect.Slice && !rv.IsNil() && rv.Elem().Kind() == reflect.Slice {
+		srcSlicePtr = rv.Pointer()
+		srcSliceSelf = (*byte)(unsafe.Pointer(srcSlicePtr))
 		rv = rv.Elem()
 		v = rv.Interface()
 	} else if rv.Kind() == reflect.Pointer && t.Kind() != reflect.Pointer && t.Kind() != reflect.Interface && rv.Type().Elem().AssignableTo(t) {
@@ -42977,7 +44673,7 @@ func TnConvertDynamic(v interface{}, t reflect.Type) (reflect.Value, bool) {
 			if found {
 				return entry, true
 			}
-			inner, innerOk := TnConvertDynamic(*a, t.Elem())
+			inner, innerOk := TnConvertDynamic(a, t.Elem())
 			if !innerOk {
 				return reflect.Value{}, false
 			}
@@ -43155,6 +44851,13 @@ func TnConvertDynamic(v interface{}, t reflect.Type) (reflect.Value, bool) {
 		if rv.Kind() != reflect.Slice {
 			return reflect.Value{}, false
 		}
+		if rv.Len() == 0 {
+			if origin, originSelf := tnEmptySliceOriginWithSelf(rv, srcSlicePtr, srcSliceSelf); origin != 0 {
+				if alias, ok := tnEmptySliceAlias(origin, originSelf, t); ok {
+					return alias, true
+				}
+			}
+		}
 		out := reflect.MakeSlice(t, rv.Len(), rv.Len())
 		for i := 0; i < rv.Len(); i++ {
 			converted, ok := TnConvertDynamic(rv.Index(i).Interface(), t.Elem())
@@ -43176,12 +44879,22 @@ func TnTruthy(v interface{}) bool {
 	switch t := v.(type) {
 	case nil, *tnNullValue:
 		return false
+	case *TnMap[string, interface{}]:
+		return t != nil
+	case *[]interface{}:
+		return t != nil
 	case bool:
 		return t
 	case float64:
 		return t != 0 && !math.IsNaN(t)
 	case string:
 		return t != ""
+	case []interface{}:
+		return t != nil
+	case []string:
+		return t != nil
+	case []float64:
+		return t != nil
 	case interface{ IsZero() bool }:
 		return !t.IsZero()
 	}
@@ -43258,14 +44971,23 @@ func TnIsNullStrict(v interface{}) bool {
 }
 
 func TnIsNil(v interface{}) bool {
-	switch v.(type) {
+	switch t := v.(type) {
 	case nil:
 		return true
+	case *TnMap[string, interface{}]:
+		return t == nil
+	case *[]interface{}:
+		return t == nil
 	case string, float64, bool:
 		return false
-	}
-	if v == TnNull {
+	case *tnNullValue:
 		return true
+	case []interface{}:
+		return t == nil
+	case []string:
+		return t == nil
+	case []float64:
+		return t == nil
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
@@ -43481,9 +45203,11 @@ func TnClassOf(v interface{}) interface{} {
 // Classes passed where a constructor function is expected: the function,
 // remembered as the class (so x instanceof fn still finds it)
 var tnCtorClasses = map[uintptr]*TnClass{}
+var tnHasCtorClasses atomic.Bool
 
 func TnCtorOf[F any](cls *TnClass, fn F) F {
 	tnCtorClasses[reflect.ValueOf(fn).Pointer()] = cls
+	tnHasCtorClasses.Store(true)
 	return fn
 }
 
@@ -43527,24 +45251,247 @@ func TnInstanceof(v interface{}, ctor interface{}) bool {
 	return TnInstanceOf(v, cls)
 }
 
-func TnNew(cls interface{}, args ...interface{}) interface{} {
-	c, ok := cls.(*TnClass)
-	if fv := reflect.ValueOf(cls); !ok && fv.Kind() == reflect.Func && !fv.IsNil() {
-		// (a constructor function: a class adapter, or a plain function)
-		if k, known := tnCtorClasses[fv.Pointer()]; known && k.New != nil {
-			return k.New(args...)
+func TnNew0(cls interface{}) interface{} {
+	switch f := cls.(type) {
+	case func():
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f()
+			TnThis = prev
+			return obj
 		}
-		// a plain function: called with this a fresh object, which the new
-		// expression is (unless the function returns an object of its own)
+	case func() interface{}:
+		if f != nil && !tnHasCtorClasses.Load() {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			res := f()
+			TnThis = prev
+			if res != nil && TnIsObject(res) {
+				return res
+			}
+			return obj
+		}
+	}
+	return TnNew(cls)
+}
+
+func TnNew1(cls interface{}, a0 interface{}) interface{} {
+	switch f := cls.(type) {
+	case func(interface{}):
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f(a0)
+			TnThis = prev
+			return obj
+		}
+	case func(string):
+		if f != nil {
+			if s, ok := a0.(string); ok {
+				obj := TnNewMap[string, interface{}]()
+				prev := TnThis
+				TnThis = obj
+				f(s)
+				TnThis = prev
+				return obj
+			}
+		}
+	case func(float64):
+		if f != nil {
+			if n, ok := a0.(float64); ok {
+				obj := TnNewMap[string, interface{}]()
+				prev := TnThis
+				TnThis = obj
+				f(n)
+				TnThis = prev
+				return obj
+			}
+		}
+	}
+	return TnNew(cls, a0)
+}
+
+func TnNew1F(cls interface{}, a0 float64) interface{} {
+	if f, ok := cls.(func(float64)); ok && f != nil {
 		obj := TnNewMap[string, interface{}]()
 		prev := TnThis
 		TnThis = obj
-		result := TnCallValue(cls, args...)
+		f(a0)
 		TnThis = prev
-		if TnIsObject(result) {
-			return result
-		}
 		return obj
+	}
+	return TnNew(cls, a0)
+}
+
+func TnNew2(cls interface{}, a0 interface{}, a1 interface{}) interface{} {
+	switch f := cls.(type) {
+	case func(interface{}, interface{}):
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f(a0, a1)
+			TnThis = prev
+			return obj
+		}
+	case func(string, string):
+		if f != nil {
+			s0, ok0 := a0.(string)
+			s1, ok1 := a1.(string)
+			if ok0 && ok1 {
+				obj := TnNewMap[string, interface{}]()
+				prev := TnThis
+				TnThis = obj
+				f(s0, s1)
+				TnThis = prev
+				return obj
+			}
+		}
+	}
+	return TnNew(cls, a0, a1)
+}
+
+func TnNew2FS(cls interface{}, a0 float64, a1 string) interface{} {
+	switch f := cls.(type) {
+	case func(float64, string):
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f(a0, a1)
+			TnThis = prev
+			return obj
+		}
+	case func(float64, interface{}):
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f(a0, a1)
+			TnThis = prev
+			return obj
+		}
+	}
+	return TnNew(cls, a0, a1)
+}
+
+func TnNew2FF(cls interface{}, a0 float64, a1 float64) interface{} {
+	if f, ok := cls.(func(float64, float64)); ok && f != nil {
+		obj := TnNewMap[string, interface{}]()
+		prev := TnThis
+		TnThis = obj
+		f(a0, a1)
+		TnThis = prev
+		return obj
+	}
+	return TnNew(cls, a0, a1)
+}
+
+func TnNew2FI(cls interface{}, a0 float64, a1 interface{}) interface{} {
+	switch f := cls.(type) {
+	case func(float64, interface{}):
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f(a0, a1)
+			TnThis = prev
+			return obj
+		}
+	case func(float64, string):
+		if f != nil {
+			if s, ok := a1.(string); ok {
+				obj := TnNewMap[string, interface{}]()
+				prev := TnThis
+				TnThis = obj
+				f(a0, s)
+				TnThis = prev
+				return obj
+			}
+		}
+	}
+	return TnNew(cls, a0, a1)
+}
+
+func TnNew2IF(cls interface{}, a0 interface{}, a1 float64) interface{} {
+	if f, ok := cls.(func(interface{}, float64)); ok && f != nil {
+		obj := TnNewMap[string, interface{}]()
+		prev := TnThis
+		TnThis = obj
+		f(a0, a1)
+		TnThis = prev
+		return obj
+	}
+	return TnNew(cls, a0, a1)
+}
+
+func TnNew3(cls interface{}, a0 interface{}, a1 interface{}, a2 interface{}) interface{} {
+	switch f := cls.(type) {
+	case func(interface{}, interface{}, interface{}):
+		if f != nil {
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			f(a0, a1, a2)
+			TnThis = prev
+			return obj
+		}
+	case func(float64, float64, float64):
+		if f != nil {
+			n0, ok0 := a0.(float64)
+			n1, ok1 := a1.(float64)
+			n2, ok2 := a2.(float64)
+			if ok0 && ok1 && ok2 {
+				obj := TnNewMap[string, interface{}]()
+				prev := TnThis
+				TnThis = obj
+				f(n0, n1, n2)
+				TnThis = prev
+				return obj
+			}
+		}
+	}
+	return TnNew(cls, a0, a1, a2)
+}
+
+func TnNew3FFF(cls interface{}, a0 float64, a1 float64, a2 float64) interface{} {
+	if f, ok := cls.(func(float64, float64, float64)); ok && f != nil {
+		obj := TnNewMap[string, interface{}]()
+		prev := TnThis
+		TnThis = obj
+		f(a0, a1, a2)
+		TnThis = prev
+		return obj
+	}
+	return TnNew(cls, a0, a1, a2)
+}
+
+func TnNew(cls interface{}, args ...interface{}) interface{} {
+	c, ok := cls.(*TnClass)
+	if !ok {
+		if fv := reflect.ValueOf(cls); fv.Kind() == reflect.Func && !fv.IsNil() {
+			// (a constructor function: a class adapter, or a plain function)
+			if tnHasCtorClasses.Load() {
+				if k, known := tnCtorClasses[fv.Pointer()]; known && k.New != nil {
+					return k.New(args...)
+				}
+			}
+			// a plain function: called with this a fresh object, which the new
+			// expression is (unless the function returns an object of its own)
+			obj := TnNewMap[string, interface{}]()
+			prev := TnThis
+			TnThis = obj
+			result := TnCallValue(cls, args...)
+			TnThis = prev
+			if result != nil && TnIsObject(result) {
+				return result
+			}
+			return obj
+		}
 	}
 	if !ok || c.New == nil {
 		panic(TnNodeError("TypeError", "", "value is not a constructor"))
@@ -43620,6 +45567,7 @@ func TnDefineProperty(obj interface{}, key string, descriptor interface{}) {
 		}
 		if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
 			m.promote()
+			m.flags |= tnFlagHasAccessor
 		}
 		tnAccessorTypes.add(obj)
 		props, _ := tnAccessors.LoadOrStore(obj, &sync.Map{})
@@ -43647,9 +45595,9 @@ func TnDefineProperty(obj interface{}, key string, descriptor interface{}) {
 }
 
 func TnOwnPropertyDescriptor(obj interface{}, key string) interface{} {
-	if m, ok := obj.(*TnMap[string, interface{}]); ok && m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[key]; ok {
-			d := map[string]interface{}{"enumerable": !m.extra.hidden[key], "configurable": true}
+	if m, ok := obj.(*TnMap[string, interface{}]); ok && m.dict != nil && m.dict.extra != nil && m.dict.extra.accessors != nil {
+		if a, ok := m.dict.extra.accessors[key]; ok {
+			d := map[string]interface{}{"enumerable": !m.dict.extra.hidden[key], "configurable": true}
 			if a.Get != nil {
 				d["get"] = a.Get
 			} else {
@@ -43918,6 +45866,11 @@ func TnSliceAs[T any](v interface{}) []T {
 	case *[]interface{}:
 		if list == nil {
 			return nil
+		}
+		if len(*list) == 0 {
+			if alias, ok := tnEmptySliceAliasFor(list, reflect.TypeFor[[]T]()); ok {
+				return alias.Interface().([]T)
+			}
 		}
 		items = *list
 	case tnArrayLike:
@@ -44502,7 +46455,7 @@ func TnDeref[T any](p *T) T {
 	switch v.(type) {
 	case float64:
 		return true
-	case nil, string, bool, *[]float64, *[]interface{}:
+	case nil, string, bool, *[]float64, *[]interface{}, interface{ TnJSKind() uint8 }:
 		return false
 	}
 	return tnIsNumberSlow(v)
@@ -44526,7 +46479,7 @@ func TnIsString(v interface{}) bool {
 	switch v.(type) {
 	case string:
 		return true
-	case nil, float64, bool, *[]float64, *[]interface{}:
+	case nil, float64, bool, *[]float64, *[]interface{}, interface{ TnJSKind() uint8 }:
 		return false
 	}
 	return tnIsStringSlow(v)
@@ -45345,12 +47298,14 @@ func (w *tnJSONWriter) property(key string, v interface{}, depth int) bool {
 			w.buf = append(w.buf, "null"...)
 			return true
 		}
-		if w.replacer == nil && w.allow == nil && t.extra == nil && t.values == nil && t.shape != nil && t.jsKind == 0 {
+		if w.replacer == nil && w.allow == nil && t.dict == nil && t.shape != nil && t.flags&tnFlagJSMask == 0 {
 			w.enter(uintptr(unsafe.Pointer(t)))
 			w.buf = append(w.buf, '{')
 			first := true
-			for i, k := range t.keys {
-				if i < 64 && t.isNum&(1<<uint(i)) != 0 {
+			sh := t.shape
+			for i, k := range sh.keys {
+				sl := sh.slots[i]
+				if sl.isNum {
 					if !first {
 						w.buf = append(w.buf, ',')
 					}
@@ -45362,11 +47317,11 @@ func (w *tnJSONWriter) property(key string, v interface{}, depth int) bool {
 					if w.indent != "" {
 						w.buf = append(w.buf, ' ')
 					}
-					w.buf = tnJSONAppendNum(w.buf, t.nums[i])
+					w.buf = tnJSONAppendNum(w.buf, t.nums[sl.idx])
 					first = false
 					continue
 				}
-				val := t.vals[i]
+				val := t.vals[sl.idx]
 				if val == nil {
 					continue
 				}
@@ -46235,17 +48190,20 @@ func tnFastJSONValueH(s string, i int, depth int, hints *[4]*tnShape) (interface
 		if hShape != nil {
 			hKeys = hShape.keys
 		}
-		matching := len(hKeys) > 0
+		matching := len(hKeys) > 0 && hShape.parent != nil
 		if matching {
-			n := len(hKeys)
-			if n <= len(m.inlineNums) {
-				m.nums = m.inlineNums[:n:len(m.inlineNums)]
-			} else {
-				m.nums = make([]float64, n)
+			nc := int(hShape.numCount)
+			vc := int(hShape.valCount)
+			if nc > 0 {
+				if nc <= len(m.inlineNums) {
+					m.nums = m.inlineNums[:nc:len(m.inlineNums)]
+				} else {
+					m.nums = make([]float64, nc)
+				}
 			}
-			m.vals = make([]interface{}, n)
-		} else {
-			m.vals = make([]interface{}, 0, 6)
+			if vc > 0 {
+				m.vals = make([]interface{}, vc)
+			}
 		}
 		idx := 0
 		for {
@@ -46276,30 +48234,43 @@ func tnFastJSONValueH(s string, i int, depth int, hints *[4]*tnShape) (interface
 				return nil, 0, false
 			}
 			i = tnFastJSONWS(s, i+1)
-			if matching && (idx >= len(hKeys) || hKeys[idx] != k) {
-				// Diverged from predicted shape: walk parent chain in O(1) without locking
+			isNumTok := i < len(s) && (s[i] == '-' || (s[i] >= '0' && s[i] <= '9'))
+			if matching && (idx >= len(hKeys) || hKeys[idx] != k || hShape.slots[idx].isNum != isNumTok) {
+				// Diverged from predicted shape (key or slot kind): walk parent chain in O(1)
 				sh := hShape
 				for rem := len(hKeys) - idx; rem > 0 && sh != nil; rem-- {
 					sh = sh.parent
 				}
-				if sh == nil {
-					sh = tnRootShape
+				if sh == nil || len(sh.keys) == 0 {
+					m.shape = nil
+					m.vals = nil
+					m.nums = nil
+				} else {
+					m.shape = sh
+					m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+					if sh.hasIdx {
+						m.flags |= tnFlagIndexKeys
+					}
+					if sh.valCount == 0 {
+						m.vals = nil
+					} else {
+						m.vals = m.vals[:sh.valCount]
+					}
+					if sh.numCount == 0 {
+						m.nums = nil
+					} else {
+						m.nums = m.nums[:sh.numCount]
+					}
 				}
-				m.shape = sh
-				m.keys = sh.keys
-				m.indexKeys = sh.hasIdx
-				m.vals = m.vals[:idx]
-				m.nums = m.nums[:idx]
 				matching = false
 			}
-			if i < len(s) && (s[i] == '-' || (s[i] >= '0' && s[i] <= '9')) {
+			if isNumTok {
 				f, nextNum, okNum := tnFastJSONNumber(s, i)
 				if !okNum {
 					return nil, 0, false
 				}
 				if matching {
-					m.nums[idx] = f
-					m.isNum |= uint32(1) << uint(idx)
+					m.nums[hShape.slots[idx].idx] = f
 				} else {
 					tnMapSetFloat(m, k, f)
 				}
@@ -46310,10 +48281,10 @@ func tnFastJSONValueH(s string, i int, depth int, hints *[4]*tnShape) (interface
 					return nil, 0, false
 				}
 				if matching {
-					m.vals[idx] = val
+					sl := hShape.slots[idx]
+					m.vals[sl.idx] = val
 					if sv, isS := val.(string); isS && len(sv) < 64 && tnStrIsASCII(sv) {
-						m.nums[idx] = float64(len(sv))
-						m.isASCII |= uint32(1) << uint(idx)
+						m.isASCII |= sl.mask
 					}
 				} else {
 					tnMapSetStr(m, k, val)
@@ -46329,23 +48300,38 @@ func tnFastJSONValueH(s string, i int, depth int, hints *[4]*tnShape) (interface
 				if matching {
 					if idx == len(hKeys) {
 						m.shape = hShape
-						m.keys = hKeys
-						m.indexKeys = hShape.hasIdx
+						m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+						if hShape.hasIdx {
+							m.flags |= tnFlagIndexKeys
+						}
 					} else {
 						sh := hShape
 						for rem := len(hKeys) - idx; rem > 0 && sh != nil; rem-- {
 							sh = sh.parent
 						}
-						if sh == nil {
-							sh = tnRootShape
+						if sh == nil || len(sh.keys) == 0 {
+							m.shape = nil
+							m.vals = nil
+							m.nums = nil
+						} else {
+							m.shape = sh
+							m.flags = (m.flags &^ tnFlagKeyMask) | tnFlagKeyConcrete
+							if sh.hasIdx {
+								m.flags |= tnFlagIndexKeys
+							}
+							if sh.valCount == 0 {
+								m.vals = nil
+							} else {
+								m.vals = m.vals[:sh.valCount]
+							}
+							if sh.numCount == 0 {
+								m.nums = nil
+							} else {
+								m.nums = m.nums[:sh.numCount]
+							}
 						}
-						m.shape = sh
-						m.keys = sh.keys
-						m.indexKeys = sh.hasIdx
-						m.vals = m.vals[:idx]
-						m.nums = m.nums[:idx]
 					}
-				} else if m.shape != nil && len(m.keys) > 0 && len(m.keys) <= 32 {
+				} else if m.shape != nil && m.shape.parent != nil && len(m.shape.keys) > 0 && len(m.shape.keys) <= 32 {
 					hints[hSlot] = m.shape
 				}
 				return m, i + 1, true
@@ -46597,6 +48583,7 @@ type tnShapeSlot struct {
 	shape *tnShape
 	idx   uint16
 	mask  uint32
+	isNum bool
 }
 
 type tnPIC struct {
@@ -46615,44 +48602,51 @@ type tnPIC struct {
 }
 
 type tnTransition struct {
-	from *tnShape
-	to   *tnShape
-	key  string
-	idx  uint16
+	from  *tnShape
+	to    *tnShape
+	key   string
+	idx   uint16
+	isNum bool
 }
 
 func (ic *tnPIC) find(sh *tnShape) *tnShapeSlot {
 	if s := ic.s0.Load(); s != nil {
-		if s.shape == sh {
+		if s.shape == sh || (s.shape == sh.ctorRoot && s.mask != 0) {
 			return s
 		}
-		if s = ic.s1.Load(); s != nil {
-			if s.shape == sh {
+		return ic.findSlow(sh)
+	}
+	return nil
+}
+
+func (ic *tnPIC) findSlow(sh *tnShape) *tnShapeSlot {
+	cr := sh.ctorRoot
+	if s := ic.s1.Load(); s != nil {
+		if s.shape == sh || (s.shape == cr && s.mask != 0) {
+			return s
+		}
+		if s = ic.s2.Load(); s != nil {
+			if s.shape == sh || (s.shape == cr && s.mask != 0) {
 				return s
 			}
-			if s = ic.s2.Load(); s != nil {
-				if s.shape == sh {
+			if s = ic.s3.Load(); s != nil {
+				if s.shape == sh || (s.shape == cr && s.mask != 0) {
 					return s
 				}
-				if s = ic.s3.Load(); s != nil {
-					if s.shape == sh {
+				if s = ic.s4.Load(); s != nil {
+					if s.shape == sh || (s.shape == cr && s.mask != 0) {
 						return s
 					}
-					if s = ic.s4.Load(); s != nil {
-						if s.shape == sh {
+					if s = ic.s5.Load(); s != nil {
+						if s.shape == sh || (s.shape == cr && s.mask != 0) {
 							return s
 						}
-						if s = ic.s5.Load(); s != nil {
-							if s.shape == sh {
+						if s = ic.s6.Load(); s != nil {
+							if s.shape == sh || (s.shape == cr && s.mask != 0) {
 								return s
 							}
-							if s = ic.s6.Load(); s != nil {
-								if s.shape == sh {
-									return s
-								}
-								if s = ic.s7.Load(); s != nil && s.shape == sh {
-									return s
-								}
+							if s = ic.s7.Load(); s != nil && (s.shape == sh || (s.shape == cr && s.mask != 0)) {
+								return s
 							}
 						}
 					}
@@ -46732,14 +48726,20 @@ func (ic *tnPIC) store(slot *tnShapeSlot) bool {
 }
 
 type tnShape struct {
+	ctorRoot    *tnShape
+	ctorLen     uint16
+	numCount    uint8
+	valCount    uint8
+	hasIdx      bool
 	mu          sync.RWMutex
 	parent      *tnShape
 	keys        []string
 	slots       []tnShapeSlot
 	missingSlot tnShapeSlot
 	idxMap      map[string]int
-	next        map[string]*tnShape
-	hasIdx      bool
+	nextVal     map[string]*tnShape
+	nextNum     map[string]*tnShape
+	gen         map[string]*tnShape
 }
 
 var tnRootShape = &tnShape{}
@@ -46759,16 +48759,26 @@ func (sh *tnShape) find(key string) int {
 	return -1
 }
 
-func (sh *tnShape) transition(key string) *tnShape {
+func (sh *tnShape) transition(key string, isNum bool) *tnShape {
 	sh.mu.RLock()
-	child := sh.next[key]
+	var child *tnShape
+	if isNum {
+		child = sh.nextNum[key]
+	} else {
+		child = sh.nextVal[key]
+	}
 	sh.mu.RUnlock()
 	if child != nil {
 		return child
 	}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if child = sh.next[key]; child != nil {
+	if isNum {
+		child = sh.nextNum[key]
+	} else {
+		child = sh.nextVal[key]
+	}
+	if child != nil {
 		return child
 	}
 	n := len(sh.keys)
@@ -46782,21 +48792,95 @@ func (sh *tnShape) transition(key string) *tnShape {
 			idxMap[k] = i
 		}
 	}
+	numCount, valCount := sh.numCount, sh.valCount
+	var newIdx uint16
+	if isNum {
+		newIdx = uint16(numCount)
+		numCount++
+	} else {
+		newIdx = uint16(valCount)
+		valCount++
+	}
+	var parent *tnShape
+	if sh == tnRootShape || sh.parent != nil {
+		parent = sh
+	}
 	child = &tnShape{
-		parent: sh,
-		keys:   keys,
-		slots:  make([]tnShapeSlot, n+1),
-		idxMap: idxMap,
-		hasIdx: sh.hasIdx || tnIndexKeyStr(key),
+		ctorRoot: sh.ctorRoot,
+		ctorLen:  sh.ctorLen,
+		parent:   parent,
+		keys:     keys,
+		slots:    make([]tnShapeSlot, n+1),
+		idxMap:   idxMap,
+		numCount: numCount,
+		valCount: valCount,
+		hasIdx:   sh.hasIdx || tnIndexKeyStr(key),
 	}
 	child.missingSlot = tnShapeSlot{shape: child, idx: 0xffff, mask: 0}
-	for i := 0; i <= n; i++ {
-		child.slots[i] = tnShapeSlot{shape: child, idx: uint16(i), mask: uint32(1) << uint(i)}
+	for i := 0; i < n; i++ {
+		sl := sh.slots[i]
+		sl.shape = child
+		child.slots[i] = sl
 	}
-	if sh.next == nil {
-		sh.next = map[string]*tnShape{}
+	child.slots[n] = tnShapeSlot{shape: child, idx: newIdx, mask: uint32(1) << uint(newIdx), isNum: isNum}
+	if isNum {
+		if sh.nextNum == nil {
+			sh.nextNum = map[string]*tnShape{}
+		}
+		sh.nextNum[key] = child
+	} else {
+		if sh.nextVal == nil {
+			sh.nextVal = map[string]*tnShape{}
+		}
+		sh.nextVal[key] = child
 	}
-	sh.next[key] = child
+	return child
+}
+
+func (sh *tnShape) generalize(key string) *tnShape {
+	sh.mu.RLock()
+	child := sh.gen[key]
+	sh.mu.RUnlock()
+	if child != nil {
+		return child
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if child = sh.gen[key]; child != nil {
+		return child
+	}
+	i := sh.find(key)
+	n := len(sh.keys)
+	valIdx := uint16(sh.valCount)
+	var ctorRoot *tnShape
+	var ctorLen uint16
+	if sh.ctorRoot != nil && i >= int(sh.ctorLen) {
+		ctorRoot = sh.ctorRoot
+		ctorLen = sh.ctorLen
+	}
+	child = &tnShape{
+		ctorRoot: ctorRoot,
+		ctorLen:  ctorLen,
+		keys:     sh.keys,
+		slots:    make([]tnShapeSlot, n),
+		idxMap:   sh.idxMap,
+		numCount: sh.numCount,
+		valCount: sh.valCount + 1,
+		hasIdx:   sh.hasIdx,
+	}
+	child.missingSlot = tnShapeSlot{shape: child, idx: 0xffff, mask: 0}
+	for j := 0; j < n; j++ {
+		sl := sh.slots[j]
+		sl.shape = child
+		child.slots[j] = sl
+	}
+	if i >= 0 {
+		child.slots[i] = tnShapeSlot{shape: child, idx: valIdx, mask: uint32(1) << uint(valIdx), isNum: false}
+	}
+	if sh.gen == nil {
+		sh.gen = map[string]*tnShape{}
+	}
+	sh.gen[key] = child
 	return child
 }
 
@@ -46981,93 +49065,138 @@ func (j *tnJSMapData[K, V]) unslot(i uint32) {
 	b[i] = 0
 }
 
+type tnMapDict[K comparable, V any] struct {
+	keys   []K
+	values map[K]V
+	extra  *tnMapExtra[K]
+}
+
+const (
+	tnFlagJSMap       uint32 = 1 << 0
+	tnFlagJSSet       uint32 = 1 << 1
+	tnFlagJSMask      uint32 = tnFlagJSMap | tnFlagJSSet // 0=plain, 1=Map, 2=Set
+	tnFlagKeyConcrete uint32 = 1 << 2                    // keyMode == 1
+	tnFlagKeyIface    uint32 = 1 << 3                    // keyMode == 2
+	tnFlagKeyMask     uint32 = tnFlagKeyConcrete | tnFlagKeyIface
+	tnFlagLazySet1    uint32 = 1 << 4
+	tnFlagLazySet2    uint32 = 1 << 5
+	tnFlagLazySetMask uint32 = tnFlagLazySet1 | tnFlagLazySet2
+	tnFlagIndexKeys   uint32 = 1 << 6
+	tnFlagView        uint32 = 1 << 7
+	tnFlagHasAccessor uint32 = 1 << 8
+)
+
 type TnMap[K comparable, V any] struct {
-	// Hot IC fields packed into the first 64-byte cache line:
-	// shape(8) + isNum(4) + isASCII(4) + vals(24) + inlineNums[0..2](24) = 64 B
+	// All 5 pointers packed into bytes 0..71 => GC ptrdata is 72 B (down from 152 B).
+	// Shaped plain objects leave dict and js nil; numeric slots live densely in
+	// nums (inline up to 7 floats) and boxed values live densely in vals.
 	shape      *tnShape
-	isNum      uint32
-	isASCII    uint32
 	vals       []V
-	inlineNums [5]float64
 	nums       []float64
-	keys       []K
-	values     map[K]V
-	extra      *tnMapExtra[K]
+	dict       *tnMapDict[K, V]
 	js         *tnJSMapData[K, V]
-	jsKind     uint8 // 1: made by new Map(), 2: by new Set() (instanceof)
-	keyMode    uint8 // hk: 0 not known yet, 1 keys are stored as they are, 2 K is an interface
-	lazySet    uint8 // 1: unique Set keys without values map; 2: queried once, materialize on next Has
-	indexKeys  bool  // some key is an array index ("2"): see orderedKeys
-	// keys not listed yet: values is an any object's map, viewed as a record
-	// (TnRecordOf), and listKeys lists them when something first needs keys
-	view       bool
+	// Noscan tail: metadata + 7 inline float64 slots
+	isASCII    uint32
+	flags      uint32
+	inlineNums [7]float64
+}
+
+func (m *TnMap[K, V]) d() *tnMapDict[K, V] {
+	if m.dict == nil {
+		m.dict = &tnMapDict[K, V]{}
+	}
+	return m.dict
 }
 
 func (m *TnMap[K, V]) ex() *tnMapExtra[K] {
-	if m.extra == nil {
-		m.extra = &tnMapExtra[K]{}
+	d := m.d()
+	if d.extra == nil {
+		d.extra = &tnMapExtra[K]{}
 	}
-	return m.extra
+	return d.extra
 }
 
 func (m *TnMap[K, V]) materializeSet() {
-	m.lazySet = 0
-	if m.values != nil || len(m.keys) == 0 {
+	m.flags &^= tnFlagLazySetMask
+	d := m.dict
+	if d == nil || d.values != nil || len(d.keys) == 0 {
 		return
 	}
 	var zero V
-	m.values = make(map[K]V, len(m.keys))
-	for _, k := range m.keys {
-		m.values[k] = zero
+	d.values = make(map[K]V, len(d.keys))
+	for _, k := range d.keys {
+		d.values[k] = zero
 	}
 }
 
 func (m *TnMap[K, V]) promote() {
-	if m.values != nil {
+	if m.dict != nil && m.dict.values != nil {
 		return
 	}
-	if m.shape != nil {
-		ks := make([]K, len(m.keys))
-		copy(ks, m.keys)
-		m.keys = ks
+	if sh := m.shape; sh != nil {
+		n := len(sh.keys)
+		capHint := n + 4
+		if capHint < 16 {
+			capHint = 16
+		}
+		ks := make([]K, n)
+		if sks, ok := any(ks).([]string); ok {
+			copy(sks, sh.keys)
+		}
+		vals := make(map[K]V, capHint)
+		for i, k := range ks {
+			sl := sh.slots[i]
+			if sl.isNum {
+				vals[m.hk(k)] = any(m.nums[sl.idx]).(V)
+			} else if int(sl.idx) < len(m.vals) {
+				vals[m.hk(k)] = m.vals[sl.idx]
+			}
+		}
+		m.dict = &tnMapDict[K, V]{keys: ks, values: vals}
 		m.shape = nil
+		m.vals = nil
+		m.nums = nil
+		m.isASCII = 0
+		return
 	}
-	capHint := len(m.keys) + 4
+	d := m.d()
+	capHint := len(d.keys) + 4
 	if capHint < 16 {
 		capHint = 16
 	}
-	m.values = make(map[K]V, capHint)
-	for i, k := range m.keys {
-		if m.isNum&(uint32(1)<<uint(i)) != 0 {
-			m.values[m.hk(k)] = any(m.nums[i]).(V)
-		} else if i < len(m.vals) {
-			m.values[m.hk(k)] = m.vals[i]
+	d.values = make(map[K]V, capHint)
+	for i, k := range d.keys {
+		if i < len(m.vals) {
+			d.values[m.hk(k)] = m.vals[i]
 		}
 	}
 	m.vals = nil
 	m.nums = nil
-	m.isNum = 0
 	m.isASCII = 0
 }
 
 // A record view's keys, listed the first time they're needed: sorted (a Go
 // map keeps no order), as converting the object would list them
 func (m *TnMap[K, V]) listKeys() {
-	if !m.view {
+	if m.flags&tnFlagView == 0 {
 		return
 	}
-	m.view = false
-	keys := make([]K, 0, len(m.values))
-	for k := range m.values {
+	m.flags &^= tnFlagView
+	d := m.dict
+	if d == nil {
+		return
+	}
+	keys := make([]K, 0, len(d.values))
+	for k := range d.values {
 		keys = append(keys, k)
 	}
 	if ks, ok := any(keys).([]string); ok {
 		sort.Strings(ks)
 	}
-	m.keys = keys
+	d.keys = keys
 	for _, k := range keys {
 		if _, isIndex := tnIndexKey(any(k)); isIndex {
-			m.indexKeys = true
+			m.flags |= tnFlagIndexKeys
 			break
 		}
 	}
@@ -47092,7 +49221,7 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 		}
 		if j.pos != nil {
 			h := k
-			if m.keyMode != 1 {
+			if m.flags&tnFlagKeyMask != tnFlagKeyConcrete {
 				h = m.hk(k)
 			}
 			if idx, ok := j.pos[h]; ok {
@@ -47102,31 +49231,46 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	if m.values == nil {
-		if m.extra != nil && m.extra.pos != nil {
-			if i, ok := m.extra.pos[m.hk(k)]; ok {
+	if sh := m.shape; sh != nil {
+		if ks, ok := any(k).(string); ok {
+			if i := sh.find(ks); i >= 0 {
+				sl := sh.slots[i]
+				if sl.isNum {
+					return any(tnBoxFloat(m.nums[sl.idx])).(V), true
+				}
+				return m.vals[sl.idx], true
+			}
+		}
+		var zero V
+		return zero, false
+	}
+	d := m.dict
+	if d == nil {
+		var zero V
+		return zero, false
+	}
+	if d.values == nil {
+		if d.extra != nil && d.extra.pos != nil {
+			if i, ok := d.extra.pos[m.hk(k)]; ok {
 				return m.vals[i], true
 			}
 			var zero V
 			return zero, false
 		}
-		if m.keyMode == 2 {
+		if m.flags&tnFlagKeyMask == tnFlagKeyIface {
 			var zero V
 			return zero, false
 		}
-		for i := 0; i < len(m.keys); i++ {
-			if m.keys[i] == k {
-				if m.isNum&(uint32(1)<<uint(i)) != 0 {
-					return any(m.nums[i]).(V), true
-				}
+		for i := 0; i < len(d.keys); i++ {
+			if d.keys[i] == k {
 				return m.vals[i], true
 			}
 		}
 		var zero V
 		return zero, false
 	}
-	if m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[m.hk(k)]; ok {
+	if d.extra != nil && d.extra.accessors != nil {
+		if a, ok := d.extra.accessors[m.hk(k)]; ok {
 			var zero V
 			if a.Get == nil {
 				return zero, true
@@ -47137,7 +49281,7 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 			return zero, true
 		}
 	}
-	v, ok := m.values[m.hk(k)]
+	v, ok := d.values[m.hk(k)]
 	return v, ok
 }
 
@@ -47145,14 +49289,14 @@ func (m *TnMap[K, V]) read(k K) (V, bool) {
 // m[k] = (m[k] ?? 0) + x on a record of numbers: one map probe (an absent
 // key reads as 0 and is added to the key order)
 func TnMapAddFloat[K comparable](m *TnMap[K, float64], k K, x float64) {
-	if m.values != nil && m.js == nil && m.lazySet == 0 && m.keyMode == 1 && !m.view && (m.extra == nil || m.extra.accessors == nil) {
-		n := len(m.values)
-		m.values[k] += x
-		if len(m.values) != n {
+	if d := m.dict; d != nil && d.values != nil && m.js == nil && m.flags&(tnFlagLazySetMask|tnFlagKeyMask|tnFlagView) == tnFlagKeyConcrete && (d.extra == nil || d.extra.accessors == nil) {
+		n := len(d.values)
+		d.values[k] += x
+		if len(d.values) != n {
 			m.pushKey(k)
-			if m.jsKind == 0 && !m.indexKeys {
+			if m.flags&(tnFlagJSMask|tnFlagIndexKeys) == 0 {
 				if _, isIndex := tnIndexKey(any(k)); isIndex {
-					m.indexKeys = true
+					m.flags |= tnFlagIndexKeys
 				}
 			}
 		}
@@ -47164,27 +49308,29 @@ func TnMapAddFloat[K comparable](m *TnMap[K, float64], k K, x float64) {
 
 func (m *TnMap[K, V]) pushKey(k K) {
 	m.listKeys()
-	m.keys = append(m.keys, k)
-	if m.extra != nil && m.extra.pos != nil {
-		m.extra.pos[m.hk(k)] = len(m.keys) - 1
-		m.extra.dead = append(m.extra.dead, false)
+	d := m.d()
+	d.keys = append(d.keys, k)
+	if d.extra != nil && d.extra.pos != nil {
+		d.extra.pos[m.hk(k)] = len(d.keys) - 1
+		d.extra.dead = append(d.extra.dead, false)
 	}
 }
 
 // Drops deleted keys from keys: every reader of keys calls it first
 func (m *TnMap[K, V]) compact() {
 	m.listKeys()
-	if m.extra == nil || m.extra.deadN == 0 {
+	d := m.dict
+	if d == nil || d.extra == nil || d.extra.deadN == 0 {
 		return
 	}
-	ex := m.extra
-	if m.values == nil && ex.pos != nil {
+	ex := d.extra
+	if d.values == nil && ex.pos != nil {
 		// Indexed Map/Set mode: compact keys & vals in-place and update pos without reallocating the map
 		w := 0
-		for i, k := range m.keys {
+		for i, k := range d.keys {
 			if !ex.dead[i] {
 				if w != i {
-					m.keys[w] = k
+					d.keys[w] = k
 					m.vals[w] = m.vals[i]
 					ex.pos[m.hk(k)] = w
 				}
@@ -47192,21 +49338,21 @@ func (m *TnMap[K, V]) compact() {
 				w++
 			}
 		}
-		clear(m.keys[w:])
+		clear(d.keys[w:])
 		clear(m.vals[w:])
-		m.keys = m.keys[:w]
+		d.keys = d.keys[:w]
 		m.vals = m.vals[:w]
 		ex.dead = ex.dead[:w]
 		ex.deadN = 0
 		return
 	}
-	live := make([]K, 0, len(m.keys)-ex.deadN)
-	for i, k := range m.keys {
+	live := make([]K, 0, len(d.keys)-ex.deadN)
+	for i, k := range d.keys {
 		if !ex.dead[i] {
 			live = append(live, k)
 		}
 	}
-	m.keys, ex.pos, ex.dead, ex.deadN = live, nil, nil, 0
+	d.keys, ex.pos, ex.dead, ex.deadN = live, nil, nil, 0
 }
 
 // The live keys in insertion order (no copy: callers must not change it)
@@ -47214,19 +49360,28 @@ func (m *TnMap[K, V]) liveKeys() []K {
 	if m.js != nil {
 		return m.Keys()
 	}
+	if sh := m.shape; sh != nil {
+		if ks, ok := any(sh.keys).([]K); ok {
+			return ks
+		}
+	}
 	m.compact()
-	return m.keys
+	if m.dict == nil {
+		return nil
+	}
+	return m.dict.keys
 }
 
 func (m *TnMap[K, V]) addKey(k K) {
 	m.promote()
-	if _, ok := m.values[m.hk(k)]; !ok {
+	d := m.dict
+	if _, ok := d.values[m.hk(k)]; !ok {
 		m.pushKey(k)
 		if _, isIndex := tnIndexKey(any(k)); isIndex {
-			m.indexKeys = true
+			m.flags |= tnFlagIndexKeys
 		}
 		var zero V
-		m.values[m.hk(k)] = zero
+		d.values[m.hk(k)] = zero
 	}
 }
 
@@ -47237,8 +49392,8 @@ func (m *TnMap[K, V]) setHidden(k K, hidden bool) {
 			ex.hidden = map[K]bool{}
 		}
 		ex.hidden[m.hk(k)] = true
-	} else if m.extra != nil && m.extra.hidden != nil {
-		delete(m.extra.hidden, m.hk(k))
+	} else if m.dict != nil && m.dict.extra != nil && m.dict.extra.hidden != nil {
+		delete(m.dict.extra.hidden, m.hk(k))
 	}
 }
 
@@ -47247,7 +49402,7 @@ func (m *TnMap[K, V]) setHidden(k K, hidden bool) {
 // for a new key; an existing key keeps its enumerability)
 func (m *TnMap[K, V]) TnDefineAccessor(k K, get func() interface{}, set func(interface{}), enumerable bool) {
 	m.promote()
-	_, existed := m.values[m.hk(k)]
+	_, existed := m.dict.values[m.hk(k)]
 	m.addKey(k)
 	ex := m.ex()
 	if ex.accessors == nil {
@@ -47263,8 +49418,8 @@ func (m *TnMap[K, V]) TnDefineAccessor(k K, get func() interface{}, set func(int
 // each of its functions set as the literal defines it
 func (m *TnMap[K, V]) TnAddAccessor(k K, get func() interface{}, set func(interface{})) {
 	m.promote()
-	if m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[m.hk(k)]; ok {
+	if m.dict.extra != nil && m.dict.extra.accessors != nil {
+		if a, ok := m.dict.extra.accessors[m.hk(k)]; ok {
 			if get != nil {
 				a.Get = get
 			}
@@ -47280,24 +49435,24 @@ func (m *TnMap[K, V]) TnAddAccessor(k K, get func() interface{}, set func(interf
 // Object.defineProperty(o, k, { value }): k becomes a data property
 func (m *TnMap[K, V]) TnDefineValue(k K, v V, enumerable bool, explicit bool) {
 	m.promote()
-	_, existed := m.values[m.hk(k)]
-	if m.extra != nil && m.extra.accessors != nil {
-		delete(m.extra.accessors, m.hk(k))
+	_, existed := m.dict.values[m.hk(k)]
+	if m.dict.extra != nil && m.dict.extra.accessors != nil {
+		delete(m.dict.extra.accessors, m.hk(k))
 	}
 	m.addKey(k)
-	m.values[m.hk(k)] = v
+	m.dict.values[m.hk(k)] = v
 	if !existed || explicit {
 		m.setHidden(k, !enumerable)
 	}
 }
 
 func (m *TnMap[K, V]) visibleKeys(keys []K) []K {
-	if m.extra == nil || len(m.extra.hidden) == 0 {
+	if m.dict == nil || m.dict.extra == nil || len(m.dict.extra.hidden) == 0 {
 		return keys
 	}
 	out := make([]K, 0, len(keys))
 	for _, k := range keys {
-		if !m.extra.hidden[m.hk(k)] {
+		if !m.dict.extra.hidden[m.hk(k)] {
 			out = append(out, k)
 		}
 	}
@@ -47310,11 +49465,30 @@ func (m *TnMap[K, V]) orderedKeys() []K {
 	if m.js != nil {
 		return m.Keys()
 	}
-	m.compact()
-	if !m.indexKeys || m.jsKind != 0 {
-		return m.visibleKeys(m.keys)
+	if sh := m.shape; sh != nil {
+		ks, _ := any(sh.keys).([]K)
+		if !sh.hasIdx {
+			return ks
+		}
+		keys := append([]K{}, ks...)
+		sort.SliceStable(keys, func(i, j int) bool {
+			a, aIndex := tnIndexKey(any(keys[i]))
+			b, bIndex := tnIndexKey(any(keys[j]))
+			if aIndex && bIndex {
+				return a < b
+			}
+			return aIndex && !bIndex
+		})
+		return keys
 	}
-	keys := append([]K{}, m.keys...)
+	m.compact()
+	if m.dict == nil {
+		return nil
+	}
+	if m.flags&tnFlagIndexKeys == 0 || m.flags&tnFlagJSMask != 0 {
+		return m.visibleKeys(m.dict.keys)
+	}
+	keys := append([]K{}, m.dict.keys...)
 	sort.SliceStable(keys, func(i, j int) bool {
 		a, aIndex := tnIndexKey(any(keys[i]))
 		b, bIndex := tnIndexKey(any(keys[j]))
@@ -47326,28 +49500,46 @@ func (m *TnMap[K, V]) orderedKeys() []K {
 	return m.visibleKeys(keys)
 }
 
+func (m *TnMap[K, V]) TnCloneJS() *TnMap[K, V] {
+	out := TnJSCollection(TnNewMap[K, V](), uint8(m.flags&tnFlagJSMask))
+	if m == nil || m.js == nil || m.js.size == 0 {
+		return out
+	}
+	j := m.js
+	if j.keyKind != 0 && len(j.buckets) > 0 {
+		out.js.rehash(len(j.buckets))
+	}
+	for i := j.head; i >= 0; i = j.entries[i].next {
+		e := &j.entries[i]
+		out.Set(e.key, e.val)
+	}
+	return out
+}
+
 func TnJSCollection[K comparable, V any](m *TnMap[K, V], kind uint8) *TnMap[K, V] {
-	m.jsKind = kind
-	m.shape = nil
+	if m.js != nil && m.flags&tnFlagJSMask == uint32(kind&3) {
+		return m
+	}
+	m.flags = (m.flags &^ (tnFlagJSMask | tnFlagKeyMask)) | uint32(kind&3)
 	kt := reflect.TypeFor[K]()
 	var keyKind uint8
 	switch kt.Kind() {
 	case reflect.String:
-		m.keyMode = 1
+		m.flags |= tnFlagKeyConcrete
 		keyKind = 1
 	case reflect.Float64:
-		m.keyMode = 1
+		m.flags |= tnFlagKeyConcrete
 		keyKind = 2
 	case reflect.Pointer:
-		m.keyMode = 1
+		m.flags |= tnFlagKeyConcrete
 		keyKind = 3
 	case reflect.Interface:
-		m.keyMode = 2
+		m.flags |= tnFlagKeyIface
 	default:
-		m.keyMode = 1
+		m.flags |= tnFlagKeyConcrete
 	}
 	j := &tnJSMapData[K, V]{head: -1, tail: -1, freeHead: -1, keyKind: keyKind}
-	if len(m.keys) > 0 {
+	if m.shape != nil || (m.dict != nil && len(m.dict.keys) > 0) {
 		old := m.Keys()
 		j.entries = make([]tnJSMapEntry[K, V], 0, len(old))
 		if keyKind == 0 {
@@ -47368,7 +49560,7 @@ func TnJSCollection[K comparable, V any](m *TnMap[K, V], kind uint8) *TnMap[K, V
 			j.tail = idx
 			if keyKind == 0 {
 				h := k
-				if m.keyMode != 1 {
+				if m.flags&tnFlagKeyMask != tnFlagKeyConcrete {
 					h = m.hk(k)
 				}
 				j.pos[h] = idx
@@ -47382,7 +49574,9 @@ func TnJSCollection[K comparable, V any](m *TnMap[K, V], kind uint8) *TnMap[K, V
 			}
 			j.rehash(capB)
 		}
-		m.keys, m.vals, m.nums, m.values, m.extra = nil, nil, nil, nil, nil
+		m.shape, m.vals, m.nums, m.dict, m.isASCII = nil, nil, nil, nil, 0
+	} else {
+		m.shape = nil
 	}
 	m.js = j
 	return m
@@ -47392,7 +49586,7 @@ func (m *TnMap[K, V]) TnJSKind() uint8 {
 	if m == nil {
 		return 0
 	}
-	return m.jsKind
+	return uint8(m.flags & tnFlagJSMask)
 }
 
 
@@ -47417,20 +49611,19 @@ type tnIdentityKey struct {
 }
 
 func (m *TnMap[K, V]) hk(k K) K {
-	if m.keyMode == 1 {
+	if m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 		return k
 	}
 	return m.hkSlow(k)
 }
 
 func (m *TnMap[K, V]) hkSlow(k K) K {
-	if m.keyMode == 0 {
+	if m.flags&tnFlagKeyMask == 0 {
 		// (asked once per map, not per key: reflect is the slow part)
-		m.keyMode = 1
 		if reflect.TypeFor[K]().Kind() == reflect.Interface {
-			m.keyMode = 2
-		}
-		if m.keyMode == 1 {
+			m.flags |= tnFlagKeyIface
+		} else {
+			m.flags |= tnFlagKeyConcrete
 			return k
 		}
 	}
@@ -47489,7 +49682,7 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 				}
 				if at := int32(uint32(val)) - 1; uint32(val>>32) == h {
 					if entries[at].key == k {
-						if m.jsKind != 2 {
+						if m.flags&tnFlagJSMask != tnFlagJSSet {
 							entries[at].val = v
 						}
 						return m
@@ -47528,13 +49721,13 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 			return m
 		}
 		h := k
-		if m.keyMode != 1 {
+		if m.flags&tnFlagKeyMask != tnFlagKeyConcrete {
 			h = m.hk(k)
 		}
 		if j.pos == nil {
 			j.pos = make(map[K]int32, 8)
 		} else if idx, ok := j.pos[h]; ok {
-			if m.jsKind != 2 {
+			if m.flags&tnFlagJSMask != tnFlagJSSet {
 				j.entries[idx].val = v
 			}
 			return m
@@ -47562,46 +49755,46 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 		j.size++
 		return m
 	}
-	if m.lazySet != 0 {
+	if m.flags&tnFlagLazySetMask != 0 {
 		m.materializeSet()
 	}
-	if m.values == nil {
-		if m.extra != nil && m.extra.pos != nil {
-			ex := m.extra
+	if m.dict == nil || m.dict.values == nil {
+		if m.dict != nil && m.dict.extra != nil && m.dict.extra.pos != nil {
+			d := m.dict
+			ex := d.extra
 			h := m.hk(k)
 			if i, ok := ex.pos[h]; ok {
 				m.vals[i] = v
 				return m
 			}
-			idx := len(m.keys)
-			m.keys = append(m.keys, k)
+			idx := len(d.keys)
+			d.keys = append(d.keys, k)
 			m.vals = append(m.vals, v)
 			ex.dead = append(ex.dead, false)
 			ex.pos[h] = idx
 			return m
 		}
-		if mm, ok := any(m).(*TnMap[string, interface{}]); ok && m.jsKind == 0 {
+		if mm, ok := any(m).(*TnMap[string, interface{}]); ok && m.flags&tnFlagJSMask == 0 {
 			tnMapSetStr(mm, any(k).(string), any(v))
 			return m
 		}
-		if m.keyMode == 0 {
+		if m.flags&tnFlagKeyMask == 0 {
 			m.hkSlow(k)
 		}
-		if m.keyMode == 1 {
-			for i := 0; i < len(m.keys); i++ {
-				if m.keys[i] == k {
+		if m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+			d := m.d()
+			for i := 0; i < len(d.keys); i++ {
+				if d.keys[i] == k {
 					m.vals[i] = v
-					m.isNum &^= uint32(1) << uint(i)
-					m.isASCII &^= uint32(1) << uint(i)
 					return m
 				}
 			}
-			if len(m.keys) < 8 {
-				m.keys = append(m.keys, k)
+			if len(d.keys) < 8 {
+				d.keys = append(d.keys, k)
 				m.vals = append(m.vals, v)
-				if m.jsKind == 0 && !m.indexKeys {
+				if m.flags&(tnFlagJSMask|tnFlagIndexKeys) == 0 {
 					if _, isIndex := tnIndexKey(any(k)); isIndex {
-						m.indexKeys = true
+						m.flags |= tnFlagIndexKeys
 					}
 				}
 				return m
@@ -47609,8 +49802,9 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 		}
 		m.promote()
 	}
-	if m.extra != nil && m.extra.accessors != nil {
-		if a, ok := m.extra.accessors[m.hk(k)]; ok {
+	d := m.dict
+	if d.extra != nil && d.extra.accessors != nil {
+		if a, ok := d.extra.accessors[m.hk(k)]; ok {
 			if a.Set != nil {
 				a.Set(any(v))
 			}
@@ -47618,15 +49812,15 @@ func (m *TnMap[K, V]) Set(k K, v V) *TnMap[K, V] {
 		}
 	}
 	h := m.hk(k)
-	if _, ok := m.values[h]; !ok {
+	if _, ok := d.values[h]; !ok {
 		m.pushKey(k)
-		if m.jsKind == 0 && !m.indexKeys {
+		if m.flags&(tnFlagJSMask|tnFlagIndexKeys) == 0 {
 			if _, isIndex := tnIndexKey(any(k)); isIndex {
-				m.indexKeys = true
+				m.flags |= tnFlagIndexKeys
 			}
 		}
 	}
-	m.values[h] = v
+	d.values[h] = v
 	return m
 }
 
@@ -47659,7 +49853,7 @@ func (m *TnMap[K, V]) Get(k K) V {
 // node:sqlite row read as \`row.name\`): TnGet finds it through this method
 func (m *TnMap[K, V]) TnProp(key string) (interface{}, bool) {
 	k, ok := any(key).(K)
-	if !ok || m == nil || m.jsKind != 0 {
+	if !ok || m == nil || m.flags&tnFlagJSMask != 0 {
 		return nil, false
 	}
 	v, present := m.read(k)
@@ -47672,7 +49866,7 @@ func (m *TnMap[K, V]) TnProp(key string) (interface{}, bool) {
 // reflective path converts those)
 func (m *TnMap[K, V]) TnSetProp(key string, value interface{}) bool {
 	k, ok := any(key).(K)
-	if !ok || m == nil || m.jsKind != 0 {
+	if !ok || m == nil || m.flags&tnFlagJSMask != 0 {
 		return false
 	}
 	var v V
@@ -47732,36 +49926,46 @@ func (m *TnMap[K, V]) Has(k K) bool {
 			return false
 		}
 		h := k
-		if m.keyMode != 1 {
+		if m.flags&tnFlagKeyMask != tnFlagKeyConcrete {
 			h = m.hk(k)
 		}
 		_, ok := j.pos[h]
 		return ok
 	}
-	if m.values == nil {
-		if m.extra != nil && m.extra.pos != nil {
-			_, ok := m.extra.pos[m.hk(k)]
+	if sh := m.shape; sh != nil {
+		if ks, ok := any(k).(string); ok {
+			return sh.find(ks) >= 0
+		}
+		return false
+	}
+	d := m.dict
+	if d == nil {
+		return false
+	}
+	if d.values == nil {
+		if d.extra != nil && d.extra.pos != nil {
+			_, ok := d.extra.pos[m.hk(k)]
 			return ok
 		}
-		if m.keyMode == 2 {
+		if m.flags&tnFlagKeyMask == tnFlagKeyIface {
 			return false
 		}
-		if m.lazySet != 0 && len(m.keys) > 16 {
-			if m.lazySet >= 2 {
+		if m.flags&tnFlagLazySetMask != 0 && len(d.keys) > 16 {
+			if m.flags&tnFlagLazySet2 != 0 {
 				m.materializeSet()
-				_, ok := m.values[k]
+				_, ok := d.values[k]
 				return ok
 			}
-			m.lazySet = 2
+			m.flags = (m.flags &^ tnFlagLazySetMask) | tnFlagLazySet2
 		}
-		for i := 0; i < len(m.keys); i++ {
-			if m.keys[i] == k {
+		for i := 0; i < len(d.keys); i++ {
+			if d.keys[i] == k {
 				return true
 			}
 		}
 		return false
 	}
-	_, ok := m.values[m.hk(k)]
+	_, ok := d.values[m.hk(k)]
 	return ok
 }
 
@@ -47802,7 +50006,7 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 				return false
 			}
 			h := k
-			if m.keyMode != 1 {
+			if m.flags&tnFlagKeyMask != tnFlagKeyConcrete {
 				h = m.hk(k)
 			}
 			var ok bool
@@ -47833,12 +50037,23 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 		j.size--
 		return true
 	}
-	if m.lazySet != 0 {
+	if m.flags&tnFlagLazySetMask != 0 {
 		m.materializeSet()
 	}
-	if m.values == nil {
-		if m.extra != nil && m.extra.pos != nil {
-			ex := m.extra
+	if sh := m.shape; sh != nil {
+		ks, ok := any(k).(string)
+		if !ok || sh.find(ks) < 0 {
+			return false
+		}
+		m.promote()
+	}
+	d := m.dict
+	if d == nil {
+		return false
+	}
+	if d.values == nil {
+		if d.extra != nil && d.extra.pos != nil {
+			ex := d.extra
 			h := m.hk(k)
 			i, ok := ex.pos[h]
 			if !ok {
@@ -47848,40 +50063,21 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 			ex.dead[i] = true
 			var zeroK K
 			var zeroV V
-			m.keys[i], m.vals[i] = zeroK, zeroV
+			d.keys[i], m.vals[i] = zeroK, zeroV
 			ex.deadN++
-			if ex.deadN > 32 && ex.deadN*2 > len(m.keys) {
+			if ex.deadN > 32 && ex.deadN*2 > len(d.keys) {
 				m.compact()
 			}
 			return true
 		}
-		if m.keyMode == 2 {
+		if m.flags&tnFlagKeyMask == tnFlagKeyIface {
 			return false
 		}
-		for i := 0; i < len(m.keys); i++ {
-			if m.keys[i] == k {
-				if m.shape != nil {
-					ks := make([]K, len(m.keys))
-					copy(ks, m.keys)
-					m.keys = ks
-					m.shape = nil
-				}
-				m.keys = append(m.keys[:i], m.keys[i+1:]...)
+		for i := 0; i < len(d.keys); i++ {
+			if d.keys[i] == k {
+				d.keys = append(d.keys[:i], d.keys[i+1:]...)
 				if i < len(m.vals) {
 					m.vals = append(m.vals[:i], m.vals[i+1:]...)
-				}
-				if i < len(m.nums) {
-					m.nums = append(m.nums[:i], m.nums[i+1:]...)
-				}
-				if m.isNum != 0 {
-					lo := m.isNum & ((uint32(1) << uint(i)) - 1)
-					hi := (m.isNum >> uint(i+1)) << uint(i)
-					m.isNum = lo | hi
-				}
-				if m.isASCII != 0 {
-					lo := m.isASCII & ((uint32(1) << uint(i)) - 1)
-					hi := (m.isASCII >> uint(i+1)) << uint(i)
-					m.isASCII = lo | hi
 				}
 				return true
 			}
@@ -47889,65 +50085,65 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 		return false
 	}
 	h := m.hk(k)
-	if _, ok := m.values[h]; !ok {
+	if _, ok := d.values[h]; !ok {
 		return false
 	}
 	// For JS Map/Set (jsKind != 0) on first non-tail delete of a non-tiny map,
 	// switch to single-map indexed mode (pos + vals, dropping values) to cut
 	// hash-map operations in half on insert/delete churn.
-	if m.jsKind != 0 && !m.view && (m.extra == nil || m.extra.pos == nil) && len(m.keys) > 16 {
-		n := len(m.keys)
+	if m.flags&tnFlagJSMask != 0 && m.flags&tnFlagView == 0 && (d.extra == nil || d.extra.pos == nil) && len(d.keys) > 16 {
+		n := len(d.keys)
 		ex := m.ex()
 		ex.pos = make(map[K]int, n)
 		m.vals = make([]V, n)
 		ex.dead = make([]bool, n)
 		delIdx := -1
-		for i, key := range m.keys {
+		for i, key := range d.keys {
 			hk := m.hk(key)
 			if hk == h {
 				delIdx = i
 				continue
 			}
 			ex.pos[hk] = i
-			m.vals[i] = m.values[hk]
+			m.vals[i] = d.values[hk]
 		}
-		m.values = nil
+		d.values = nil
 		if delIdx >= 0 {
 			ex.dead[delIdx] = true
 			var zeroK K
-			m.keys[delIdx] = zeroK
+			d.keys[delIdx] = zeroK
 			ex.deadN = 1
 		}
 		return true
 	}
-	delete(m.values, h)
-	if m.extra != nil {
-		if m.extra.accessors != nil {
-			delete(m.extra.accessors, h)
+	delete(d.values, h)
+	if d.extra != nil {
+		if d.extra.accessors != nil {
+			delete(d.extra.accessors, h)
 		}
-		if m.extra.hidden != nil {
-			delete(m.extra.hidden, h)
+		if d.extra.hidden != nil {
+			delete(d.extra.hidden, h)
 		}
 	}
-	if m.view {
+	if m.flags&tnFlagView != 0 {
 		// (a view's keys are listed now, without the deleted one)
 		m.listKeys()
 		return true
 	}
-	n := len(m.keys)
+	n := len(d.keys)
 	// the newest key (a stack), or a small map: removed from keys right away
-	if (m.extra == nil || m.extra.deadN == 0) && n > 0 && m.hk(m.keys[n-1]) == h {
-		m.keys = m.keys[:n-1]
-		if m.extra != nil && m.extra.pos != nil {
-			delete(m.extra.pos, h)
-			m.extra.dead = m.extra.dead[:n-1]
+	if (d.extra == nil || d.extra.deadN == 0) && n > 0 && m.hk(d.keys[n-1]) == h {
+		d.keys = d.keys[:n-1]
+		if d.extra != nil && d.extra.pos != nil {
+			delete(d.extra.pos, h)
+			d.extra.dead = d.extra.dead[:n-1]
 		}
 		return true
 	}
-	if (m.extra == nil || m.extra.pos == nil) && n <= 16 {
-		for i, key := range m.keys {
+	if (d.extra == nil || d.extra.pos == nil) && n <= 16 {
+		for i, key := range d.keys {
 			if m.hk(key) == h {
-				m.keys = append(m.keys[:i], m.keys[i+1:]...)
+				d.keys = append(d.keys[:i], d.keys[i+1:]...)
 				break
 			}
 		}
@@ -47957,7 +50153,7 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 	ex := m.ex()
 	if ex.pos == nil {
 		ex.pos = make(map[K]int, n)
-		for i, key := range m.keys {
+		for i, key := range d.keys {
 			ex.pos[m.hk(key)] = i
 		}
 		ex.dead = make([]bool, n)
@@ -47970,11 +50166,11 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 	// (mostly dead: compact, and index the live keys again)
 	if ex.deadN > 32 && ex.deadN*2 > n {
 		m.compact()
-		ex.pos = make(map[K]int, len(m.keys))
-		for i, key := range m.keys {
+		ex.pos = make(map[K]int, len(d.keys))
+		for i, key := range d.keys {
 			ex.pos[m.hk(key)] = i
 		}
-		ex.dead = make([]bool, len(m.keys))
+		ex.dead = make([]bool, len(d.keys))
 	}
 	return true
 }
@@ -47982,73 +50178,74 @@ func (m *TnMap[K, V]) Delete(k K) bool {
 // Set operations (ES2025), in the receiver's insertion order then the argument's
 
 // A fresh result map for a set operation, pre-sized for both values and keys
-func tnSetResultCap[K comparable, V any](n int, jsKind uint8, keyMode uint8) *TnMap[K, V] {
-	r := TnNewMap[K, V]()
-	r.jsKind = jsKind
-	r.keyMode = keyMode
+func tnSetResultCap[K comparable, V any](n int, flags uint32) *TnMap[K, V] {
+	r := &TnMap[K, V]{flags: flags & (tnFlagJSMask | tnFlagKeyMask)}
 	if n > 0 {
-		r.values = make(map[K]V, n)
-		r.keys = make([]K, 0, n)
+		r.dict = &tnMapDict[K, V]{
+			values: make(map[K]V, n),
+			keys:   make([]K, 0, n),
+		}
 	}
 	return r
 }
 
 func (m *TnMap[K, V]) rawVal(k K) V {
-	if m.jsKind == 2 {
+	if m.flags&tnFlagJSMask == tnFlagJSSet {
 		var zero V
 		return zero
 	}
-	if m.values == nil {
+	if m.dict == nil || m.dict.values == nil {
 		v, _ := m.read(k)
 		return v
 	}
-	return m.values[m.hk(k)]
+	return m.dict.values[m.hk(k)]
 }
 
 func (m *TnMap[K, V]) Union(o *TnMap[K, V]) *TnMap[K, V] {
-	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
-		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+	if m.flags&tnFlagJSMask == tnFlagJSSet && m.flags&tnFlagKeyMask != tnFlagKeyIface && o.flags&tnFlagKeyMask != tnFlagKeyIface {
+		r := &TnMap[K, V]{flags: tnFlagJSSet | (m.flags & tnFlagKeyMask) | tnFlagLazySet1}
 		mLen, oLen := m.Len(), o.Len()
 		if mLen+oLen == 0 {
 			return r
 		}
-		r.keys = make([]K, 0, mLen+oLen)
+		r.dict = &tnMapDict[K, V]{keys: make([]K, 0, mLen+oLen)}
+		rk := &r.dict.keys
 		if mj := m.js; mj != nil {
 			for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
-				r.keys = append(r.keys, mj.entries[idx].key)
+				*rk = append(*rk, mj.entries[idx].key)
 			}
 		} else {
-			r.keys = append(r.keys, m.liveKeys()...)
+			*rk = append(*rk, m.liveKeys()...)
 		}
 		if oj := o.js; oj != nil {
 			if mj := m.js; mj != nil && mj.keyKind != 0 {
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if mj.lookupH(k, oj.hashOf(idx), oj.keyKind) < 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if mj != nil && mj.pos != nil && m.keyMode == 1 {
+			} else if mj != nil && mj.pos != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				mp := mj.pos
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if _, exists := mp[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if m.values != nil && m.keyMode == 1 {
-				mv := m.values
+			} else if m.dict != nil && m.dict.values != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				mv := m.dict.values
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if _, exists := mv[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if !m.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48058,27 +50255,27 @@ func (m *TnMap[K, V]) Union(o *TnMap[K, V]) *TnMap[K, V] {
 		if mj := m.js; mj != nil && mj.keyKind != 0 {
 			for _, k := range ok {
 				if mj.lookupFast(k) < 0 {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
-		} else if mj != nil && mj.pos != nil && m.keyMode == 1 {
+		} else if mj != nil && mj.pos != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 			mp := mj.pos
 			for _, k := range ok {
 				if _, exists := mp[k]; !exists {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
-		} else if m.values != nil && m.keyMode == 1 {
-			mv := m.values
+		} else if m.dict != nil && m.dict.values != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+			mv := m.dict.values
 			for _, k := range ok {
 				if _, exists := mv[k]; !exists {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
 		} else {
 			for _, k := range ok {
 				if !m.Has(k) {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
 		}
@@ -48086,28 +50283,29 @@ func (m *TnMap[K, V]) Union(o *TnMap[K, V]) *TnMap[K, V] {
 	}
 	mk := m.liveKeys()
 	ok := o.liveKeys()
-	r := tnSetResultCap[K, V](len(mk)+len(ok), m.jsKind, m.keyMode)
+	r := tnSetResultCap[K, V](len(mk)+len(ok), m.flags)
 	if len(mk)+len(ok) == 0 {
 		return r
 	}
 	var zero V
-	isSet := m.jsKind == 2
+	isSet := m.flags&tnFlagJSMask == tnFlagJSSet
+	rd := r.dict
 	for _, k := range mk {
-		r.keys = append(r.keys, k)
+		rd.keys = append(rd.keys, k)
 		if isSet {
-			r.values[r.hk(k)] = zero
+			rd.values[r.hk(k)] = zero
 		} else {
-			r.values[r.hk(k)] = m.rawVal(k)
+			rd.values[r.hk(k)] = m.rawVal(k)
 		}
 	}
 	for _, k := range ok {
 		h := r.hk(k)
-		if _, exists := r.values[h]; !exists {
-			r.keys = append(r.keys, k)
+		if _, exists := rd.values[h]; !exists {
+			rd.keys = append(rd.keys, k)
 			if isSet {
-				r.values[h] = zero
+				rd.values[h] = zero
 			} else {
-				r.values[h] = o.rawVal(k)
+				rd.values[h] = o.rawVal(k)
 			}
 		}
 	}
@@ -48115,8 +50313,8 @@ func (m *TnMap[K, V]) Union(o *TnMap[K, V]) *TnMap[K, V] {
 }
 
 func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
-	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
-		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+	if m.flags&tnFlagJSMask == tnFlagJSSet && m.flags&tnFlagKeyMask != tnFlagKeyIface && o.flags&tnFlagKeyMask != tnFlagKeyIface {
+		r := &TnMap[K, V]{flags: tnFlagJSSet | (m.flags & tnFlagKeyMask) | tnFlagLazySet1}
 		capHint := m.Len()
 		if ol := o.Len(); ol < capHint {
 			capHint = ol
@@ -48124,36 +50322,37 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 		if capHint == 0 {
 			return r
 		}
-		r.keys = make([]K, 0, capHint)
+		r.dict = &tnMapDict[K, V]{keys: make([]K, 0, capHint)}
+		rk := &r.dict.keys
 		if mj := m.js; mj != nil {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if oj.lookupH(k, mj.hashOf(idx), mj.keyKind) >= 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if oj != nil && oj.pos != nil && o.keyMode == 1 {
+			} else if oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				op := oj.pos
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if _, exists := op[k]; exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if o.values != nil && o.keyMode == 1 {
-				ov := o.values
+			} else if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				ov := o.dict.values
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if _, exists := ov[k]; exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if o.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48163,27 +50362,27 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 		if oj := o.js; oj != nil && oj.keyKind != 0 {
 			for _, k := range mk {
 				if oj.lookupFast(k) >= 0 {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
-		} else if oj != nil && oj.pos != nil && o.keyMode == 1 {
+		} else if oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 			op := oj.pos
 			for _, k := range mk {
 				if _, exists := op[k]; exists {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
-		} else if o.values != nil && o.keyMode == 1 {
-			ov := o.values
+		} else if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+			ov := o.dict.values
 			for _, k := range mk {
 				if _, exists := ov[k]; exists {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
 		} else {
 			for _, k := range mk {
 				if o.Has(k) {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
 		}
@@ -48194,19 +50393,20 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 	if ol := o.Len(); ol < capHint {
 		capHint = ol
 	}
-	r := tnSetResultCap[K, V](capHint, m.jsKind, m.keyMode)
+	r := tnSetResultCap[K, V](capHint, m.flags)
 	if capHint == 0 {
 		return r
 	}
 	var zero V
-	isSet := m.jsKind == 2
+	isSet := m.flags&tnFlagJSMask == tnFlagJSSet
+	rd := r.dict
 	for _, k := range mk {
 		if o.Has(k) {
-			r.keys = append(r.keys, k)
+			rd.keys = append(rd.keys, k)
 			if isSet {
-				r.values[r.hk(k)] = zero
+				rd.values[r.hk(k)] = zero
 			} else {
-				r.values[r.hk(k)] = m.rawVal(k)
+				rd.values[r.hk(k)] = m.rawVal(k)
 			}
 		}
 	}
@@ -48214,42 +50414,43 @@ func (m *TnMap[K, V]) Intersection(o *TnMap[K, V]) *TnMap[K, V] {
 }
 
 func (m *TnMap[K, V]) Difference(o *TnMap[K, V]) *TnMap[K, V] {
-	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
-		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+	if m.flags&tnFlagJSMask == tnFlagJSSet && m.flags&tnFlagKeyMask != tnFlagKeyIface && o.flags&tnFlagKeyMask != tnFlagKeyIface {
+		r := &TnMap[K, V]{flags: tnFlagJSSet | (m.flags & tnFlagKeyMask) | tnFlagLazySet1}
 		mLen := m.Len()
 		if mLen == 0 {
 			return r
 		}
-		r.keys = make([]K, 0, mLen)
+		r.dict = &tnMapDict[K, V]{keys: make([]K, 0, mLen)}
+		rk := &r.dict.keys
 		if mj := m.js; mj != nil {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if oj.lookupH(k, mj.hashOf(idx), mj.keyKind) < 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if oj != nil && oj.pos != nil && o.keyMode == 1 {
+			} else if oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				op := oj.pos
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if _, exists := op[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if o.values != nil && o.keyMode == 1 {
-				ov := o.values
+			} else if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				ov := o.dict.values
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if _, exists := ov[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if !o.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48259,46 +50460,47 @@ func (m *TnMap[K, V]) Difference(o *TnMap[K, V]) *TnMap[K, V] {
 		if oj := o.js; oj != nil && oj.keyKind != 0 {
 			for _, k := range mk {
 				if oj.lookupFast(k) < 0 {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
-		} else if oj != nil && oj.pos != nil && o.keyMode == 1 {
+		} else if oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 			op := oj.pos
 			for _, k := range mk {
 				if _, exists := op[k]; !exists {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
-		} else if o.values != nil && o.keyMode == 1 {
-			ov := o.values
+		} else if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+			ov := o.dict.values
 			for _, k := range mk {
 				if _, exists := ov[k]; !exists {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
 		} else {
 			for _, k := range mk {
 				if !o.Has(k) {
-					r.keys = append(r.keys, k)
+					*rk = append(*rk, k)
 				}
 			}
 		}
 		return r
 	}
 	mk := m.liveKeys()
-	r := tnSetResultCap[K, V](len(mk), m.jsKind, m.keyMode)
+	r := tnSetResultCap[K, V](len(mk), m.flags)
 	if len(mk) == 0 {
 		return r
 	}
 	var zero V
-	isSet := m.jsKind == 2
+	isSet := m.flags&tnFlagJSMask == tnFlagJSSet
+	rd := r.dict
 	for _, k := range mk {
 		if !o.Has(k) {
-			r.keys = append(r.keys, k)
+			rd.keys = append(rd.keys, k)
 			if isSet {
-				r.values[r.hk(k)] = zero
+				rd.values[r.hk(k)] = zero
 			} else {
-				r.values[r.hk(k)] = m.rawVal(k)
+				rd.values[r.hk(k)] = m.rawVal(k)
 			}
 		}
 	}
@@ -48306,42 +50508,43 @@ func (m *TnMap[K, V]) Difference(o *TnMap[K, V]) *TnMap[K, V] {
 }
 
 func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
-	if m.jsKind == 2 && m.keyMode != 2 && o.keyMode != 2 {
-		r := &TnMap[K, V]{jsKind: 2, keyMode: m.keyMode, lazySet: 1}
+	if m.flags&tnFlagJSMask == tnFlagJSSet && m.flags&tnFlagKeyMask != tnFlagKeyIface && o.flags&tnFlagKeyMask != tnFlagKeyIface {
+		r := &TnMap[K, V]{flags: tnFlagJSSet | (m.flags & tnFlagKeyMask) | tnFlagLazySet1}
 		mLen, oLen := m.Len(), o.Len()
 		if mLen+oLen == 0 {
 			return r
 		}
-		r.keys = make([]K, 0, mLen+oLen)
+		r.dict = &tnMapDict[K, V]{keys: make([]K, 0, mLen+oLen)}
+		rk := &r.dict.keys
 		if mj := m.js; mj != nil {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if oj.lookupH(k, mj.hashOf(idx), mj.keyKind) < 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if oj != nil && oj.pos != nil && o.keyMode == 1 {
+			} else if oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				op := oj.pos
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if _, exists := op[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if o.values != nil && o.keyMode == 1 {
-				ov := o.values
+			} else if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				ov := o.dict.values
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if _, exists := ov[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 					k := mj.entries[idx].key
 					if !o.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48350,27 +50553,27 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 			if oj := o.js; oj != nil && oj.keyKind != 0 {
 				for _, k := range mk {
 					if oj.lookupFast(k) < 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if oj != nil && oj.pos != nil && o.keyMode == 1 {
+			} else if oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				op := oj.pos
 				for _, k := range mk {
 					if _, exists := op[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if o.values != nil && o.keyMode == 1 {
-				ov := o.values
+			} else if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				ov := o.dict.values
 				for _, k := range mk {
 					if _, exists := ov[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for _, k := range mk {
 					if !o.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48380,30 +50583,30 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if mj.lookupH(k, oj.hashOf(idx), oj.keyKind) < 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if mj != nil && mj.pos != nil && m.keyMode == 1 {
+			} else if mj != nil && mj.pos != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				mp := mj.pos
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if _, exists := mp[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if m.values != nil && m.keyMode == 1 {
-				mv := m.values
+			} else if m.dict != nil && m.dict.values != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				mv := m.dict.values
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if _, exists := mv[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for idx := oj.head; idx >= 0; idx = oj.entries[idx].next {
 					k := oj.entries[idx].key
 					if !m.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48412,27 +50615,27 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 			if mj := m.js; mj != nil && mj.keyKind != 0 {
 				for _, k := range ok {
 					if mj.lookupFast(k) < 0 {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if mj != nil && mj.pos != nil && m.keyMode == 1 {
+			} else if mj != nil && mj.pos != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 				mp := mj.pos
 				for _, k := range ok {
 					if _, exists := mp[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
-			} else if m.values != nil && m.keyMode == 1 {
-				mv := m.values
+			} else if m.dict != nil && m.dict.values != nil && m.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+				mv := m.dict.values
 				for _, k := range ok {
 					if _, exists := mv[k]; !exists {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			} else {
 				for _, k := range ok {
 					if !m.Has(k) {
-						r.keys = append(r.keys, k)
+						*rk = append(*rk, k)
 					}
 				}
 			}
@@ -48441,29 +50644,30 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 	}
 	mk := m.liveKeys()
 	ok := o.liveKeys()
-	r := tnSetResultCap[K, V](len(mk)+len(ok), m.jsKind, m.keyMode)
+	r := tnSetResultCap[K, V](len(mk)+len(ok), m.flags)
 	if len(mk)+len(ok) == 0 {
 		return r
 	}
 	var zero V
-	isSet := m.jsKind == 2
+	isSet := m.flags&tnFlagJSMask == tnFlagJSSet
+	rd := r.dict
 	for _, k := range mk {
 		if !o.Has(k) {
-			r.keys = append(r.keys, k)
+			rd.keys = append(rd.keys, k)
 			if isSet {
-				r.values[r.hk(k)] = zero
+				rd.values[r.hk(k)] = zero
 			} else {
-				r.values[r.hk(k)] = m.rawVal(k)
+				rd.values[r.hk(k)] = m.rawVal(k)
 			}
 		}
 	}
 	for _, k := range ok {
 		if !m.Has(k) {
-			r.keys = append(r.keys, k)
+			rd.keys = append(rd.keys, k)
 			if isSet {
-				r.values[r.hk(k)] = zero
+				rd.values[r.hk(k)] = zero
 			} else {
-				r.values[r.hk(k)] = o.rawVal(k)
+				rd.values[r.hk(k)] = o.rawVal(k)
 			}
 		}
 	}
@@ -48471,7 +50675,7 @@ func (m *TnMap[K, V]) SymmetricDifference(o *TnMap[K, V]) *TnMap[K, V] {
 }
 
 func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
-	if m.jsKind == 2 && o.jsKind == 2 && m.Len() > o.Len() {
+	if m.flags&tnFlagJSMask == tnFlagJSSet && o.flags&tnFlagJSMask == tnFlagJSSet && m.Len() > o.Len() {
 		return false
 	}
 	if mj := m.js; mj != nil {
@@ -48483,7 +50687,7 @@ func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
 			}
 			return true
 		}
-		if oj := o.js; oj != nil && oj.pos != nil && o.keyMode == 1 {
+		if oj := o.js; oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 			op := oj.pos
 			for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 				if _, exists := op[mj.entries[idx].key]; !exists {
@@ -48492,8 +50696,8 @@ func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
 			}
 			return true
 		}
-		if o.values != nil && o.keyMode == 1 {
-			ov := o.values
+		if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+			ov := o.dict.values
 			for idx := mj.head; idx >= 0; idx = mj.entries[idx].next {
 				if _, exists := ov[mj.entries[idx].key]; !exists {
 					return false
@@ -48516,7 +50720,7 @@ func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
 		}
 		return true
 	}
-	if oj := o.js; oj != nil && oj.pos != nil && o.keyMode == 1 {
+	if oj := o.js; oj != nil && oj.pos != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
 		op := oj.pos
 		for _, k := range m.liveKeys() {
 			if _, exists := op[k]; !exists {
@@ -48525,8 +50729,8 @@ func (m *TnMap[K, V]) IsSubsetOf(o *TnMap[K, V]) bool {
 		}
 		return true
 	}
-	if o.values != nil && o.keyMode == 1 {
-		ov := o.values
+	if o.dict != nil && o.dict.values != nil && o.flags&tnFlagKeyMask == tnFlagKeyConcrete {
+		ov := o.dict.values
 		for _, k := range m.liveKeys() {
 			if _, exists := ov[k]; !exists {
 				return false
@@ -48556,8 +50760,8 @@ func (m *TnMap[K, V]) Clear() {
 		j.size = 0
 		return
 	}
-	m.keys, m.vals, m.nums, m.shape, m.isNum, m.isASCII, m.extra, m.view, m.lazySet = nil, nil, nil, nil, 0, 0, nil, false, 0
-	m.values = nil
+	m.shape, m.vals, m.nums, m.dict, m.isASCII = nil, nil, nil, nil, 0
+	m.flags &^= tnFlagView | tnFlagLazySetMask | tnFlagIndexKeys
 }
 
 func (m *TnMap[K, V]) Len() int {
@@ -48567,11 +50771,18 @@ func (m *TnMap[K, V]) Len() int {
 	if j := m.js; j != nil {
 		return j.size
 	}
-	m.listKeys()
-	if m.extra != nil {
-		return len(m.keys) - m.extra.deadN - len(m.extra.hidden)
+	if sh := m.shape; sh != nil {
+		return len(sh.keys)
 	}
-	return len(m.keys)
+	m.listKeys()
+	d := m.dict
+	if d == nil {
+		return 0
+	}
+	if d.extra != nil {
+		return len(d.keys) - d.extra.deadN - len(d.extra.hidden)
+	}
+	return len(d.keys)
 }
 
 func (m *TnMap[K, V]) Keys() []K {
@@ -48599,8 +50810,9 @@ func (m *TnMap[K, V]) Values() []V {
 		}
 		return out
 	}
-	values := make([]V, 0, len(m.keys))
-	for _, k := range m.orderedKeys() {
+	ks := m.orderedKeys()
+	values := make([]V, 0, len(ks))
+	for _, k := range ks {
 		v, _ := m.read(k)
 		values = append(values, v)
 	}
@@ -48669,8 +50881,8 @@ func (m *TnMap[K, V]) UnmarshalJSON(data []byte) error {
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return fmt.Errorf("json: cannot unmarshal %v into an object", tok)
 	}
-	m.keys, m.vals, m.nums, m.shape, m.isNum, m.isASCII, m.extra, m.view, m.lazySet = nil, nil, nil, nil, 0, 0, nil, false, 0
-	m.values = nil
+	m.shape, m.vals, m.nums, m.dict, m.isASCII = nil, nil, nil, nil, 0
+	m.flags &^= tnFlagView | tnFlagLazySetMask | tnFlagIndexKeys
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -50854,20 +53066,9 @@ func tnGoMap[K comparable, V any](m *TnMap[K, V]) map[K]V {
 	if m == nil {
 		return nil
 	}
-	if m.values == nil {
-		out := make(map[K]V, len(m.keys))
-		for i, k := range m.keys {
-			if m.isNum&(uint32(1)<<uint(i)) != 0 {
-				out[k] = any(m.nums[i]).(V)
-			} else {
-				out[k] = m.vals[i]
-			}
-		}
-		return out
-	}
-	out := make(map[K]V, len(m.values))
-	for _, k := range m.liveKeys() {
-		out[k] = m.values[m.hk(k)]
+	out := make(map[K]V, m.Len())
+	for k, v := range m.All() {
+		out[k] = v
 	}
 	return out
 }
@@ -53449,7 +55650,7 @@ func TnRecordOf(v interface{}) *TnMap[string, interface{}] {
 		return m
 	}
 	if m, ok := v.(map[string]interface{}); ok && m != nil {
-		return &TnMap[string, interface{}]{values: m, keyMode: 1, view: true}
+		return &TnMap[string, interface{}]{dict: &tnMapDict[string, interface{}]{values: m}, flags: tnFlagKeyConcrete | tnFlagView}
 	}
 	if v != nil {
 		rv := reflect.ValueOf(v)
@@ -54759,10 +56960,14 @@ function visitForOfSequence(node: AstNode, iterExpr: string, iterType: string | 
     const loadExprs = scope.icList.map((e) => `(${e.icExpr}).s0.Load()`).join(', ');
     const loopEntries = scope.icList.filter((e) => e.onLoopVar);
     const condParts = scope.icList.map((e) => `${e.slotVar} != nil`);
+    for (const e of scope.icList) {
+      if (e.needsNum) condParts.push(`${e.slotVar}.isNum`);
+      if (e.needsAny) condParts.push(`${e.slotVar}.mask != 0 && !${e.slotVar}.isNum`);
+      if (e.needsLen) condParts.push(`${e.slotVar}.mask != 0 && !${e.slotVar}.isNum`);
+    }
     if (canShapeGuard && loopEntries.length > 0) {
       const sh0 = loopEntries[0].slotVar;
       for (let k = 1; k < loopEntries.length; k++) condParts.push(`${loopEntries[k].slotVar}.shape == ${sh0}.shape`);
-      for (const e of loopEntries) if (e.needsNum || e.needsAny) condParts.push(`${e.slotVar}.mask != 0`);
     }
     const cond = condParts.join(' && ');
     const fields = scope.icList.map((e) => `${e.shVar}, ${e.idxVar}, ${e.maskVar} := ${e.slotVar}.shape, ${e.slotVar}.idx, ${e.slotVar}.mask; _, _, _ = ${e.shVar}, ${e.idxVar}, ${e.maskVar}`).join(';\n\t\t\t');
@@ -54779,55 +56984,46 @@ function visitForOfSequence(node: AstNode, iterExpr: string, iterType: string | 
     if (canShapeGuard && scope.usedMapVars.has(loopVar) && loopEntries.length > 0) {
       const numEntries = loopEntries.filter((e) => e.needsNum);
       const lenEntries = loopEntries.filter((e) => e.needsLen);
-      const numOrLenEntries = loopEntries.filter((e) => e.needsNum || e.needsLen);
-      const anyEntries = loopEntries.filter((e) => e.needsAny);
+      const valOrLenEntries = loopEntries.filter((e) => e.needsAny || e.needsLen);
       const guardChecks = [`${mapVar} != nil`, `${mapVar}.shape == ${loopEntries[0].shVar}`];
       const extraPre: string[] = [];
-      let nmExpr = 'uint32(0)';
-      let amExpr = 'uint32(0)';
-      let lmExpr = 'uint32(0)';
-      if (numEntries.length > 0) nmExpr = numEntries.map((e) => e.maskVar).join(' | ');
-      if (anyEntries.length > 0) amExpr = anyEntries.map((e) => e.maskVar).join(' | ');
-      if (lenEntries.length > 0) lmExpr = lenEntries.map((e) => e.maskVar).join(' | ');
-      if (numEntries.length > 0 || anyEntries.length > 0 || lenEntries.length > 0) {
-        const pmVar = getTempName('icpm');
-        const peVar = getTempName('icpe');
-        extraPre.push(`${pmVar} := uint64(${nmExpr}|${amExpr}) | (uint64(${lmExpr}) << 32)`);
-        extraPre.push(`${peVar} := uint64(${nmExpr}) | (uint64(${lmExpr}) << 32)`);
-        guardChecks.push(`(*(*uint64)(unsafe.Pointer(&${mapVar}.isNum))&${pmVar}) == ${peVar}`);
+      if (lenEntries.length > 0) {
+        const lmVar = getTempName('iclm');
+        extraPre.push(`${lmVar} := ${lenEntries.map((e) => e.maskVar).join(' | ')}`);
+        guardChecks.push(`(${mapVar}.isASCII&${lmVar}) == ${lmVar}`);
         useHelper('dynamic');
       }
       let mxVar = '';
-      if (numOrLenEntries.length > 0) {
+      if (numEntries.length > 0) {
         mxVar = getTempName('icmx');
-        extraPre.push(`${mxVar} := int(${numOrLenEntries[0].idxVar}); ${numOrLenEntries.slice(1).map((e) => `if int(${e.idxVar}) > ${mxVar} { ${mxVar} = int(${e.idxVar}) }`).join('; ')}`);
+        extraPre.push(`${mxVar} := int(${numEntries[0].idxVar}); ${numEntries.slice(1).map((e) => `if int(${e.idxVar}) > ${mxVar} { ${mxVar} = int(${e.idxVar}) }`).join('; ')}; _ = ${mxVar}`);
       }
       let vxVar = '';
-      if (anyEntries.length > 0) {
+      if (valOrLenEntries.length > 0) {
         vxVar = getTempName('icvx');
-        extraPre.push(`${vxVar} := int(${anyEntries[0].idxVar}); ${anyEntries.slice(1).map((e) => `if int(${e.idxVar}) > ${vxVar} { ${vxVar} = int(${e.idxVar}) }`).join('; ')}`);
+        extraPre.push(`${vxVar} := int(${valOrLenEntries[0].idxVar}); ${valOrLenEntries.slice(1).map((e) => `if int(${e.idxVar}) > ${vxVar} { ${vxVar} = int(${e.idxVar}) }`).join('; ')}; _ = ${vxVar}`);
         guardChecks.push(`len(${mapVar}.vals) > ${vxVar}`);
       }
       const guardChecksHeap = mxVar ? [...guardChecks, `len(${mapVar}.nums) > ${mxVar}`] : guardChecks;
       const localSlicesHeap: string[] = [];
-      if (numOrLenEntries.length > 0) localSlicesHeap.push(`${mapVar}_nums := ${mapVar}.nums; _ = ${mapVar}_nums`);
-      if (anyEntries.length > 0) localSlicesHeap.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
+      if (numEntries.length > 0) localSlicesHeap.push(`${mapVar}_nums := ${mapVar}.nums; _ = ${mapVar}_nums`);
+      if (valOrLenEntries.length > 0) localSlicesHeap.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
       const fastInnerHeap = localSlicesHeap.length > 0 ? `{\n\t\t\t${localSlicesHeap.join(';\n\t\t\t')}\n\t\t\t${body.trimStart().slice(1).trimEnd()}` : body.trimEnd();
       const slowLoopBody = `{\n\t\t${prefix}${slowBody.trimStart().slice(1)}`;
       if (canBreakFallback && breakIdxVar && breakResumeVar) {
         const sliceVar = getTempName('icsl');
         const bodyLinesHeap = localSlicesHeap.length > 0 ? `${localSlicesHeap.join(';\n\t\t\t')}\n\t\t\t${body.trimStart().slice(1).trimEnd().slice(0, -1)}` : body.trimStart().slice(1).trimEnd().slice(0, -1);
         const fastLoopHeap = `{\n\t\t\t${sliceVar} := ${iterExpr}\n\t\t\t${breakResumeVar} := len(${sliceVar})\n\t\t\tfor ${breakIdxVar}, ${loopVar} := range ${sliceVar} {\n\t\t\t\t${prefix}${mapVar}, _ := ${loopVar}.(*TnMap[string, interface{}])\n\t\t\t\tif !(${guardChecksHeap.join(' && ')}) { ${breakResumeVar} = ${breakIdxVar}; break }\n\t\t\t\t${bodyLinesHeap}\n\t\t\t}\n\t\t\tif ${breakResumeVar} < len(${sliceVar}) {\n\t\t\t\tfor _, ${loopVar} := range ${sliceVar}[${breakResumeVar}:]${slowLoopBody}\n\t\t\t}\n\t\t}`;
-        if (numOrLenEntries.length > 0) {
+        if (numEntries.length > 0) {
           const localSlicesInline: string[] = [`${mapVar}_nums := &${mapVar}.inlineNums; _ = ${mapVar}_nums`];
-          if (anyEntries.length > 0) localSlicesInline.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
+          if (valOrLenEntries.length > 0) localSlicesInline.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
           const bodyLinesInline = `${localSlicesInline.join(';\n\t\t\t')}\n\t\t\t${body.trimStart().slice(1).trimEnd().slice(0, -1)}`;
           const bodyLinesInline1 = bodyLinesInline.split(`${breakResumeVar} = ${breakIdxVar}`).join(`${breakResumeVar} = ${breakIdxVar} + 1`);
           const guard0 = guardChecks.join(' && ');
           const guard1 = guard0.split(mapVar).join(`${mapVar}1`);
           const nVar = getTempName('icn');
           const fastLoopInline = `{\n\t\t\t${sliceVar} := ${iterExpr}\n\t\t\t${nVar} := len(${sliceVar})\n\t\t\t${breakResumeVar} := ${nVar}\n\t\t\t${breakIdxVar} := 0\n\t\t\tfor ; ${breakIdxVar}+1 < ${nVar}; ${breakIdxVar} += 2 {\n\t\t\t\t${mapVar}0, _ := ${sliceVar}[${breakIdxVar}].(*TnMap[string, interface{}])\n\t\t\t\t${mapVar}1, _ := ${sliceVar}[${breakIdxVar}+1].(*TnMap[string, interface{}])\n\t\t\t\tif !(${guard0.split(mapVar).join(`${mapVar}0`)} && ${guard1}) { ${breakResumeVar} = ${breakIdxVar}; break }\n\t\t\t\t{\n\t\t\t\t\t${loopVar} := ${sliceVar}[${breakIdxVar}]\n\t\t\t\t\t${prefix}${mapVar} := ${mapVar}0\n\t\t\t\t\t${bodyLinesInline}\n\t\t\t\t}\n\t\t\t\t{\n\t\t\t\t\t${loopVar} := ${sliceVar}[${breakIdxVar}+1]\n\t\t\t\t\t${prefix}${mapVar} := ${mapVar}1\n\t\t\t\t\t${bodyLinesInline1}\n\t\t\t\t}\n\t\t\t}\n\t\t\tif ${breakResumeVar} == ${nVar} && ${breakIdxVar} < ${nVar} { ${breakResumeVar} = ${breakIdxVar} }\n\t\t\tif ${breakResumeVar} < ${nVar} {\n\t\t\t\tfor _, ${loopVar} := range ${sliceVar}[${breakResumeVar}:]${slowLoopBody}\n\t\t\t}\n\t\t}`;
-          const inlineCondParts = [`len(${loopEntries[0].shVar}.keys) <= 5`, ...(scope.nestedInlineShapes ?? []).map((sh) => `len(${sh}.keys) <= 5`)];
+          const inlineCondParts = [`int(${loopEntries[0].shVar}.numCount) <= 7`, ...(scope.nestedInlineShapes ?? []).map((sh) => `int(${sh}.numCount) <= 7`)];
           const heapFallback = (scope.nestedInlineShapes?.length ?? 0) > 0
             ? `{\n\t\t\tfor _, ${loopVar} := range ${iterExpr}${slowLoopBody}\n\t\t}`
             : fastLoopHeap;
@@ -54836,12 +57032,12 @@ function visitForOfSequence(node: AstNode, iterExpr: string, iterType: string | 
         return `if ${loadVars} := ${loadExprs}; ${cond} {\n\t\t\t${fields}${extraPre.length ? ';\n\t\t\t' + extraPre.join(';\n\t\t\t') : ''}\n\t\t\t${fastLoopHeap}\n\t\t} else {\n\t\t\tfor _, ${loopVar} := range ${iterExpr}${slowLoopBody}\n\t\t}\n`;
       }
       const guardedBodyHeap = `{\n\t\t${prefix}${mapVar}, _ := ${loopVar}.(*TnMap[string, interface{}])\n\t\tif ${guardChecksHeap.join(' && ')} ${fastInnerHeap} else ${slowBody.trimEnd()}\n\t}`;
-      if (numOrLenEntries.length > 0) {
+      if (numEntries.length > 0) {
         const localSlicesInline: string[] = [`${mapVar}_nums := &${mapVar}.inlineNums; _ = ${mapVar}_nums`];
-        if (anyEntries.length > 0) localSlicesInline.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
+        if (valOrLenEntries.length > 0) localSlicesInline.push(`${mapVar}_vals := ${mapVar}.vals; _ = ${mapVar}_vals`);
         const fastInnerInline = `{\n\t\t\t${localSlicesInline.join(';\n\t\t\t')}\n\t\t\t${body.trimStart().slice(1).trimEnd()}`;
         const guardedBodyInline = `{\n\t\t${prefix}${mapVar}, _ := ${loopVar}.(*TnMap[string, interface{}])\n\t\tif ${guardChecks.join(' && ')} ${fastInnerInline} else ${slowBody.trimEnd()}\n\t}`;
-        return `if ${loadVars} := ${loadExprs}; ${cond} {\n\t\t\t${fields}${extraPre.length ? ';\n\t\t\t' + extraPre.join(';\n\t\t\t') : ''}\n\t\t\tif len(${loopEntries[0].shVar}.keys) <= 5 {\n\t\t\t\tfor _, ${loopVar} := range ${iterExpr}${guardedBodyInline}\n\t\t\t} else {\n\t\t\t\tfor _, ${loopVar} := range ${iterExpr}${guardedBodyHeap}\n\t\t\t}\n\t\t} else {\n\t\t\tfor _, ${loopVar} := range ${iterExpr}${slowLoopBody}\n\t\t}\n`;
+        return `if ${loadVars} := ${loadExprs}; ${cond} {\n\t\t\t${fields}${extraPre.length ? ';\n\t\t\t' + extraPre.join(';\n\t\t\t') : ''}\n\t\t\tif int(${loopEntries[0].shVar}.numCount) <= 7 {\n\t\t\t\tfor _, ${loopVar} := range ${iterExpr}${guardedBodyInline}\n\t\t\t} else {\n\t\t\t\tfor _, ${loopVar} := range ${iterExpr}${guardedBodyHeap}\n\t\t\t}\n\t\t} else {\n\t\t\tfor _, ${loopVar} := range ${iterExpr}${slowLoopBody}\n\t\t}\n`;
       }
       return `if ${loadVars} := ${loadExprs}; ${cond} {\n\t\t\t${fields}${extraPre.length ? ';\n\t\t\t' + extraPre.join(';\n\t\t\t') : ''}\n\t\t\tfor _, ${loopVar} := range ${iterExpr}${guardedBodyHeap}\n\t\t} else {\n\t\t\tfor _, ${loopVar} := range ${iterExpr}${slowLoopBody}\n\t\t}\n`;
     }

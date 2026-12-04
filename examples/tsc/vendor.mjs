@@ -30,7 +30,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..', '..');
 const ts = createRequire(path.join(repoRoot, 'package.json'))('typescript');
 const upstream = path.join(here, '.cache', 'upstream', 'typescript');
-const vendor = path.join(here, 'vendor', 'typescript');
+const vendor = path.join(repoRoot, 'vendor', 'typescript');
 
 const TS_COMMIT = '050880ce59e30b356b686bd3144efe24f875ebc8';
 

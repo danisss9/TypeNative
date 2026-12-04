@@ -7,9 +7,12 @@ import path from 'node:path';
 
 module.enableCompileCache?.();
 
+const ts = (await import('typescript')).default;
 const { run, parseCliArgs } = await import('../bin/index.js');
-const { parseAstJson } = await import('../bin/parse-node.js');
-const { typeCheckNode } = await import('../bin/typecheck-node.js');
+const { createAstParser } = await import('../bin/parse-ast.js');
+const { createTypeChecker } = await import('../bin/typecheck.js');
+const checker = createTypeChecker(ts);
+const parseAstJson = createAstParser(ts, checker.getCachedSourceFile);
 
 const root = path.resolve(import.meta.dirname, '..');
 const typesDir = path.join(root, 'types');
@@ -66,7 +69,7 @@ process.on('message', (msg) => {
       scriptMode: false,
       tsCode: null,
       parse: parseAstJson,
-      typeCheck: parsed.noTypeCheck ? null : (fileName) => typeCheckNode(fileName, typesDir),
+      typeCheck: parsed.noTypeCheck ? null : (fileName) => checker.typeCheck(fileName, typesDir),
       vendorDir,
       target: parsed.target,
       release: parsed.release,

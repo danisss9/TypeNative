@@ -38,7 +38,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26'
-          cache-dependency-path: tsparser/go.sum
+          cache: false
 
       - uses: actions/setup-java@v5
         if: matrix.target == 'android'
@@ -143,7 +143,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26'
-          cache-dependency-path: tsparser/go.sum
+          cache: false
 
       - run: npm ci
 

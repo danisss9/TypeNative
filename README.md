@@ -370,8 +370,8 @@ npx typenative --source app.ts --output hello.ipa --ios-id com.example.hello --i
 main.ts --(type-check)--(parse)--> normalized JSON AST --(transpileToNative)--> dist/code.go --(go build)--> dist/native(.exe) --run/copy--> your binary
 ```
 
-- **Type-check:** Node CLI builds a program with the `typescript` package (`src/typecheck-node.ts`); the self-hosted binary runs `tsparser --check`, the same check on typescript-go (`tsparser/check.go`).
-- **Parse:** Node CLI uses the `typescript` npm package (`src/parse-node.ts`); the self-hosted binary spawns the Go `tsparser` tool (`src/parse-native.ts`). Both emit the same `{ kind: "Xxx", line, column, ... }` JSON shape so one transpiler consumes either.
+- **Type-check:** Both the Node CLI and the self-hosted binary share `src/typecheck.ts` — building a TypeScript program with the `typescript` npm package under Node or the embedded vendored TypeScript compiler (`vendor/typescript/`) in `native/typenative`.
+- **Parse:** Both runtimes share `src/parse-ast.ts`, normalizing the TypeScript AST into the same `{ kind: "Xxx", line, column, ... }` shape consumed by `src/transpiler.ts` (reusing `SourceFile`s already parsed during type-checking).
 - **Transpile:** `transpileToNative(code, { parse, readFile })` in `src/transpiler.ts` lowers the AST to Go, resolving relative and npm imports into additional Go files (`TranspileResult { main, files, diagnostics }`). Generated statements carry `/*line file.ts:line:col*/` directives; `diagnostics` lists source the transpiler can't compile.
 - **Build:** `run()` in `src/index.ts` writes `dist/code.go` (+ one Go file per module) and `dist/go.mod`, cleans stale `dist/*.go`, shells out to `go build -C dist` (with `GOOS` / `GOARCH` for `--target`), then either executes it (`--script`, stdio inherited) or copies it to `--output`. Third-party Go modules a program needs (`node:sqlite`'s driver, zlib's Brotli codec and `fs.watch`'s fsnotify, shipped in `govendor/`; `golang.org/x/text`, copied from GOROOT) are copied under `dist/tnvendor` and wired in with `replace` directives in `dist/go.mod`, so builds stay offline.
 
@@ -387,15 +387,15 @@ When adding a feature: add a probe, link it from [conformance.md](conformance.md
 
 ## Self-hosted native compiler
 
-TypeNative compiles itself. `src/main.ts` transpiles to Go and builds into a `typenative` binary that needs no Node.js at runtime and emits the same Go as the npm package:
+TypeNative compiles itself. `src/native/main.ts` links TypeNative with the vendored TypeScript compiler (`vendor/typescript/`) into a single standalone `typenative` binary that needs no Node.js or external parser process at runtime and emits the same Go as the npm package:
 
 ```sh
 npm run build
-npm run build:native   # builds native/tsparser + native/typenative side by side
+npm run build:native   # builds native/typenative + copies native/lib/lib.*.d.ts
 native/typenative --source app.ts --script
 ```
 
-`TYPENATIVE_TSPARSER` overrides parser discovery if you move the binaries apart. Verify parity with `node scripts/conformance.mjs --native`, and that the binary reproduces its own Go with `npm run bootstrap:check`.
+Standard library `.d.ts` files are discovered automatically from `$TS_LIB_DIR`, `native/lib/`, or `node_modules/typescript/lib/`. Verify parity with `node scripts/conformance.mjs --native`, and that the binary reproduces its own Go and type-checking diagnostics with `npm run bootstrap:check`.
 
 ## License
 
