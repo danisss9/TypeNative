@@ -40,12 +40,12 @@
   </g>
 
   <g font-family="Segoe UI, system-ui, sans-serif" font-size="26" font-weight="600" fill="#e8ebf2">
-    <rect x="80" y="476" width="268" height="60" rx="12" fill="#131925" stroke="#232c3d"/>
-    <text x="104" y="515"><tspan fill="#6cb4ff">9.2×</tspan> faster startup</text>
-    <rect x="364" y="476" width="258" height="60" rx="12" fill="#131925" stroke="#232c3d"/>
-    <text x="388" y="515"><tspan fill="#6cb4ff">6.7×</tspan> less memory</text>
-    <rect x="638" y="476" width="288" height="60" rx="12" fill="#131925" stroke="#232c3d"/>
-    <text x="662" y="515">One file, no runtime</text>
+    <rect x="80" y="476" width="284" height="60" rx="12" fill="#131925" stroke="#232c3d"/>
+    <text x="104" y="515"><tspan fill="#6cb4ff">10.5×</tspan> faster startup</text>
+    <rect x="380" y="476" width="258" height="60" rx="12" fill="#131925" stroke="#232c3d"/>
+    <text x="404" y="515"><tspan fill="#6cb4ff">6.7×</tspan> less memory</text>
+    <rect x="654" y="476" width="288" height="60" rx="12" fill="#131925" stroke="#232c3d"/>
+    <text x="678" y="515">One file, no runtime</text>
   </g>
 
   <text x="1120" y="118" text-anchor="end" fill="#8a93a6" font-family="Cascadia Code, Consolas, monospace" font-size="24">typenative.dev</text>
