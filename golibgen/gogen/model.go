@@ -1,4 +1,4 @@
-package main
+package gogen
 
 import (
 	"go/token"
@@ -9,67 +9,68 @@ import (
 )
 
 // Package model extracted from go/types.
-
+//
 // Fully qualified Go type strings use import paths: "net/http.Request",
-// "crypto/rand.Rand", "time.Duration". Universe builtins stay bare.
+// "crypto/rand.Rand", "time.Duration", "github.com/google/uuid.UUID".
+// Universe builtins stay bare.
 
-type paramInfo struct {
-	name string
-	typ  string
+type ParamInfo struct {
+	Name string
+	Typ  string
 }
 
-type funcInfo struct {
-	name    string
-	tparams []string
+type FuncInfo struct {
+	Name    string
+	TParams []string
 	// Core type of each type param's constraint ("~map[K]V" → "map[K]V"),
 	// "" when it has none; the bridge infers type args through it.
-	tcores   []string
-	params   []paramInfo
-	results  []string
-	variadic bool
+	TCores   []string
+	Params   []ParamInfo
+	Results  []string
+	Variadic bool
 }
 
-type constInfo struct {
-	name string
-	kind string // int, float, string, bool, rune, typed, other
-	goTy string // Go type (named type for typed consts)
+type ConstInfo struct {
+	Name string
+	Kind string // int, float, string, bool, rune, typed, other
+	GoTy string // Go type (named type for typed consts)
 }
 
-type varInfo struct {
-	name string
-	goTy string
+type VarInfo struct {
+	Name string
+	GoTy string
 }
 
-type fieldInfo struct {
-	name string
-	goTy string
+type FieldInfo struct {
+	Name string
+	GoTy string
 }
 
-type methodInfo struct {
-	name    string
-	ptr     bool
-	params  []paramInfo
-	results []string
+type MethodInfo struct {
+	Name    string
+	Ptr     bool
+	Params  []ParamInfo
+	Results []string
 }
 
-type typeInfo struct {
-	name         string
-	kind         string // struct, interface, basic, func, slice, map, array, chan, other, alias
-	under        string
-	tparams      []string
-	numeric      bool
-	fields       []fieldInfo
-	methods      []methodInfo
-	ifaceMethods []methodInfo
+type TypeInfo struct {
+	Name         string
+	Kind         string // struct, interface, basic, func, slice, map, array, chan, other, alias
+	Under        string
+	TParams      []string
+	Numeric      bool
+	Fields       []FieldInfo
+	Methods      []MethodInfo
+	IfaceMethods []MethodInfo
 }
 
-type pkgModel struct {
-	path   string
-	name   string
-	funcs  []funcInfo
-	consts []constInfo
-	vars   []varInfo
-	typs   []typeInfo
+type PkgModel struct {
+	Path   string
+	Name   string
+	Funcs  []FuncInfo
+	Consts []ConstInfo
+	Vars   []VarInfo
+	Typs   []TypeInfo
 }
 
 func qualifierFor(pkg *types.Package) types.Qualifier {
@@ -85,17 +86,40 @@ func goTypeString(pkg *types.Package, t types.Type) string {
 	return types.TypeString(t, qualifierFor(pkg))
 }
 
+// IsInternalOrUnsafe reports whether a Go package path cannot be imported from
+// user TypeScript code (internal packages, vendor directories, unsafe).
+func IsInternalOrUnsafe(p string) bool {
+	return p == "unsafe" || p == "internal" || strings.HasPrefix(p, "internal/") ||
+		strings.Contains(p, "/internal/") || strings.HasSuffix(p, "/internal") ||
+		strings.HasPrefix(p, "vendor/") || strings.Contains(p, "/vendor/")
+}
+
 // Whether the type references anything unusable from TypeScript: unexported
 // names, internal/vendor packages, unsafe. Named types check only their own
 // identity (not their underlying); composites recurse.
 func mentionsUnexported(pkg *types.Package, t types.Type) bool {
 	found := false
+	seen := map[types.Type]bool{}
 	var visit func(tt types.Type)
 	visit = func(tt types.Type) {
-		if found || tt == nil {
+		if found || tt == nil || seen[tt] {
 			return
 		}
+		seen[tt] = true
 		switch x := tt.(type) {
+		case *types.Alias:
+			obj := x.Obj()
+			if obj != nil && obj.Pkg() != nil {
+				if !token.IsExported(obj.Name()) {
+					found = true
+					return
+				}
+				if IsInternalOrUnsafe(obj.Pkg().Path()) {
+					found = true
+					return
+				}
+			}
+			visit(types.Unalias(x))
 		case *types.Named:
 			obj := x.Obj()
 			if obj != nil && obj.Pkg() != nil {
@@ -103,10 +127,7 @@ func mentionsUnexported(pkg *types.Package, t types.Type) bool {
 					found = true
 					return
 				}
-				p := obj.Pkg().Path()
-				if p == "unsafe" || p == "internal" || strings.HasPrefix(p, "internal/") ||
-					strings.Contains(p, "/internal/") || strings.HasSuffix(p, "/internal") ||
-					strings.Contains(p, "/vendor/") {
+				if IsInternalOrUnsafe(obj.Pkg().Path()) {
 					found = true
 					return
 				}
@@ -196,8 +217,8 @@ func sigTypeParams(sig *types.Signature) []string {
 	return out
 }
 
-func sigParams(pkg *types.Package, sig *types.Signature) ([]paramInfo, bool) {
-	var out []paramInfo
+func sigParams(pkg *types.Package, sig *types.Signature) ([]ParamInfo, bool) {
+	var out []ParamInfo
 	variadic := false
 	if sig.Params() == nil {
 		return out, variadic
@@ -212,7 +233,7 @@ func sigParams(pkg *types.Package, sig *types.Signature) ([]paramInfo, bool) {
 				if name == "" || name == "_" {
 					name = "args"
 				}
-				out = append(out, paramInfo{name: name, typ: "..." + goTypeString(pkg, sl.Elem())})
+				out = append(out, ParamInfo{Name: name, Typ: "..." + goTypeString(pkg, sl.Elem())})
 				variadic = true
 				continue
 			}
@@ -221,7 +242,7 @@ func sigParams(pkg *types.Package, sig *types.Signature) ([]paramInfo, bool) {
 		if name == "" || name == "_" {
 			name = "arg" + strconv.Itoa(i)
 		}
-		out = append(out, paramInfo{name: name, typ: goTypeString(pkg, typ)})
+		out = append(out, ParamInfo{Name: name, Typ: goTypeString(pkg, typ)})
 	}
 	return out, variadic
 }
@@ -255,8 +276,9 @@ func sigClean(pkg *types.Package, sig *types.Signature) bool {
 	return true
 }
 
-func extractPackage(pkg *types.Package, path string) pkgModel {
-	m := pkgModel{path: path, name: pkg.Name()}
+// ExtractPackage extracts the exported API model of a go/types.Package.
+func ExtractPackage(pkg *types.Package, path string) PkgModel {
+	m := PkgModel{Path: path, Name: pkg.Name()}
 	scope := pkg.Scope()
 	var names []string
 	for _, n := range scope.Names() {
@@ -265,6 +287,7 @@ func extractPackage(pkg *types.Package, path string) pkgModel {
 		}
 	}
 	sort.Strings(names)
+	var unexportedCandidates []types.Type
 	for _, n := range names {
 		obj := scope.Lookup(n)
 		switch o := obj.(type) {
@@ -277,9 +300,9 @@ func extractPackage(pkg *types.Package, path string) pkgModel {
 				continue
 			}
 			params, variadic := sigParams(pkg, sig)
-			m.funcs = append(m.funcs, funcInfo{
-				name: o.Name(), tparams: sigTypeParams(sig), tcores: sigTypeCores(pkg, sig),
-				params: params, results: sigResults(pkg, sig), variadic: variadic,
+			m.Funcs = append(m.Funcs, FuncInfo{
+				Name: o.Name(), TParams: sigTypeParams(sig), TCores: sigTypeCores(pkg, sig),
+				Params: params, Results: sigResults(pkg, sig), Variadic: variadic,
 			})
 		case *types.Const:
 			if path == "syscall" {
@@ -304,34 +327,42 @@ func extractPackage(pkg *types.Package, path string) pkgModel {
 			} else if _, ok := o.Type().(*types.Named); ok {
 				kind = "typed"
 			}
-			m.consts = append(m.consts, constInfo{name: o.Name(), kind: kind, goTy: goTy})
+			m.Consts = append(m.Consts, ConstInfo{Name: o.Name(), Kind: kind, GoTy: goTy})
 		case *types.Var:
 			if mentionsUnexported(pkg, o.Type()) && !isUnexportedLocal(pkg, o.Type()) {
 				continue
 			}
-			m.vars = append(m.vars, varInfo{name: o.Name(), goTy: goTypeString(pkg, o.Type())})
+			m.Vars = append(m.Vars, VarInfo{Name: o.Name(), GoTy: goTypeString(pkg, o.Type())})
+			if isUnexportedLocal(pkg, o.Type()) {
+				unexportedCandidates = append(unexportedCandidates, o.Type())
+			}
 		case *types.TypeName:
-			if ti, ok := extractType(pkg, o); ok {
-				m.typs = append(m.typs, ti)
+			if ti, fieldTypes, ok := extractType(pkg, o); ok {
+				m.Typs = append(m.Typs, ti)
+				unexportedCandidates = append(unexportedCandidates, fieldTypes...)
 			}
 		}
 	}
 	// Second pass: unexported named types reachable from kept vars/fields,
 	// so their exported methods resolve (binary.BigEndian's bigEndian).
-	for _, v := range m.vars {
-		collectUnexported(pkg, v.goTy, &m)
-	}
-	for i := range m.typs {
-		for _, f := range m.typs[i].fields {
-			collectUnexported(pkg, f.goTy, &m)
-		}
+	// Extracts directly from the types.Type object (works with both "source"
+	// and "gc" export-data importers where pkg.Scope() omits unexported names).
+	for _, ct := range unexportedCandidates {
+		collectUnexportedType(pkg, ct, &m)
 	}
 	return m
 }
 
-// Whether the type is an unexported named type from this same package
-// (usable through exported vars/methods, unlike internal/unsafe types).
+// Whether the type is an unexported named type (or pointer to one) from this
+// same package (usable through exported vars/methods, unlike internal/unsafe).
 func isUnexportedLocal(pkg *types.Package, t types.Type) bool {
+	for t != nil {
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem()
+			continue
+		}
+		break
+	}
 	named, ok := t.(*types.Named)
 	if !ok {
 		return false
@@ -346,68 +377,30 @@ func isUnexportedLocal(pkg *types.Package, t types.Type) bool {
 	return obj.Pkg() == pkg
 }
 
-// Extract an unexported named type (by Go string) into the model when it
-// has exported methods.
-func collectUnexported(pkg *types.Package, goTy string, m *pkgModel) {
-	name := goTy
-	for strings.HasPrefix(name, "*") {
-		name = strings.TrimPrefix(name, "*")
+func collectUnexportedType(pkg *types.Package, t types.Type, m *PkgModel) {
+	for t != nil {
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem()
+			continue
+		}
+		break
 	}
-	if i := strings.Index(name, "["); i >= 0 {
-		name = name[:i]
-	}
-	if local, ok := splitLocalType(pkg, name); ok {
-		name = local
-	} else {
+	named, ok := t.(*types.Named)
+	if !ok {
 		return
 	}
-	for _, ti := range m.typs {
-		if ti.name == name {
+	tn := named.Obj()
+	if tn == nil || tn.Pkg() != pkg || token.IsExported(tn.Name()) {
+		return
+	}
+	for _, ti := range m.Typs {
+		if ti.Name == tn.Name() {
 			return
 		}
 	}
-	obj := pkg.Scope().Lookup(name)
-	tn, ok := obj.(*types.TypeName)
-	if !ok || token.IsExported(name) {
-		return
-	}
 	if ti, ok := extractUnexported(pkg, tn); ok {
-		m.typs = append(m.typs, ti)
+		m.Typs = append(m.Typs, ti)
 	}
-}
-
-// Whether a Go type string names a type from this package.
-func splitLocalType(pkg *types.Package, name string) (string, bool) {
-	_ = pkg
-	if strings.ContainsAny(name, "[]{}() *,") {
-		return "", false
-	}
-	// Qualified self-reference: encoding/binary.bigEndian → bigEndian.
-	if dot := strings.LastIndex(name, "."); dot >= 0 {
-		head, tail := name[:dot], name[dot+1:]
-		if head == pkg.Path() && isLocalIdent(tail) {
-			return tail, true
-		}
-		return "", false
-	}
-	if name == "" || name == "error" || name == "any" {
-		return "", false
-	}
-	return name, true
-}
-
-func isLocalIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func isNumericUnderlying(under types.Type) bool {
@@ -424,37 +417,36 @@ func isNumericUnderlying(under types.Type) bool {
 	return false
 }
 
-func extractType(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
+func extractType(pkg *types.Package, tn *types.TypeName) (TypeInfo, []types.Type, bool) {
 	// Type aliases resolve to their target. Self-referential aliases
 	// (BuildInfo = BuildInfo via dot-imports) degrade to any.
 	if tn.IsAlias() {
 		target := types.Unalias(tn.Type())
 		if mentionsUnexported(pkg, target) {
-			return typeInfo{}, false
+			return TypeInfo{}, nil, false
 		}
 		under := goTypeString(pkg, target)
 		// Same name in another package is fine (os.FileMode = fs.FileMode).
 		if qp, _ := splitQual(under); (qp == "" || qp == pkg.Path()) && baseTypeName(under) == tn.Name() {
-			return typeInfo{name: tn.Name(), kind: "alias", under: "any"}, true
+			return TypeInfo{Name: tn.Name(), Kind: "alias", Under: "any"}, nil, true
 		}
-		return typeInfo{name: tn.Name(), kind: "alias", under: under}, true
+		return TypeInfo{Name: tn.Name(), Kind: "alias", Under: under}, nil, true
 	}
 	named, ok := tn.Type().(*types.Named)
 	if !ok {
-		return typeInfo{}, false
+		return TypeInfo{}, nil, false
 	}
 	if obj := named.Obj(); obj != nil && obj.Pkg() != nil {
-		p := obj.Pkg().Path()
-		if p == "unsafe" || p == "internal" || strings.HasPrefix(p, "internal/") ||
-			strings.Contains(p, "/internal/") || strings.Contains(p, "/vendor/") {
-			return typeInfo{}, false
+		if IsInternalOrUnsafe(obj.Pkg().Path()) {
+			return TypeInfo{}, nil, false
 		}
 	}
 	under := named.Underlying()
-	ti := typeInfo{name: tn.Name(), under: goTypeString(pkg, under)}
+	ti := TypeInfo{Name: tn.Name(), Under: goTypeString(pkg, under)}
+	var fieldTypes []types.Type
 	switch u := under.(type) {
 	case *types.Struct:
-		ti.kind = "struct"
+		ti.Kind = "struct"
 		seen := map[string]bool{}
 		for i := 0; i < u.NumFields(); i++ {
 			f := u.Field(i)
@@ -464,7 +456,8 @@ func extractType(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
 			if mentionsUnexported(pkg, f.Type()) {
 				continue
 			}
-			ti.fields = append(ti.fields, fieldInfo{name: f.Name(), goTy: goTypeString(pkg, f.Type())})
+			ti.Fields = append(ti.Fields, FieldInfo{Name: f.Name(), GoTy: goTypeString(pkg, f.Type())})
+			fieldTypes = append(fieldTypes, f.Type())
 			seen[f.Name()] = true
 		}
 		// Promoted fields from embedded structs (rsa.PrivateKey.N via PublicKey).
@@ -474,14 +467,14 @@ func extractType(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
 				continue
 			}
 			for _, pf := range promotedFields(pkg, f.Type()) {
-				if !seen[pf.name] {
-					ti.fields = append(ti.fields, pf)
-					seen[pf.name] = true
+				if !seen[pf.Name] {
+					ti.Fields = append(ti.Fields, pf)
+					seen[pf.Name] = true
 				}
 			}
 		}
 	case *types.Interface:
-		ti.kind = "interface"
+		ti.Kind = "interface"
 		seen := map[string]bool{}
 		addIfaceMethods := func(iface *types.Interface) {
 			for i := 0; i < iface.NumMethods(); i++ {
@@ -495,8 +488,8 @@ func extractType(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
 					continue
 				}
 				params, _ := sigParams(pkg, sig)
-				ti.ifaceMethods = append(ti.ifaceMethods, methodInfo{
-					name: meth.Name(), params: params, results: sigResults(pkg, sig),
+				ti.IfaceMethods = append(ti.IfaceMethods, MethodInfo{
+					Name: meth.Name(), Params: params, Results: sigResults(pkg, sig),
 				})
 			}
 		}
@@ -510,42 +503,42 @@ func extractType(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
 			}
 		}
 	case *types.Basic:
-		ti.kind = "basic"
-		ti.numeric = isNumericUnderlying(under)
+		ti.Kind = "basic"
+		ti.Numeric = isNumericUnderlying(under)
 	case *types.Signature:
-		ti.kind = "func"
+		ti.Kind = "func"
 		if mentionsUnexported(pkg, under) {
-			return typeInfo{name: ti.name, kind: "alias", under: "any"}, true
+			return TypeInfo{Name: ti.Name, Kind: "alias", Under: "any"}, nil, true
 		}
 	case *types.Slice:
-		ti.kind = "slice"
+		ti.Kind = "slice"
 		if mentionsUnexported(pkg, under) {
-			return typeInfo{name: ti.name, kind: "alias", under: "any"}, true
+			return TypeInfo{Name: ti.Name, Kind: "alias", Under: "any"}, nil, true
 		}
 	case *types.Map:
-		ti.kind = "map"
+		ti.Kind = "map"
 		if mentionsUnexported(pkg, under) {
-			return typeInfo{name: ti.name, kind: "alias", under: "any"}, true
+			return TypeInfo{Name: ti.Name, Kind: "alias", Under: "any"}, nil, true
 		}
 	case *types.Array:
-		ti.kind = "array"
+		ti.Kind = "array"
 		if mentionsUnexported(pkg, under) {
-			return typeInfo{name: ti.name, kind: "alias", under: "any"}, true
+			return TypeInfo{Name: ti.Name, Kind: "alias", Under: "any"}, nil, true
 		}
 	case *types.Chan:
-		ti.kind = "chan"
+		ti.Kind = "chan"
 		if mentionsUnexported(pkg, under) {
-			return typeInfo{name: ti.name, kind: "alias", under: "any"}, true
+			return TypeInfo{Name: ti.Name, Kind: "alias", Under: "any"}, nil, true
 		}
 	default:
-		ti.kind = "other"
+		ti.Kind = "other"
 		if mentionsUnexported(pkg, under) {
-			return typeInfo{name: ti.name, kind: "alias", under: "any"}, true
+			return TypeInfo{Name: ti.Name, Kind: "alias", Under: "any"}, nil, true
 		}
 	}
 	if tp := named.TypeParams(); tp != nil {
 		for i := 0; i < tp.Len(); i++ {
-			ti.tparams = append(ti.tparams, tp.At(i).Obj().Name())
+			ti.TParams = append(ti.TParams, tp.At(i).Obj().Name())
 		}
 	}
 	// Full method set on T and *T (promoted methods included).
@@ -567,34 +560,34 @@ func extractType(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
 			}
 			_, isPtr := ts.(*types.Pointer)
 			params, _ := sigParams(pkg, sig)
-			ti.methods = append(ti.methods, methodInfo{
-				name: mobj.Name(), ptr: isPtr,
-				params: params, results: sigResults(pkg, sig),
+			ti.Methods = append(ti.Methods, MethodInfo{
+				Name: mobj.Name(), Ptr: isPtr,
+				Params: params, Results: sigResults(pkg, sig),
 			})
 			seen[mobj.Name()] = true
 		}
 	}
-	sort.Slice(ti.methods, func(i, j int) bool { return ti.methods[i].name < ti.methods[j].name })
+	sort.Slice(ti.Methods, func(i, j int) bool { return ti.Methods[i].Name < ti.Methods[j].Name })
 	// A promoted field colliding with a method name loses (TS classes
 	// cannot have both a property and a method of the same name).
-	if ti.kind == "struct" && len(ti.methods) > 0 {
+	if ti.Kind == "struct" && len(ti.Methods) > 0 {
 		methodNames := map[string]bool{}
-		for _, mt := range ti.methods {
-			methodNames[mt.name] = true
+		for _, mt := range ti.Methods {
+			methodNames[mt.Name] = true
 		}
-		kept := ti.fields[:0]
-		for _, f := range ti.fields {
-			if !methodNames[f.name] {
+		kept := ti.Fields[:0]
+		for _, f := range ti.Fields {
+			if !methodNames[f.Name] {
 				kept = append(kept, f)
 			}
 		}
-		ti.fields = kept
+		ti.Fields = kept
 	}
-	return ti, true
+	return ti, fieldTypes, true
 }
 
 // Exported fields promoted through an embedded struct (one level).
-func promotedFields(pkg *types.Package, t types.Type) []fieldInfo {
+func promotedFields(pkg *types.Package, t types.Type) []FieldInfo {
 	for t != nil {
 		if ptr, ok := t.(*types.Pointer); ok {
 			t = ptr.Elem()
@@ -610,13 +603,13 @@ func promotedFields(pkg *types.Package, t types.Type) []fieldInfo {
 	if !ok {
 		return nil
 	}
-	var out []fieldInfo
+	var out []FieldInfo
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		if !token.IsExported(f.Name()) || mentionsUnexported(pkg, f.Type()) {
 			continue
 		}
-		out = append(out, fieldInfo{name: f.Name(), goTy: goTypeString(pkg, f.Type())})
+		out = append(out, FieldInfo{Name: f.Name(), GoTy: goTypeString(pkg, f.Type())})
 	}
 	return out
 }
@@ -624,26 +617,26 @@ func promotedFields(pkg *types.Package, t types.Type) []fieldInfo {
 // Extract an unexported named type for method resolution only (never
 // rendered to the d.ts). Only struct/interface/func kinds with exported
 // methods are useful.
-func extractUnexported(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) {
+func extractUnexported(pkg *types.Package, tn *types.TypeName) (TypeInfo, bool) {
 	named, ok := tn.Type().(*types.Named)
 	if !ok {
-		return typeInfo{}, false
+		return TypeInfo{}, false
 	}
 	under := named.Underlying()
-	ti := typeInfo{name: tn.Name(), under: goTypeString(pkg, under)}
+	ti := TypeInfo{Name: tn.Name(), Under: goTypeString(pkg, under)}
 	switch under.(type) {
 	case *types.Struct:
-		ti.kind = "struct"
+		ti.Kind = "struct"
 	case *types.Interface:
-		ti.kind = "interface"
+		ti.Kind = "interface"
 	case *types.Signature:
-		ti.kind = "func"
+		ti.Kind = "func"
 	default:
 		_, isBasic := under.(*types.Basic)
 		if isBasic {
-			ti.kind = "basic"
+			ti.Kind = "basic"
 		} else {
-			ti.kind = "other"
+			ti.Kind = "other"
 		}
 	}
 	seen := map[string]bool{}
@@ -664,16 +657,153 @@ func extractUnexported(pkg *types.Package, tn *types.TypeName) (typeInfo, bool) 
 			}
 			_, isPtr := ts.(*types.Pointer)
 			params, _ := sigParams(pkg, sig)
-			ti.methods = append(ti.methods, methodInfo{
-				name: mobj.Name(), ptr: isPtr,
-				params: params, results: sigResults(pkg, sig),
+			ti.Methods = append(ti.Methods, MethodInfo{
+				Name: mobj.Name(), Ptr: isPtr,
+				Params: params, Results: sigResults(pkg, sig),
 			})
 			seen[mobj.Name()] = true
 		}
 	}
-	if len(ti.methods) == 0 {
-		return typeInfo{}, false
+	if len(ti.Methods) == 0 {
+		return TypeInfo{}, false
 	}
-	sort.Slice(ti.methods, func(i, j int) bool { return ti.methods[i].name < ti.methods[j].name })
+	sort.Slice(ti.Methods, func(i, j int) bool { return ti.Methods[i].Name < ti.Methods[j].Name })
 	return ti, true
+}
+
+// ReferencedPackages returns every package import path referenced inside the
+// exported Go type strings of a PkgModel (excluding itself and internal/unsafe).
+func ReferencedPackages(m *PkgModel) []string {
+	found := map[string]bool{}
+	var scanType func(goTy string)
+	scanType = func(goTy string) {
+		goTy = strings.TrimSpace(goTy)
+		if goTy == "" {
+			return
+		}
+		if strings.HasPrefix(goTy, "...") {
+			scanType(goTy[3:])
+			return
+		}
+		for strings.HasPrefix(goTy, "*") {
+			goTy = goTy[1:]
+		}
+		if strings.HasPrefix(goTy, "[]") {
+			scanType(goTy[2:])
+			return
+		}
+		if strings.HasPrefix(goTy, "[") {
+			if i := strings.Index(goTy, "]"); i >= 0 {
+				scanType(goTy[i+1:])
+				return
+			}
+		}
+		if strings.HasPrefix(goTy, "map[") {
+			depth := 0
+			for i := 4; i < len(goTy); i++ {
+				switch goTy[i] {
+				case '[':
+					depth++
+				case ']':
+					if depth == 0 {
+						scanType(goTy[4:i])
+						scanType(goTy[i+1:])
+						return
+					}
+					depth--
+				}
+			}
+			return
+		}
+		for _, pref := range []string{"chan ", "<-chan ", "chan<- "} {
+			if strings.HasPrefix(goTy, pref) {
+				scanType(strings.TrimPrefix(goTy, pref))
+				return
+			}
+		}
+		if strings.HasPrefix(goTy, "struct{") {
+			inner := goTy[len("struct{"):]
+			if i := strings.LastIndex(inner, "}"); i >= 0 {
+				inner = inner[:i]
+			}
+			for _, f := range splitStructFields(inner) {
+				_, typ := splitParam(strings.TrimSpace(f))
+				scanType(typ)
+			}
+			return
+		}
+		if strings.HasPrefix(goTy, "func(") {
+			params, results := splitFunc(goTy)
+			for _, p := range parseParams(params) {
+				scanType(p.Typ)
+			}
+			for _, r := range splitTopLevel(results) {
+				scanType(stripResultName(r))
+			}
+			return
+		}
+		if strings.HasPrefix(goTy, "interface{") {
+			return
+		}
+		qpath, name := splitQual(goTy)
+		if qpath != "" && qpath != m.Path && !IsInternalOrUnsafe(qpath) {
+			found[qpath] = true
+		}
+		if i := strings.Index(name, "["); i >= 0 && strings.HasSuffix(name, "]") {
+			for _, a := range splitTopLevel(name[i+1 : len(name)-1]) {
+				scanType(a)
+			}
+		}
+	}
+
+	for _, fn := range m.Funcs {
+		for _, tc := range fn.TCores {
+			scanType(tc)
+		}
+		for _, p := range fn.Params {
+			scanType(p.Typ)
+		}
+		for _, r := range fn.Results {
+			scanType(r)
+		}
+	}
+	for _, ti := range m.Typs {
+		if ti.Kind == "alias" || ti.Kind == "func" || ti.Kind == "slice" || ti.Kind == "map" || ti.Kind == "array" || ti.Kind == "chan" || ti.Kind == "other" {
+			scanType(ti.Under)
+		}
+		for _, f := range ti.Fields {
+			scanType(f.GoTy)
+		}
+		for _, mt := range ti.Methods {
+			for _, p := range mt.Params {
+				scanType(p.Typ)
+			}
+			for _, r := range mt.Results {
+				scanType(r)
+			}
+		}
+		for _, mt := range ti.IfaceMethods {
+			for _, p := range mt.Params {
+				scanType(p.Typ)
+			}
+			for _, r := range mt.Results {
+				scanType(r)
+			}
+		}
+	}
+	for _, c := range m.Consts {
+		if c.Kind == "typed" {
+			scanType(c.GoTy)
+		}
+	}
+	for _, v := range m.Vars {
+		scanType(v.GoTy)
+	}
+
+	var out []string
+	for p := range found {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }

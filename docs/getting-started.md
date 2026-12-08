@@ -115,7 +115,7 @@ TypeNative type-checks your code before transpiling using the nearest `tsconfig.
 - **`"types"`** — Loads TypeNative's ambient type declarations:
   - `"typenative"` (`index.d.ts` → `types/typenative.d.ts`): Core JavaScript standard library and Web globals.
   - `"typenative/npm"` (`npm.d.ts` → `types/typenative-npm.d.ts`): Node.js built-in modules (`node:*` and bare names) and `@webviewjs/webview`.
-  - `"typenative/go"` (`go.d.ts` → `types/typenative-go.d.ts`): Go standard library bridges (`go:*`).
+  - `"typenative/go"` (`go.d.ts` → `types/typenative-go.d.ts`): Go standard library bridges (`go:*`). Third-party Go libraries installed with `typenative --install-lib` also generate per-package `.d.ts` files under `types/go/`, which the default `"include": ["**/*.ts"]` picks up automatically.
 - **`"useDefineForClassFields": false`** — Preserves classic TypeScript class-field initialization order (`super()`, then parameter properties, then field initializers, then constructor body), which matches how TypeNative compiles classes. Without it, field initializers referencing parameter properties (e.g., `doubled = this.k * 2` with `constructor(public k: number)`) become TypeScript errors on ES2022+ targets.
 
 ## Running Programs Under Both Node.js and TypeNative

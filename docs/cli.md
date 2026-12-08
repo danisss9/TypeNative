@@ -22,6 +22,7 @@ Every option accepts both `--flag value` and `--flag=value`. The entry file can 
 | `--output <file>` | build | Destination path for the compiled executable. |
 | `--script` | run | Compile to `dist/native` (or `dist/native.exe`) and execute immediately with inherited stdio. Omit `--source` to open an editor prompt. |
 | `--new` | scaffold | Create a new TypeNative project directory, check Node.js and Go versions (warning and asking to continue if missing or outdated), and automatically run `npm install`. Pass a positional name or omit it to be prompted. |
+| `--install-lib [pkg]` | libs | Install a third-party pure-Go library (e.g., `github.com/google/uuid`, `gopkg.in/yaml.v3@v3.0.1`, or `golang.org/x/sync/...`), generate per-library `.d.ts` files under `types/go/`, and update `.typenative/go/`. Can be repeated in one command; omit `[pkg]` to sync/regenerate from `.typenative/go/libs.json`. |
 | `--skip-checks` | scaffold / build | Skip Node.js and Go version checks. |
 | `--skip-install` | scaffold | Skip running `npm install` after scaffolding a new project (`--new`). |
 | `--target <os/arch>` | build | Cross-compile for another OS and architecture (e.g., `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `android`, `android/arm64`, `ios`, `ios/arm64`). Run `go tool dist list` for all valid pairs. Not supported with `--script` unless matching the host. |
@@ -47,6 +48,26 @@ Every option accepts both `--flag value` and `--flag=value`. The entry file can 
 | `-v`, `--version` | info | Print the TypeNative version and exit. |
 
 ## Common Workflows
+
+### Installing Third-Party Go Libraries (`--install-lib`)
+
+Install pure-Go modules from the Go ecosystem and generate automatic `.d.ts` declarations for TypeScript and VS Code:
+
+```sh
+# Install latest version of a Go package
+npx typenative --install-lib github.com/google/uuid
+
+# Pin a specific version
+npx typenative --install-lib gopkg.in/yaml.v3@v3.0.1
+
+# Install all non-internal library subpackages of a module
+npx typenative --install-lib golang.org/x/sync/...
+
+# Restore/regenerate types/go/ and metadata from .typenative/go/libs.json after cloning
+npx typenative --install-lib
+```
+
+Generated declarations live under `types/go/<import-path>.d.ts` (automatically picked up by TypeNative's default `tsconfig.json`) and Go module state lives under `.typenative/go/`. See [Go Interoperability](go-interop.md#third-party-go-libraries---install-lib) for details.
 
 ### Cross-compilation
 

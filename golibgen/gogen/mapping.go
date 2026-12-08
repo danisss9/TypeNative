@@ -1,4 +1,4 @@
-package main
+package gogen
 
 import (
 	"fmt"
@@ -10,7 +10,8 @@ import (
 //
 // The input is a fully qualified Go type as produced by goTypeString:
 // "net/http.Request", "time.Duration", "[]byte", "map[string]int",
-// "func(string) error", "chan int", "*bytes.Buffer", "...string".
+// "func(string) error", "chan int", "*bytes.Buffer", "...string",
+// "github.com/google/uuid.UUID".
 //
 // The `pos` selects the mapping variant: "param" (plain number for named
 // numerics), "result" (number & { methods } for named numerics), "field"
@@ -20,35 +21,56 @@ type typeMapper struct {
 	// Named numeric types in this package: name → method names.
 	numerics map[string][]string
 	// All named types in this package (for interface/struct references).
-	named map[string]*typeInfo
+	named map[string]*TypeInfo
 	// Package path of the module being rendered (for self references).
 	path string
 	// Package name (for qualifying cross-package references in d.ts).
 	pkgName string
 	// All packages (for resolving qualified references).
-	all map[string]*pkgModel
+	all map[string]*PkgModel
+	// Active type parameter names for the declaration currently being rendered.
+	activeTParams map[string]bool
 }
 
-func newTypeMapper(m *pkgModel, all map[string]*pkgModel) *typeMapper {
+func newTypeMapper(m *PkgModel, all map[string]*PkgModel) *typeMapper {
 	tm := &typeMapper{
-		numerics: map[string][]string{},
-		named:    map[string]*typeInfo{},
-		path:     m.path,
-		pkgName:  m.name,
-		all:      all,
+		numerics:      map[string][]string{},
+		named:         map[string]*TypeInfo{},
+		path:          m.Path,
+		pkgName:       m.Name,
+		all:           all,
+		activeTParams: map[string]bool{},
 	}
-	for i := range m.typs {
-		ti := &m.typs[i]
-		tm.named[ti.name] = ti
-		if ti.kind == "basic" && ti.numeric {
+	for i := range m.Typs {
+		ti := &m.Typs[i]
+		tm.named[ti.Name] = ti
+		if ti.Kind == "basic" && ti.Numeric {
 			var methods []string
-			for _, mt := range ti.methods {
-				methods = append(methods, mt.name)
+			for _, mt := range ti.Methods {
+				methods = append(methods, mt.Name)
 			}
-			tm.numerics[ti.name] = methods
+			tm.numerics[ti.Name] = methods
 		}
 	}
 	return tm
+}
+
+func (tm *typeMapper) withTParams(tparams []string) func() {
+	prev := tm.activeTParams
+	if len(tparams) == 0 {
+		return func() {}
+	}
+	next := make(map[string]bool, len(prev)+len(tparams))
+	for k, v := range prev {
+		next[k] = v
+	}
+	for _, tp := range tparams {
+		next[tp] = true
+	}
+	tm.activeTParams = next
+	return func() {
+		tm.activeTParams = prev
+	}
 }
 
 // Split "a/b.C" into ("a/b", "C"); "C" into ("", "C"). Generic args stay on
@@ -169,7 +191,7 @@ func baseTypeName(goTy string) string {
 }
 
 // Resolve a qualified reference to its package model + type name.
-func (tm *typeMapper) resolve(qpath, name string) (*pkgModel, *typeInfo) {
+func (tm *typeMapper) resolve(qpath, name string) (*PkgModel, *TypeInfo) {
 	if qpath == "" || qpath == tm.path {
 		if ti, ok := tm.named[name]; ok {
 			return nil, ti
@@ -180,9 +202,9 @@ func (tm *typeMapper) resolve(qpath, name string) (*pkgModel, *typeInfo) {
 	if !ok {
 		return nil, nil
 	}
-	for i := range pm.typs {
-		if pm.typs[i].name == name {
-			return pm, &pm.typs[i]
+	for i := range pm.Typs {
+		if pm.Typs[i].Name == name {
+			return pm, &pm.Typs[i]
 		}
 	}
 	return pm, nil
@@ -209,8 +231,8 @@ func (tm *typeMapper) mapType(goTy string, pos string) string {
 	if goTy == "error" {
 		return "import('go:builtin').GoError"
 	}
-	// any / interface{} → any.
-	if goTy == "any" || goTy == "interface{}" {
+	// any / interface{} / anonymous interface{...} → any.
+	if goTy == "any" || goTy == "interface{}" || strings.HasPrefix(goTy, "interface{") {
 		return "any"
 	}
 	// unsafe.Pointer → any (raw pointers are not expressible in TS).
@@ -275,10 +297,14 @@ func (tm *typeMapper) mapType(goTy string, pos string) string {
 	if ts, ok := basicToTS(goTy); ok {
 		return ts
 	}
+	// Active type parameter (including lowercase type param names in third-party libs).
+	if tm.activeTParams[goTy] {
+		return sanitizeName(goTy)
+	}
 	// Qualified or local named type.
 	qpath, name := splitQual(goTy)
 	// Unexported names are not declarable in TS: map to any.
-	if base := stripGeneric(name); !isExportedName(base) && !isBuiltinName(base) {
+	if base := stripGeneric(name); !isExportedName(base) && !isBuiltinName(base) && !(qpath == "" && tm.activeTParams[base]) {
 		return "any"
 	}
 	// Generic instantiation: Name[args].
@@ -286,7 +312,7 @@ func (tm *typeMapper) mapType(goTy string, pos string) string {
 	var args []string
 	if i := strings.Index(name, "["); i >= 0 {
 		base = name[:i]
-		args = splitTopLevel(name[i+1:strings.LastIndex(name, "]")])
+		args = splitTopLevel(name[i+1 : strings.LastIndex(name, "]")])
 	}
 	// Local reference.
 	if qpath == "" || qpath == tm.path {
@@ -295,8 +321,8 @@ func (tm *typeMapper) mapType(goTy string, pos string) string {
 		}
 		// Local alias of another package's type (os.FileMode = fs.FileMode):
 		// params take what the target takes (a plain number).
-		if ti := tm.named[base]; ti != nil && ti.kind == "alias" && pos == "param" && len(args) == 0 {
-			return tm.mapType(ti.under, pos)
+		if ti := tm.named[base]; ti != nil && ti.Kind == "alias" && pos == "param" && len(args) == 0 {
+			return tm.mapType(ti.Under, pos)
 		}
 		if len(args) > 0 {
 			var mapped []string
@@ -313,18 +339,18 @@ func (tm *typeMapper) mapType(goTy string, pos string) string {
 	if ti != nil {
 		// Named numeric from another package: number in params, qualified
 		// name in results/fields.
-		if ti.kind == "basic" && ti.numeric {
+		if ti.Kind == "basic" && ti.Numeric {
 			if pos == "param" {
 				return "number"
 			}
 			return qualifyRef(qpath, base, args, tm)
 		}
 		// []byte aliases.
-		if ti.kind == "alias" && (ti.under == "[]byte" || ti.under == "[]uint8") {
+		if ti.Kind == "alias" && (ti.Under == "[]byte" || ti.Under == "[]uint8") {
 			return "Uint8Array"
 		}
-		if ti.kind == "alias" {
-			return tm.mapType(ti.under, pos)
+		if ti.Kind == "alias" {
+			return tm.mapType(ti.Under, pos)
 		}
 		return qualifyRef(qpath, base, args, tm)
 	}
@@ -333,7 +359,7 @@ func (tm *typeMapper) mapType(goTy string, pos string) string {
 }
 
 func qualifyRef(qpath, base string, args []string, tm *typeMapper) string {
-	ref := fmt.Sprintf("import('go:%s').%s", qpath, base)
+	ref := fmt.Sprintf("import('go:%s').%s", qpath, sanitizeName(base))
 	if len(args) > 0 {
 		var mapped []string
 		for _, a := range args {
@@ -398,7 +424,7 @@ func (tm *typeMapper) isNilable(goTy string) bool {
 	}
 	qpath, name := splitQual(goTy)
 	base := stripGeneric(name)
-	var ti *typeInfo
+	var ti *TypeInfo
 	if qpath == "" || qpath == tm.path {
 		ti = tm.named[base]
 	} else {
@@ -407,7 +433,7 @@ func (tm *typeMapper) isNilable(goTy string) bool {
 	if ti == nil {
 		return false
 	}
-	switch ti.kind {
+	switch ti.Kind {
 	case "interface", "slice", "map", "func", "chan":
 		return true
 	}
@@ -417,23 +443,23 @@ func (tm *typeMapper) isNilable(goTy string) bool {
 // Render a signature's parameter list. Trailing error params are optional
 // (template.Must(t): the error was already thrown). With arrayVariadic the
 // variadic slot takes a slice instead (exec.Command('go', ['version'])).
-func (tm *typeMapper) renderParams(params []paramInfo, arrayVariadic bool) string {
+func (tm *typeMapper) renderParams(params []ParamInfo, arrayVariadic bool) string {
 	numbered := numberParams(params)
 	optionalFrom := len(numbered)
-	for optionalFrom > 0 && strings.TrimSpace(numbered[optionalFrom-1].typ) == "error" {
+	for optionalFrom > 0 && strings.TrimSpace(numbered[optionalFrom-1].Typ) == "error" {
 		optionalFrom--
 	}
 	var ps []string
 	for i, p := range numbered {
 		switch {
-		case strings.HasPrefix(p.typ, "...") && arrayVariadic:
-			ps = append(ps, fmt.Sprintf("%s: %s[]", p.name, tm.mapType(p.typ[3:], "param")))
-		case strings.HasPrefix(p.typ, "..."):
-			ps = append(ps, fmt.Sprintf("...%s: %s[]", p.name, tm.mapType(p.typ[3:], "param")))
+		case strings.HasPrefix(p.Typ, "...") && arrayVariadic:
+			ps = append(ps, fmt.Sprintf("%s: %s[]", p.Name, tm.mapType(p.Typ[3:], "param")))
+		case strings.HasPrefix(p.Typ, "..."):
+			ps = append(ps, fmt.Sprintf("...%s: %s[]", p.Name, tm.mapType(p.Typ[3:], "param")))
 		case i >= optionalFrom:
-			ps = append(ps, fmt.Sprintf("%s?: %s", p.name, tm.argType(p.typ)))
+			ps = append(ps, fmt.Sprintf("%s?: %s", p.Name, tm.argType(p.Typ)))
 		default:
-			ps = append(ps, fmt.Sprintf("%s: %s", p.name, tm.argType(p.typ)))
+			ps = append(ps, fmt.Sprintf("%s: %s", p.Name, tm.argType(p.Typ)))
 		}
 	}
 	return strings.Join(ps, ", ")
@@ -441,11 +467,11 @@ func (tm *typeMapper) renderParams(params []paramInfo, arrayVariadic bool) strin
 
 // Whether the last parameter is variadic over a concrete type (`...any`
 // takes an array as a single value, so it gets no slice overload).
-func hasVariadic(params []paramInfo) bool {
+func hasVariadic(params []ParamInfo) bool {
 	if len(params) == 0 {
 		return false
 	}
-	last := params[len(params)-1].typ
+	last := params[len(params)-1].Typ
 	return strings.HasPrefix(last, "...") && last != "...any" && last != "...interface{}"
 }
 
@@ -455,10 +481,10 @@ func (tm *typeMapper) mapFunc(goTy string, pos string) string {
 	params, results := splitFunc(goTy)
 	var ps []string
 	for _, p := range numberParams(parseParams(params)) {
-		if strings.HasPrefix(p.typ, "...") {
-			ps = append(ps, fmt.Sprintf("...%s: %s[]", p.name, tm.mapType(p.typ[3:], "param")))
+		if strings.HasPrefix(p.Typ, "...") {
+			ps = append(ps, fmt.Sprintf("...%s: %s[]", p.Name, tm.mapType(p.Typ[3:], "param")))
 		} else {
-			ps = append(ps, fmt.Sprintf("%s: %s", p.name, tm.mapType(p.typ, "param")))
+			ps = append(ps, fmt.Sprintf("%s: %s", p.Name, tm.mapType(p.Typ, "param")))
 		}
 	}
 	ret := tm.mapResults(splitTopLevel(results))
@@ -473,8 +499,8 @@ func (tm *typeMapper) mapFunc(goTy string, pos string) string {
 }
 
 // Parse "a T, b U" into numbered params (unnamed get arg0, arg1, ...).
-func parseParams(params string) []paramInfo {
-	var out []paramInfo
+func parseParams(params string) []ParamInfo {
+	var out []ParamInfo
 	for i, p := range splitTopLevel(params) {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -484,7 +510,7 @@ func parseParams(params string) []paramInfo {
 		if name == "" {
 			name = "arg" + strconv.Itoa(i)
 		}
-		out = append(out, paramInfo{name: name, typ: typ})
+		out = append(out, ParamInfo{Name: name, Typ: typ})
 	}
 	return out
 }
@@ -502,7 +528,7 @@ func (tm *typeMapper) mapStruct(goTy string, pos string) string {
 			continue
 		}
 		name, typ := splitParam(f)
-		if typ == "" || name == "arg" {
+		if typ == "" || name == "arg" || name == "" {
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s: %s", sanitizeName(name), tm.mapType(typ, pos)))
@@ -559,11 +585,11 @@ func splitParam(p string) (string, string) {
 }
 
 // Number the parameters of a signature so duplicates never collide.
-func numberParams(params []paramInfo) []paramInfo {
+func numberParams(params []ParamInfo) []ParamInfo {
 	seen := map[string]int{}
-	out := make([]paramInfo, len(params))
+	out := make([]ParamInfo, len(params))
 	for i, p := range params {
-		name := sanitizeName(p.name)
+		name := sanitizeName(p.Name)
 		if name == "" {
 			name = "arg"
 		}
@@ -573,7 +599,7 @@ func numberParams(params []paramInfo) []paramInfo {
 		} else {
 			seen[name] = 0
 		}
-		out[i] = paramInfo{name: name, typ: p.typ}
+		out[i] = ParamInfo{Name: name, Typ: p.Typ}
 	}
 	return out
 }
@@ -657,17 +683,4 @@ func (tm *typeMapper) mapResults(results []string) string {
 		parts = append(parts, tm.mapType(r, "result"))
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-// Whether results end in error (for the bridge metadata).
-func resultsHaveError(results []string) bool {
-	return len(results) > 0 && baseTypeName(results[len(results)-1]) == "error"
-}
-
-// Core results without the trailing error.
-func coreResults(results []string) []string {
-	if resultsHaveError(results) {
-		return results[:len(results)-1]
-	}
-	return results
 }

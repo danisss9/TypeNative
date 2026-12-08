@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 module.enableCompileCache?.();
 
 (async function main() {
-  const { run, createProject, addPlatformConfig, parseCliArgs, usage, checkEnvironment } = await import('./index.js');
+  const { run, createProject, addPlatformConfig, installLib, parseCliArgs, usage, checkEnvironment } = await import('./index.js');
   const { VERSION } = await import('./version.js');
   const args = parseCliArgs(process.argv.slice(2));
   if (args.error) {
@@ -29,6 +29,11 @@ module.enableCompileCache?.();
   }
   if (args.addTarget) {
     addPlatformConfig(args);
+    return;
+  }
+  if (args.installLib) {
+    const golibgenDir = fileURLToPath(new URL('../golibgen', import.meta.url));
+    installLib(args, golibgenDir);
     return;
   }
   const scriptMode = args.script;

@@ -47,17 +47,18 @@ import { registerHttp2 } from './node/http2.js';
 import { registerWebSocket } from './node/websocket.js';
 import { registerSystemExtra } from './node/system_extra.js';
 import { registerModuleV8 } from './node/module_v8.js';
-import { goStdlib } from './go/stdlib.generated.js';
 import {
   goPackage,
   goTypeInfo as goMetaTypeInfo,
   hasGoPackage,
+  allGoPaths,
+  setExternalGoLibs,
   isGoNumeric as isGoNumericType,
   GoType,
   GoParam
 } from './go/metadata.js';
 import { bindConvertServices, initConvertPaths, isGoBasicKind, isGoNumericKind, toGo as toGoType, fromGo as fromGoType } from './go/convert.js';
-import { goPathAliases } from './go/overrides.js';
+import { goPathAliases, goExcluded } from './go/overrides.js';
 import {
   bindBridgeServices,
   resetGoBridge,
@@ -66,6 +67,8 @@ import {
   ensureGoTypePackages,
   registerGoBuiltin,
   registerGoImport,
+  allocateGoQualifier,
+  goPackageRealName,
   goQualifier,
   goPathOf,
   goMemberOf,
@@ -787,6 +790,8 @@ let emittingModuleFile = false;
 const importedPackages = new Set<string>();
 // Side-effect `import 'go:time/tzdata'` packages, imported as `_`
 const goSideEffectImports = new Set<string>();
+// True once the program imports any `go:*` package (gates localizeGoPaths)
+let goBridgeActive = false;
 let outsideNodes: AstNode[] = [];
 const classNames = new Set<string>();
 let promiseResolveName: string = '';
@@ -4249,6 +4254,8 @@ export type TranspileOptions = {
   // base64-encoded; emitted as tn_sea.go (a generated file that fills the
   // sea helper's map)
   seaAssets?: Record<string, string>;
+  // Installed third-party Go library bridge metadata (`.typenative/go/metadata.json`)
+  goExternalLibs?: Record<string, string>;
 };
 
 // GOOS of the current transpilation (see platformHelper)
@@ -4339,6 +4346,8 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   parsedStructFieldsCache.clear();
   structFieldMapCache.clear();
   goPackageLocalNames.clear();
+  goBridgeActive = false;
+  setExternalGoLibs(options?.goExternalLibs ?? {});
   resetGoBridge();
   initKnownPaths();
   initConvertPaths();
@@ -4644,7 +4653,7 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   for (const [file, code] of localImportFiles) localImportFiles.set(file, finishLiteralSites(code));
   const mainImports = [...importedPackages].filter((pkg) => {
     if (!hasGoPackage(pkg)) return true;
-    const pkgName = goPathAliases[pkg] ?? pkg.split('/').pop()!;
+    const pkgName = goQualifier(pkg);
     return referencesQualifier(emitted, pkgName) || referencesQualifier(helpersCode, pkgName);
   });
   for (const pkg of goSideEffectImports) {
@@ -34839,17 +34848,17 @@ function goFileImportLines(fileCode: string): string {
   // (not when the file declares a package-level name of the package's: var debug)
   const declaresName = (name: string) => new RegExp(`^(/\\*line [^*]*\\*/)?(var|func|const|type) ${name}\\b`, 'm').test(code);
   const referenced = (pkg: string) => {
-    const name = goPathAliases[pkg] ?? pkg.split('/').pop()!;
+    const name = goQualifier(pkg);
     // (or another file does: the package has one namespace)
     return new RegExp(`(^|[^.\\w])${name}\\.`).test(code) && !declaresName(name) &&
       // (one getSafeName keeps as is: a package's name is renamed apart)
       !(linkedTopNames.has(name) && !dangerousNames.has(name) && !(goPackageIdentifiers.has(name) && !goPackageLocalNames.has(name)));
   };
-  // (a standard package the code no longer references — its use was in a
-  // branch emitted another way — is left out, as Go requires)
+  // (a bridged or standard package the code no longer references — its use was
+  // in a branch emitted another way — is left out, as Go requires)
   const isStd = (pkg: string) => !pkg.split('/')[0].includes('.');
   const imports = [...importedPackages].filter((pkg) => {
-    if (!helperProvidedPackages.has(pkg) && !(isStd(pkg) && pkg !== 'embed' && pkg !== 'C')) return true;
+    if (!helperProvidedPackages.has(pkg) && !hasGoPackage(pkg) && !(isStd(pkg) && pkg !== 'embed' && pkg !== 'C')) return true;
     return referenced(pkg);
   });
   // and a helper package the code uses whose helper another file registered first
@@ -34969,12 +34978,11 @@ function registerGoBuiltinAliases(node: AstNode): void {
 }
 
 function registerGoPackageAliases(node: AstNode, goPkg: string): void {
-  // Real package name from metadata (math/rand/v2 → rand); fall back to the
-  // last path segment for packages without metadata.
-  const info = goPackage(goPkg);
-  const pkgName = info ? info.name : goPkg.split('/').pop()!;
-  // Collision alias (crypto/rand vs math/rand): the emitted qualifier.
-  const qualifier = goPathAliases[goPkg] ?? pkgName;
+  // Real package name from metadata (math/rand/v2 → rand, gopkg.in/yaml.v3 → yaml);
+  // fall back to the sanitized last path segment for packages without metadata.
+  const pkgName = goPackageRealName(goPkg);
+  // Collision-free emitted qualifier (uses goPathAliases or disambiguates).
+  const qualifier = allocateGoQualifier(goPkg);
   goPackageLocalNames.add(pkgName);
   goPackageLocalNames.add(qualifier);
   const named: GoNamedImport[] = [];
@@ -39451,6 +39459,7 @@ type tnFieldPlan struct {
 	missing bool           // no such field (a getter, or nothing)
 	declare bool           // a TypeScript declare field (unset while zero)
 	getter  int            // 1 + the index of its Get_key method (0: none)
+	getFn   func(unsafe.Pointer) interface{} // calls that getter without reflection (nil: use reflection)
 	offset  uintptr
 	field   unsafe.Pointer // the field's type
 	ref     unsafe.Pointer // a pointer to the field's type
@@ -39470,6 +39479,48 @@ func tnTypeKeySlot(t unsafe.Pointer, key string, bits uint) uintptr {
 		h ^= uint64(n) ^ uint64(key[0])<<4 ^ uint64(key[n/2])<<11 ^ uint64(key[n-1])<<18
 	}
 	return uintptr((h * 0x9E3779B97F4A7C15) >> (64 - bits))
+}
+
+// A caller of getter m (a method of a pointer type taking only its receiver)
+// that skips reflect.Value.Call: m.Func is the method's code taking the
+// receiver as its first argument, so it is called as a func of an
+// unsafe.Pointer with the same register layout (one pointer in, a result of
+// the same shape out). Only result types whose shape is known are handled;
+// nil means use reflection
+func tnDirectGetter(m reflect.Method) func(unsafe.Pointer) interface{} {
+	fi := m.Func.Interface()
+	fp := (*[2]unsafe.Pointer)(unsafe.Pointer(&fi))[1]
+	if fp == nil || m.Type.NumIn() != 1 || m.Type.In(0).Kind() != reflect.Pointer {
+		return nil
+	}
+	out := m.Type.Out(0)
+	switch out {
+	case reflect.TypeFor[float64]():
+		f := *(*func(unsafe.Pointer) float64)(unsafe.Pointer(&fp))
+		return func(p unsafe.Pointer) interface{} { return f(p) }
+	case reflect.TypeFor[bool]():
+		f := *(*func(unsafe.Pointer) bool)(unsafe.Pointer(&fp))
+		return func(p unsafe.Pointer) interface{} { return f(p) }
+	case reflect.TypeFor[string]():
+		f := *(*func(unsafe.Pointer) string)(unsafe.Pointer(&fp))
+		return func(p unsafe.Pointer) interface{} { return f(p) }
+	case reflect.TypeFor[interface{}]():
+		return *(*func(unsafe.Pointer) interface{})(unsafe.Pointer(&fp))
+	}
+	switch out.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		// (one pointer word: boxed with the result type's type word, a typed nil included)
+		z := reflect.Zero(out).Interface()
+		tw := (*[2]unsafe.Pointer)(unsafe.Pointer(&z))[0]
+		f := *(*func(unsafe.Pointer) unsafe.Pointer)(unsafe.Pointer(&fp))
+		return func(p unsafe.Pointer) interface{} {
+			var e interface{}
+			w := (*[2]unsafe.Pointer)(unsafe.Pointer(&e))
+			w[0], w[1] = tw, f(p)
+			return e
+		}
+	}
+	return nil
 }
 
 func tnPlanOf(obj interface{}, key string) *tnFieldPlan {
@@ -39508,6 +39559,7 @@ func tnMakeFieldPlan(obj interface{}, key string, t unsafe.Pointer) *tnFieldPlan
 	// (a getter: get x() → Get_x, read when the type has no such field)
 	if m, ok := rt.MethodByName("Get_" + key); ok && m.Type.NumIn() == 1 && m.Type.NumOut() == 1 {
 		p.getter = m.Index + 1
+		p.getFn = tnDirectGetter(m)
 	}
 	st := rt.Elem()
 	var field reflect.StructField
@@ -40031,6 +40083,9 @@ func TnGet(obj interface{}, key string) interface{} {
 			}
 		} else {
 			// a getter (get x() → Get_x), found once per type and key
+			if plan.getFn != nil {
+				return plan.getFn(rv.UnsafePointer())
+			}
 			if plan.getter > 0 {
 				return rv.Method(plan.getter - 1).Call(nil)[0].Interface()
 			}
@@ -44102,6 +44157,8 @@ func tnFuncAdapter(v interface{}, t reflect.Type) interface{} {
 		switch f := v.(type) {
 		case func(...interface{}) interface{}:
 			return func() { f() }
+		case func(...interface{}):
+			return func() { f() }
 		case func() interface{}:
 			return func() { f() }
 		case func(interface{}):
@@ -44128,6 +44185,8 @@ func tnFuncAdapter(v interface{}, t reflect.Type) interface{} {
 		switch f := v.(type) {
 		case func():
 			return func(interface{}) { f() }
+		case func(...interface{}):
+			return func(a interface{}) { f(a) }
 		case func(...interface{}) interface{}:
 			return func(a interface{}) { f(a) }
 		case func(interface{}) interface{}:
@@ -44161,6 +44220,8 @@ func tnFuncAdapter(v interface{}, t reflect.Type) interface{} {
 			return func(a interface{}) interface{} { return f(a, nil) }
 		case func(...interface{}) interface{}:
 			return func(a interface{}) interface{} { return f(a) }
+		case func(...interface{}):
+			return func(a interface{}) interface{} { f(a); return nil }
 		case func(interface{}, ...interface{}) interface{}:
 			return func(a interface{}) interface{} { return f(a) }
 		case func(string) interface{}:
@@ -44508,12 +44569,59 @@ func tnEmptySliceAliasFor(list *[]interface{}, dst reflect.Type) (reflect.Value,
 	return tnEmptySliceAlias(uintptr(unsafe.Pointer(list)), (*byte)(unsafe.Pointer(list)), dst)
 }
 
+// (the planned conversions stay in this small frame: the rest of the
+// conversion has a large one, and a fresh async goroutine's stack would grow
+// to fit it on every call)
 func TnConvertDynamic(v interface{}, t reflect.Type) (reflect.Value, bool) {
-	if v != nil {
-		if p := tnConvPlanOf(v, t); p.ok && (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1] != nil {
-			return p.convert(v), true
+	if v == nil {
+		return reflect.Zero(t), true
+	}
+	// (the identities, without a plan: a value already of the type, any value
+	// into an any, a scalar into a pointer to its type — as the slow path does
+	// them when no custom converter claims the type)
+	vt, tt := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[0], (*[2]unsafe.Pointer)(unsafe.Pointer(&t))[1]
+	if vt == tt || tt == tnAnyTypeWord {
+		if _, custom := tnTypeConverters[t]; !custom {
+			if _, isNull := v.(interface{ TnIsNullValue() }); !isNull || tt == tnAnyTypeWord {
+				return reflect.ValueOf(v), true
+			}
+		}
+	} else if vt == tnBoolTypeWord || vt == tnFloatTypeWord || vt == tnStringTypeWord {
+		if t.Kind() == reflect.Pointer {
+			if e := t.Elem(); (*[2]unsafe.Pointer)(unsafe.Pointer(&e))[1] == vt {
+				_, custom := tnTypeConverters[t]
+				_, customElem := tnTypeConverters[e]
+				if !custom && !customElem {
+					p := reflect.New(e)
+					p.Elem().Set(reflect.ValueOf(v))
+					return p, true
+				}
+			}
 		}
 	}
+	if t.Kind() == reflect.Func && (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1] != nil {
+		// (a callback of a plain shape: tnFuncAdapter's wrapper, as the slow path makes it)
+		if _, custom := tnTypeConverters[t]; !custom {
+			if w := tnFuncAdapter(v, t); w != nil {
+				return reflect.ValueOf(w), true
+			}
+		}
+	}
+	if p := tnConvPlanOf(v, t); p.ok && (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1] != nil {
+		return p.convert(v), true
+	}
+	return tnConvertDynamicSlow(v, t)
+}
+
+// The type words of interface{}, bool, float64 and string (TnConvertDynamic's identities)
+var tnAnyTypeWord, tnBoolTypeWord, tnFloatTypeWord, tnStringTypeWord = tnTypeWordOf(reflect.TypeFor[interface{}]()),
+	tnTypeWordOf(reflect.TypeFor[bool]()), tnTypeWordOf(reflect.TypeFor[float64]()), tnTypeWordOf(reflect.TypeFor[string]())
+
+func tnTypeWordOf(t reflect.Type) unsafe.Pointer {
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&t))[1]
+}
+
+func tnConvertDynamicSlow(v interface{}, t reflect.Type) (reflect.Value, bool) {
 	if _, isNull := v.(interface{ TnIsNullValue() }); isNull && t.Kind() != reflect.Interface {
 		v = nil
 	}
@@ -45983,15 +46091,16 @@ func tnStrIndexOf(s string) *tnStrIdx {
 		return c
 	}
 	if len(s) < 4096 {
+		// (a short ASCII string needs no index at all: code points are bytes, and
+		// the scan is a few word loads — cheaper than an entry per string, and
+		// than the two cache misses of looking one up for a fresh slice)
+		if len(s) <= 256 && tnStrIsASCII(s) {
+			return tnStrIdxASCII
+		}
 		slot := tnStrSlot(p, len(s))
 		if c := tnStrCacheGet(slot, p, len(s)); c != nil {
 			tnStrIdxLast.Store(c)
 			return c
-		}
-		// (a short ASCII string needs no index at all: code points are bytes, and
-		// the scan is a few vectorized loads — cheaper than an entry per string)
-		if len(s) < 32 && tnStrIsASCII(s) {
-			return tnStrIdxASCII
 		}
 		c := &tnStrIdx{p: p, n: len(s), ascii: tnStrIsASCII(s)}
 		if !c.ascii {
@@ -53607,13 +53716,48 @@ func TnStartAsync(body func()) {
 	tnStartLends++
 	tnLendStack = append(tnLendStack, tnLend{ch: yielded, isStart: true})
 	ctx := tnAsyncCtx
-	go func() {
+	job := func() {
 		defer tnRelease()
 		tnAsyncCtx = ctx
 		body()
-	}()
+	}
+	tnAsyncIdleMu.Lock()
+	if n := len(tnAsyncIdle); n > 0 {
+		w := tnAsyncIdle[n-1]
+		tnAsyncIdle[n-1] = nil
+		tnAsyncIdle = tnAsyncIdle[:n-1]
+		tnAsyncIdleMu.Unlock()
+		w.jobs <- job
+	} else {
+		tnAsyncIdleMu.Unlock()
+		go (&tnAsyncWorker{jobs: make(chan func(), 1)}).run(job)
+	}
 	<-yielded
 	tnAsyncCtx = ctx
+}
+
+// A goroutine that ran an async body, kept idle for the next one: a new
+// goroutine starts with a small stack that deep call chains grow by copying
+// it, and a reused one has grown already
+type tnAsyncWorker struct{ jobs chan func() }
+
+var tnAsyncIdleMu sync.Mutex
+var tnAsyncIdle []*tnAsyncWorker
+
+const tnAsyncIdleMax = 64
+
+func (w *tnAsyncWorker) run(job func()) {
+	for {
+		job()
+		tnAsyncIdleMu.Lock()
+		if len(tnAsyncIdle) >= tnAsyncIdleMax {
+			tnAsyncIdleMu.Unlock()
+			return
+		}
+		tnAsyncIdle = append(tnAsyncIdle, w)
+		tnAsyncIdleMu.Unlock()
+		job = <-w.jobs
+	}
 }
 
 // Yields from an async generator: releases the JS baton if the consumer isn't
@@ -56295,11 +56439,15 @@ function goNewTarget(node: AstNode): { path: string; typeName: string; qualifier
   if (isIdentifier(ctor)) {
     const qualified = goMemberOf(ctor.text);
     if (!qualified) return null;
+    const split = splitGoMember(qualified);
+    if (split && goPackage(split.path)?.types[split.member]) {
+      return { path: split.path, typeName: split.member, qualifier: goQualifier(split.path) };
+    }
     const dot = qualified.indexOf('.');
     if (dot < 0) return null;
     const qualifier = qualified.slice(0, dot);
     const typeName = qualified.slice(dot + 1);
-    for (const path of Object.keys(goStdlib)) {
+    for (const path of allGoPaths()) {
       if (goQualifier(path) === qualifier && goPackage(path)?.types[typeName]) {
         return { path, typeName, qualifier };
       }
@@ -56475,12 +56623,25 @@ function visitImportDeclaration(node: AstNode): string {
     return '';
   }
 
-  // Go standard library: `import { Println } from 'go:fmt'` → import "fmt"
+  // Go standard library & installed third-party Go libraries:
+  // `import { Println } from 'go:fmt'` → import "fmt"
+  // `import * as uuid from 'go:github.com/google/uuid'` → import "github.com/google/uuid"
   if (moduleSpec.startsWith('go:')) {
     const goPkg = moduleSpec.slice(3);
     // go:builtin is virtual (ref/chan/GoError): no Go import, just aliases.
     if (goPkg === 'builtin') {
       registerGoBuiltinAliases(node);
+      return '';
+    }
+    if (Object.hasOwn(goExcluded, goPkg)) {
+      reportError(node, `Go package 'go:${goPkg}' is not supported: ${goExcluded[goPkg]}`);
+      return '';
+    }
+    if (!hasGoPackage(goPkg) && goPkg.split('/')[0].includes('.')) {
+      reportError(
+        node,
+        `Go package '${goPkg}' is not installed. Run: typenative --install-lib ${goPkg}`
+      );
       return '';
     }
     // Side-effect import (`import 'go:time/tzdata'`): blank Go import
@@ -56489,6 +56650,7 @@ function visitImportDeclaration(node: AstNode): string {
       return '';
     }
     importedPackages.add(goPkg);
+    goBridgeActive = true;
     registerGoPackageAliases(node, goPkg);
     return '';
   }
@@ -56525,10 +56687,10 @@ function visitImportDeclaration(node: AstNode): string {
 // Rewrites path-qualified names outside string literals and comments, and
 // imports their packages.
 function localizeGoPaths(code: string): string {
-  if (code.indexOf('/') < 0) return code;
+  if (!goBridgeActive || code.indexOf('/') < 0) return code;
   // String/rune literals and line comments match first and pass through
   return code.replace(
-    /"(?:[^"\\\n]|\\.)*"|`[^`]*`|'(?:[^'\\\n]|\\.)*'|\/\/[^\n]*|\b([a-z][a-z0-9_]*(?:\/[a-z0-9_]+)+)\./g,
+    /"(?:[^"\\\n]|\\.)*"|`[^`]*`|'(?:[^'\\\n]|\\.)*'|\/\/[^\n]*|\b([a-z][a-z0-9._-]*(?:\/[A-Za-z0-9._-]+)+)\./g,
     (match: string, path: string) => {
       if (!path || !hasGoPackage(path)) return match;
       ensureGoQualifier(path);
@@ -56553,7 +56715,10 @@ function referencesQualifier(code: string, name: string): boolean {
 
 function goImportLine(pkg: string): string {
   const alias = goPathAliases[pkg];
-  return alias ? `import ${alias} "${pkg}"` : `import "${pkg}"`;
+  if (alias) return `import ${alias} "${pkg}"`;
+  const qualifier = goQualifier(pkg);
+  const realName = goPackageRealName(pkg);
+  return qualifier !== realName ? `import ${qualifier} "${pkg}"` : `import "${pkg}"`;
 }
 
 // Records the type of a variable introduced by a loop or binding

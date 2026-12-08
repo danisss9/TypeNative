@@ -68,6 +68,32 @@ export interface GoPackageInfo {
 }
 
 const packageCache: Record<string, GoPackageInfo | null> = {};
+const goExternalLibs: Record<string, string> = {};
+
+// Replace the active external (third-party) Go library metadata map for a
+// compilation run, clearing any cached parsed entries for affected paths.
+export function setExternalGoLibs(libs: Record<string, string>): void {
+  for (const key of Object.keys(goExternalLibs)) {
+    delete goExternalLibs[key];
+    delete packageCache[key];
+  }
+  for (const key of Object.keys(libs)) {
+    goExternalLibs[key] = libs[key];
+    delete packageCache[key];
+  }
+}
+
+export function isStdGoPackage(path: string): boolean {
+  return path in goStdlib;
+}
+
+export function hasExternalGoLibs(): boolean {
+  return Object.keys(goExternalLibs).length > 0;
+}
+
+export function externalGoPaths(): string[] {
+  return Object.keys(goExternalLibs);
+}
 
 function unesc(s: string): string {
   let out = '';
@@ -130,11 +156,15 @@ function parseResults(s: string): string[] {
 export function goPackage(path: string): GoPackageInfo | null {
   if (path in packageCache) return packageCache[path];
   // `in`, not `=== undefined`: natively a missing key reads as ''
-  if (!(path in goStdlib)) {
+  let raw = '';
+  if (path in goStdlib) {
+    raw = goStdlib[path];
+  } else if (path in goExternalLibs) {
+    raw = goExternalLibs[path];
+  } else {
     packageCache[path] = null;
     return null;
   }
-  const raw = goStdlib[path];
   const info: GoPackageInfo = { path, name: path, funcs: {}, types: {}, consts: {}, vars: {} };
   for (const line of raw.split('\n')) {
     if (!line) continue;
@@ -209,14 +239,18 @@ export function goPackage(path: string): GoPackageInfo | null {
   return info;
 }
 
-// Whether a package path has bridge metadata.
+// Whether a package path has bridge metadata (stdlib or installed external lib).
 export function hasGoPackage(path: string): boolean {
-  return path in goStdlib;
+  return path in goStdlib || path in goExternalLibs;
 }
 
 // All known package paths (for resolving cross-package type references).
 export function allGoPaths(): string[] {
-  return Object.keys(goStdlib);
+  const paths = Object.keys(goStdlib);
+  for (const key of Object.keys(goExternalLibs)) {
+    if (!(key in goStdlib)) paths.push(key);
+  }
+  return paths;
 }
 
 // Package path of an emitted qualifier ('dwarf' → 'debug/dwarf'), bound by

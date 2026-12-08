@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/danisss9/typenative/golibgen/gogen"
 )
 
 func main() {
@@ -38,7 +40,7 @@ func run() error {
 	fset := token.NewFileSet()
 	imp := importer.ForCompiler(fset, "source", nil)
 
-	var models []pkgModel
+	var models []gogen.PkgModel
 	for _, p := range pkgs {
 		tpkg, err := imp.Import(p)
 		if err != nil {
@@ -48,12 +50,12 @@ func run() error {
 		if isExcluded(tpkg.Path()) {
 			continue
 		}
-		models = append(models, extractPackage(tpkg, p))
+		models = append(models, gogen.ExtractPackage(tpkg, p))
 	}
-	sort.Slice(models, func(i, j int) bool { return models[i].path < models[j].path })
+	sort.Slice(models, func(i, j int) bool { return models[i].Path < models[j].Path })
 
-	dts := renderDTS(models)
-	genTS := renderGenTS(models)
+	dts := gogen.RenderStdlibDTS(models)
+	genTS := gogen.RenderStdlibTS(models)
 
 	if err := os.WriteFile(filepath.Join(root, "types", "typenative-go.d.ts"), []byte(dts), 0644); err != nil {
 		return err

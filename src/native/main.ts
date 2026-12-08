@@ -4,7 +4,7 @@
 // parser process), and interactive prompts use the transpilable sync stdin module.
 
 import path from 'node:path';
-import { run, createProject, addPlatformConfig, parseCliArgs, usage, checkEnvironment } from '../index.js';
+import { run, createProject, addPlatformConfig, installLib, parseCliArgs, usage, checkEnvironment } from '../index.js';
 import { ask, askMultiline, confirm } from '../prompt.js';
 import { VERSION } from '../version.js';
 import { createAstParser } from '../parse-ast.js';
@@ -27,6 +27,12 @@ import { createVendorTs } from './ts-vendor.ts';
   }
   if (args.addTarget) {
     addPlatformConfig(args);
+    return;
+  }
+  if (args.installLib) {
+    const packageDir = path.join(path.dirname(path.resolve(process.execPath || process.argv[0])), '..');
+    const golibgenDir = path.join(packageDir, 'golibgen');
+    installLib(args, golibgenDir);
     return;
   }
   const scriptMode = args.script;

@@ -1,6 +1,6 @@
 # Go Interoperability (`go:*`)
 
-TypeNative lets you import any Go standard library package directly from TypeScript using the `go:` import prefix. The full Go standard library is declared for TypeScript type-checking in [types/typenative-go.d.ts](../types/typenative-go.d.ts) (included via `"types": ["typenative/go"]` in `tsconfig.json`), with 154 packages probed in [conformance.md](../conformance.md#go-bridges-gostar).
+TypeNative lets you import any Go standard library package — or any pure-Go third-party library installed with `--install-lib` — directly from TypeScript using the `go:` import prefix. The full Go standard library is declared for TypeScript type-checking in [types/typenative-go.d.ts](../types/typenative-go.d.ts) (included via `"types": ["typenative/go"]` in `tsconfig.json`), with 154 packages probed in [conformance.md](../conformance.md#go-bridges-gostar).
 
 ## Basic Usage
 
@@ -116,6 +116,40 @@ Rules for `embed.*`:
 ### Coverage (`go:runtime/coverage`)
 
 Build with `--cover` to enable Go coverage counters (`-cover -covermode=atomic`) and access `go:runtime/coverage` APIs at runtime. Set `GOCOVERDIR` to write coverage profiles on exit.
+
+## Third-Party Go Libraries (`--install-lib`)
+
+Install any pure-Go library (no cgo) into your TypeNative project with `--install-lib`:
+
+```sh
+npx typenative --install-lib github.com/google/uuid
+npx typenative --install-lib gopkg.in/yaml.v3@v3.0.1
+```
+
+Then import it using the `go:` prefix just like the Go standard library:
+
+```ts
+import * as uuid from 'go:github.com/google/uuid';
+import * as yaml from 'go:gopkg.in/yaml.v3';
+
+const id = uuid.NewString();
+console.log(id);
+
+const node = new yaml.Node();
+```
+
+### What `--install-lib` Generates
+
+- `types/go/<import-path>.d.ts` — Per-package TypeScript declarations (`declare module 'go:<import-path>'`), automatically picked up by TypeNative's default `tsconfig.json` (`"include": ["**/*.ts"]`) and VS Code IntelliSense.
+- `.typenative/go/go.mod` & `.typenative/go/go.sum` — Managed Go module requirements and checksums (resolved through Go's standard module cache at build time and merged cleanly with TypeNative's internal `govendor/` modules).
+- `.typenative/go/libs.json` — Manifest of installed packages (run bare `typenative --install-lib` after `git clone` to restore/regenerate declarations and metadata).
+- `.typenative/go/metadata.json` — Compact bridge metadata loaded automatically by the TypeNative compiler.
+
+### Subpackages & Transitive Types
+
+- Passing a module root that has no `.go` files at the root (such as `golang.org/x/sync`) automatically expands to all non-internal library subpackages. You can also pass `<module>/...` explicitly.
+- If an installed library's exported API references types from another non-stdlib Go module (for example, `github.com/spf13/cobra` referencing `github.com/spf13/pflag`), TypeNative automatically generates `.d.ts` declarations and bridge metadata for those transitive API packages as well.
+- Pure-Go libraries only: packages that require cgo (`import "C"`) are rejected at `--install-lib` time so builds remain cross-compilable across desktop, Android, and iOS.
 
 ## Unavailable Go Packages (`🚫`)
 

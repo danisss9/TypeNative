@@ -11,7 +11,7 @@ Welcome to the **TypeNative** documentation. TypeNative is a TypeScript-to-Go tr
 | Document | Description |
 | --- | --- |
 | [Getting Started](getting-started.md) | Requirements, installation, quick start, project scaffolding (`--new`), and `tsconfig.json` setup. |
-| [CLI Reference](cli.md) | Complete command-line reference: build modes, cross-compilation (`--target`), release builds, `--gui`, `--emit-go`, `--sea-config`, `--profile`, `--cover`, and diagnostics. |
+| [CLI Reference](cli.md) | Complete command-line reference: build modes, `--install-lib`, cross-compilation (`--target`), release builds, `--gui`, `--emit-go`, `--sea-config`, `--profile`, `--cover`, and diagnostics. |
 | [Language Guide](language-guide.md) | Supported TypeScript syntax and semantics, TypeScript-to-Go type mappings, npm package imports, and known limitations. |
 
 ### Library Reference
@@ -20,7 +20,7 @@ Welcome to the **TypeNative** documentation. TypeNative is a TypeScript-to-Go tr
 | --- | --- |
 | [Standard Library & Web Globals](standard-library.md) | Built-in JavaScript types (`Array`, `Object`, `String`, `Map`, `Set`, `Promise`, `Date`, `RegExp`, `Temporal`, `Intl`, `WebAssembly`, …) and Web APIs (`fetch`, `WebSocket`, `URLPattern`, Streams, `Blob`, `FormData`, …). |
 | [Node.js Built-in Modules (`node:*`)](node-builtins.md) | Reference for all supported `node:*` modules (`fs`, `path`, `http`, `http2`, `crypto`, `sqlite`, `ffi`, `wasi`, `test`, `worker_threads`, `sea`, …), event-loop model, and runtime notes. |
-| [Go Interoperability (`go:*`)](go-interop.md) | Calling Go standard library packages directly from TypeScript, type conversions, `GoError`, channels, out-params, Go interfaces, and `//go:embed`. |
+| [Go Interoperability (`go:*`)](go-interop.md) | Calling Go standard library and third-party Go libraries (`--install-lib` with automatic `.d.ts` generation), type conversions, `GoError`, channels, out-params, Go interfaces, and `//go:embed`. |
 | [Desktop Apps (`@webviewjs/webview`)](desktop-webview.md) | Building native GUI applications with embedded WebView2 (Windows), WKWebView (macOS), WebKitGTK (Linux), or browser app mode, plus IPC, menus, tray icons, notifications, and custom protocols. |
 | [Android WebView Apps (`@webviewjs/webview`)](android-webview.md) | Compiling `@webviewjs/webview` apps into Android Studio / Gradle projects (`--emit-android`) and signed APKs (`--output app.apk`) with zero CGO / NDK. |
 | [iOS WebView Apps (`@webviewjs/webview`)](ios-webview.md) | Compiling `@webviewjs/webview` apps into Xcode projects (`--emit-ios`) and `.ipa` / `.app` bundles (`--output app.ipa`) powered by `WKWebView` + in-process Go `c-archive`. |

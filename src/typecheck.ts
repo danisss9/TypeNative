@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { TypeCheckDiagnostic } from './index.js';
 import type { TsCompiler } from './parse-ast.js';
+import { discoverProjectGoDts, findGoLibsRoot } from './go/libs.js';
 
 // The bundled declarations that replace the default lib (types/ in the package)
 const TYPENATIVE_TYPES = ['typenative.d.ts', 'typenative-go.d.ts', 'typenative-npm.d.ts'];
@@ -102,7 +103,9 @@ export function createTypeChecker(
   function getContext(entryDir: string, typesDir: string): { ctx: CachedContext | null; errors: TypeCheckDiagnostic[] } {
     ensureLibDir();
     const configPath: string | undefined = ts.findConfigFile(entryDir, (p: string) => ts.sys.fileExists(p));
-    const key = configPath ?? `default:${typesDir}`;
+    const goLibsRoot = findGoLibsRoot(entryDir);
+    const extraGoDts = goLibsRoot ? discoverProjectGoDts(goLibsRoot) : [];
+    const key = `${configPath ?? `default:${typesDir}`}::${extraGoDts.join('|')}`;
     const cached = contextCache.get(key);
     if (cached) return { ctx: cached, errors: [...cached.configErrors] };
 
@@ -158,6 +161,20 @@ export function createTypeChecker(
       };
       for (let i = 0; i < TYPENATIVE_TYPES.length; i++) {
         dtsRoots.push(path.join(typesDir, TYPENATIVE_TYPES[i]));
+      }
+    }
+
+    if (extraGoDts.length > 0) {
+      const seenDts = new Set<string>();
+      for (let i = 0; i < dtsRoots.length; i++) {
+        seenDts.add(path.resolve(dtsRoots[i]).split('\\').join('/').toLowerCase());
+      }
+      for (let i = 0; i < extraGoDts.length; i++) {
+        const norm = path.resolve(extraGoDts[i]).split('\\').join('/').toLowerCase();
+        if (!seenDts.has(norm)) {
+          seenDts.add(norm);
+          dtsRoots.push(extraGoDts[i]);
+        }
       }
     }
 

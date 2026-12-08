@@ -30,6 +30,15 @@ import {
   sanitizeProductName
 } from './ios.js';
 import { discoverCapacitorPlugins, extractStaticProtocolSchemes } from './capacitor.js';
+import {
+  compareGoSemver,
+  findGoLibsRoot,
+  goLibsWorkspaceDir,
+  installGoLibs,
+  loadExternalGoMetadata,
+  normalizeGoVersion,
+  parseGoModRequires
+} from './go/libs.js';
 
 // A type error; file is absolute or relative to the working directory, line
 // and column are 1-based (0 for errors without a position)
@@ -153,6 +162,8 @@ export interface CliArgs {
   version: boolean;
   newProject: boolean;
   addTarget: string | null;
+  installLib: boolean;
+  installLibs: string[];
   skipChecks: boolean;
   skipInstall: boolean;
   script: boolean;
@@ -198,6 +209,8 @@ Options:
   --output <file>        Where to write the executable (or .apk / .ipa / .app)
   --script               Build and run the program (prompts for code without --source)
   --new                  Create a new TypeNative project (checks Node.js/Go, runs npm install)
+  --install-lib [pkg]    Install a third-party Go library and generate its .d.ts types
+                         (e.g. github.com/google/uuid or gopkg.in/yaml.v3@v3.0.1; omit to sync)
   --skip-checks          Skip Node.js and Go version checks
   --skip-install         Skip running npm install (for --new)
   --target <os/arch>     Cross-compile, e.g. linux/amd64, linux/arm64, darwin/arm64,
@@ -230,6 +243,7 @@ Options:
 Examples:
   typenative --source main.ts --output bin/app
   typenative main.ts --script
+  typenative --install-lib github.com/google/uuid
   typenative --source main.ts --output app-linux --target linux/arm64 --release
   typenative add android
   typenative add ios
@@ -247,6 +261,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
     version: false,
     newProject: false,
     addTarget: null,
+    installLib: false,
+    installLibs: [],
     skipChecks: false,
     skipInstall: false,
     script: false,
@@ -304,6 +320,15 @@ export function parseCliArgs(argv: string[]): CliArgs {
     if (arg === '-h' || arg === '--help') args.help = true;
     else if (arg === '-v' || arg === '--version') args.version = true;
     else if (arg === '--new') args.newProject = true;
+    else if (arg === '--install-lib') {
+      args.installLib = true;
+      if (value !== null) {
+        if (value.trim() !== '') args.installLibs.push(value.trim());
+      } else if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        i++;
+        args.installLibs.push(argv[i]);
+      }
+    }
     else if (arg === '--skip-checks') args.skipChecks = true;
     else if (arg === '--skip-install') args.skipInstall = true;
     else if (arg === '--script') args.script = true;
@@ -538,10 +563,28 @@ function writeGoMod(modules: GoModule[], goVersion: string, outDir: string): voi
   let replaces = '';
   for (const mod of modules) {
     requires += `\t${mod.path} ${mod.version}\n`;
-    replaces += `\t${mod.path} => ${mod.dir}\n`;
+    if (mod.dir) replaces += `\t${mod.path} => ${mod.dir}\n`;
   }
-  const deps = modules.length > 0 ? `\nrequire (\n${requires})\n\nreplace (\n${replaces})\n` : '';
-  fs.writeFileSync(path.join(outDir, 'go.mod'), `module tnapp\n\ngo ${goVersion}\n${deps}`);
+  let deps = '';
+  if (requires !== '') deps += `\nrequire (\n${requires})\n`;
+  if (replaces !== '') deps += `\nreplace (\n${replaces})\n`;
+  fs.writeFileSync(path.join(outDir, 'go.mod'), `module tnapp\n\ngo ${normalizeGoVersion(goVersion)}\n${deps}`);
+}
+
+export function installLib(args: CliArgs, golibgenDir: string): void {
+  if (!args.skipChecks) {
+    const goError = checkGo(null);
+    if (goError) {
+      console.error(`error: ${goError}`);
+      process.exit(1);
+    }
+  }
+  installGoLibs(args.installLibs, {
+    cwd: process.cwd(),
+    golibgenDir,
+    minGoVersion: `${MIN_GO_MAJOR}.${MIN_GO_MINOR}`,
+    runCommand
+  });
 }
 
 // Run a command and capture its output. Uses Node's spawnSync under Node and a
@@ -814,12 +857,18 @@ export function run(opts: RunOptions): void {
       if (!opts.allowJs && typeErrors.some((d) => d.code === UNTYPED_MODULE)) {
         console.error('\nplain JavaScript modules without a .d.ts need --allow-js (they compile to slower, untyped code)');
       }
+      if (typeErrors.some((d) => d.code === 2307 && d.message.includes("'go:"))) {
+        console.error('\nhint: install third-party Go libraries with: typenative --install-lib <module-or-package>');
+      }
       console.error(`\n${plural(typeErrors.length, 'type error')} (--no-typecheck skips the check)`);
       process.exit(1);
     }
   }
 
   const sourceDir = sourcePath ? path.dirname(path.resolve(sourcePath)) : null;
+  const goLibsRoot = findGoLibsRoot(sourceDir ?? process.cwd());
+  const goExternalLibs = goLibsRoot ? loadExternalGoMetadata(goLibsRoot) : {};
+  const externalPkgPaths = Object.keys(goExternalLibs);
   // Node's platform names are GOOS names, except win32; OS-specific runtime
   // helpers follow the --target
   const goos: string = platform() === 'win32' ? 'windows' : platform();
@@ -838,7 +887,8 @@ export function run(opts: RunOptions): void {
     fileName: displayPath(entryPath),
     goFile: goFile,
     goos: targetOs,
-    cwd: process.cwd().split('\\').join('/')
+    cwd: process.cwd().split('\\').join('/'),
+    goExternalLibs: externalPkgPaths.length > 0 ? goExternalLibs : undefined
   };
   // Untyped JavaScript (no .d.ts) imported without --allow-js, and the
   // untyped JavaScript files compiled with it (each gets a warning)
@@ -1003,7 +1053,7 @@ export function run(opts: RunOptions): void {
   }
   if (sourceDir) copyEmbeds(sourceDir, transpileResult.embeds, outDir);
 
-  // Third-party Go modules the program imports (see vendorGoModules)
+  // Third-party Go modules the program imports (govendor + user-installed Go libs)
   const generated: string[] = [transpileResult.main];
   for (const content of transpileResult.files.values()) generated.push(content);
   const modules: GoModule[] = [];
@@ -1018,6 +1068,36 @@ export function run(opts: RunOptions): void {
   // doesn't vendor golang.org/x/net itself
   if (generated.some((content) => xNetImport.test(content)) && !modules.some((mod) => mod.path === 'golang.org/x/net')) {
     modules.push(vendorXNet(outDir));
+  }
+  const usesExternalGoLib =
+    goLibsRoot !== null &&
+    externalPkgPaths.length > 0 &&
+    generated.some((content) => externalPkgPaths.some((p) => content.includes(`"${p}"`)));
+  if (usesExternalGoLib && goLibsRoot !== null) {
+    const wsDir = goLibsWorkspaceDir(goLibsRoot);
+    const parsedExt = parseGoModRequires(path.join(wsDir, 'go.mod'));
+    if (parsedExt.goVersion && compareGoSemver(parsedExt.goVersion, goVersion) > 0) {
+      goVersion = parsedExt.goVersion;
+    }
+    for (const ext of parsedExt.modules) {
+      let existingIdx = -1;
+      for (let i = 0; i < modules.length; i++) {
+        if (modules[i].path === ext.path) {
+          existingIdx = i;
+          break;
+        }
+      }
+      if (existingIdx < 0) {
+        modules.push({ path: ext.path, version: ext.version, dir: '' });
+      } else if (compareGoSemver(ext.version, modules[existingIdx].version) > 0) {
+        // User library needs a newer version than govendor: use module cache + go.sum
+        modules[existingIdx] = { path: ext.path, version: ext.version, dir: '' };
+      }
+    }
+    const extGoSum = path.join(wsDir, 'go.sum');
+    if (fs.existsSync(extGoSum)) {
+      fs.copyFileSync(extGoSum, path.join(outDir, 'go.sum'));
+    }
   }
   writeGoMod(modules, goVersion, outDir);
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/danisss9/typenative/golibgen/gogen"
 )
 
 // Rewrite the Go bridges table in conformance.md between
@@ -366,7 +368,7 @@ var probeMap = map[string][]string{
 	"runtime/coverage": {"lib-go-coverage.ts"},
 }
 
-func updateConformance(root string, models []pkgModel) error {
+func updateConformance(root string, models []gogen.PkgModel) error {
 	mdPath := filepath.Join(root, "conformance.md")
 	data, err := os.ReadFile(mdPath)
 	if err != nil {
@@ -385,12 +387,12 @@ func updateConformance(root string, models []pkgModel) error {
 	b.WriteString("\n| Module | Status | Probe | Notes |\n")
 	b.WriteString("| ------ | :----: | ----- | ----- |\n")
 	// Sort by path for determinism.
-	sort.Slice(models, func(i, j int) bool { return models[i].path < models[j].path })
+	sort.Slice(models, func(i, j int) bool { return models[i].Path < models[j].Path })
 	for _, m := range models {
 		// Probes: the exact file, or a covering multi-package probe.
-		candidates := append([]string{probeName(m.path)}, probeMap[m.path]...)
+		candidates := append([]string{probeName(m.Path)}, probeMap[m.Path]...)
 		probeCell := "—"
-		notes := moduleNotes[m.path]
+		notes := moduleNotes[m.Path]
 		for _, probe := range candidates {
 			if _, err := os.Stat(filepath.Join(root, "conformance", probe)); err == nil {
 				probeCell = fmt.Sprintf("[%s](conformance/%s)", probe, probe)
@@ -398,9 +400,9 @@ func updateConformance(root string, models []pkgModel) error {
 			}
 		}
 		if probeCell == "—" {
-			fmt.Fprintf(os.Stderr, "warning: go:%s is bridged but no probe covers it\n", m.path)
+			fmt.Fprintf(os.Stderr, "warning: go:%s is bridged but no probe covers it\n", m.Path)
 		}
-		fmt.Fprintf(&b, "| `go:%s` | ✅ | %s | %s |\n", m.path, probeCell, notes)
+		fmt.Fprintf(&b, "| `go:%s` | ✅ | %s | %s |\n", m.Path, probeCell, notes)
 	}
 	// Excluded packages.
 	for _, p := range []string{"plugin", "unsafe", "runtime/race", "runtime/cgo"} {

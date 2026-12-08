@@ -147,7 +147,7 @@ return [
         ['bolt', 'Start instantly', 'No runtime to boot and no JIT to warm up. A hello world starts in about 5 ms instead of 58 ms, which you feel in every CLI invocation.'],
         ['gauge', 'Run faster', 'Compiled ahead of time to machine code through Go. Recursive <code>fib(35)</code> runs about 2× faster than Node, and hashing a directory tree about 3× faster.'],
         ['braces', 'Keep your TypeScript', 'Same syntax, same types, and Node’s own APIs (<code>node:fs</code>, <code>node:http</code>, <code>node:crypto</code>…) with Node’s signatures. The examples run unchanged under both.'],
-        ['plug', 'Reach into Go', 'Import any Go package directly, as in <code>import { Println } from \'go:fmt\'</code>, when you need something Node doesn’t have.'],
+        ['plug', 'Reach into Go', 'Import any Go stdlib package directly (<code>go:fmt</code>), or install third-party pure-Go libraries with <code>--install-lib</code> and automatic <code>.d.ts</code> types.'],
         ['shield', 'Know what works', 'Type errors and unsupported syntax are reported against your <code>.ts</code> lines before anything builds, and every feature has a runnable probe.'],
     ],
 
@@ -230,16 +230,16 @@ return [
 
     'goSample' => [
         'title' => 'Call Go directly',
-        'text' => 'Any Go package is one import away, with Go types mapped to TypeScript.',
+        'text' => 'Import Go’s standard library directly, or install third-party pure-Go modules with --install-lib for automatic .d.ts types.',
         'code' => <<<'TS'
             import { Println, Sprintf } from 'go:fmt';
-            import { ToUpper } from 'go:strings';
             import * as runtime from 'go:runtime';
+            import * as uuid from 'go:github.com/google/uuid';
 
-            Println(Sprintf('Hello, %s!', ToUpper('gophers')));
+            Println(Sprintf('id: %s', uuid.NewString()));
             Println('built for', runtime.GOOS + '/' + runtime.GOARCH);
             TS,
-        'output' => "Hello, GOPHERS!\nbuilt for windows/amd64",
+        'output' => "id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\nbuilt for windows/amd64",
     ],
     'guiSample' => [
         'title' => 'Desktop & mobile apps',
@@ -268,11 +268,11 @@ return [
     ],
     'docs' => [
         ['docs/getting-started.md', 'Getting started', 'Install, quick start, project setup'],
-        ['docs/cli.md', 'CLI reference', 'Build modes, targets, --emit-go, profiling'],
+        ['docs/cli.md', 'CLI reference', 'Build modes, --install-lib, targets, --emit-go, profiling'],
         ['docs/language-guide.md', 'Language guide', 'Supported syntax and type mappings'],
         ['docs/standard-library.md', 'Standard library', 'JS built-ins and Web APIs'],
         ['docs/node-builtins.md', 'Node.js built-ins', 'Every node:* module and the event loop'],
-        ['docs/go-interop.md', 'Go interop', 'go:* imports, channels, //go:embed'],
+        ['docs/go-interop.md', 'Go interop', 'go:* imports, --install-lib, channels, //go:embed'],
         ['docs/desktop-webview.md', 'Desktop apps', 'Windows, menus, tray icons, IPC'],
         ['docs/android-webview.md', 'Android apps', 'APKs, Gradle projects, Capacitor & Cordova'],
         ['docs/ios-webview.md', 'iOS apps', 'Xcode projects, SPM/CocoaPods, Capacitor & Cordova'],
@@ -291,6 +291,10 @@ return [
         [
             'Is it always faster than Node.js?',
             'No. The clearest wins are startup (about 10×) and memory (about a seventh of Node’s for a desktop app). Long-running hot loops over very dynamic code, such as <code>any</code>-typed values or class accessors, can be slower than V8’s JIT. The <a href="' . e(Site::repo('performance/')) . '">performance probes</a> track which paths are faster and which are slower.',
+        ],
+        [
+            'Can I use third-party Go libraries?',
+            'Yes. Run <code>npx typenative --install-lib github.com/google/uuid</code> (or pin a version like <code>gopkg.in/yaml.v3@v3.0.1</code>) to install any pure-Go library and automatically generate <code>.d.ts</code> declarations under <code>types/go/</code> for TypeScript and VS Code. Import it with the <code>go:</code> prefix, e.g. <code>import * as uuid from \'go:github.com/google/uuid\'</code>. Packages that require cgo are not supported.',
         ],
         [
             'Can I build Android and iOS apps with Capacitor or Cordova plugins?',

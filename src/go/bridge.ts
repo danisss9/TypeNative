@@ -64,11 +64,49 @@ const localToPath: Record<string, string> = {};
 const memberAliases: Record<string, string> = {};
 // Package path → local qualifier used in emitted code.
 const pathToLocal: Record<string, string> = {};
+// Emitted qualifier → package path (detects collisions between packages that
+// share the same Go package name, e.g. encoding/json vs github.com/goccy/go-json).
+const usedQualifiers: Record<string, string> = {};
 
 export function resetGoBridge(): void {
   for (const key of Object.keys(localToPath)) delete localToPath[key];
   for (const key of Object.keys(memberAliases)) delete memberAliases[key];
   for (const key of Object.keys(pathToLocal)) delete pathToLocal[key];
+  for (const key of Object.keys(usedQualifiers)) delete usedQualifiers[key];
+}
+
+function sanitizeGoIdent(raw: string): string {
+  let out = raw.replace(/[^A-Za-z0-9_]/g, '_');
+  if (!out || /^[0-9]/.test(out)) out = `pkg_${out}`;
+  return out;
+}
+
+// Actual Go `package <name>` identifier declared by the package.
+export function goPackageRealName(path: string): string {
+  const info = goPackage(path);
+  if (info && info.name) return info.name;
+  return sanitizeGoIdent(path.split('/').pop() ?? path);
+}
+
+// Choose a collision-free qualifier for a package path.
+export function allocateGoQualifier(path: string): string {
+  if (Object.hasOwn(pathToLocal, path)) return pathToLocal[path];
+  if (Object.hasOwn(goPathAliases, path)) {
+    const alias = goPathAliases[path];
+    usedQualifiers[alias] = path;
+    return alias;
+  }
+  const base = goPackageRealName(path);
+  let candidate = base;
+  if (Object.hasOwn(usedQualifiers, candidate) && usedQualifiers[candidate] !== path) {
+    let n = 2;
+    while (Object.hasOwn(usedQualifiers, `tn_${base}_${n}`) && usedQualifiers[`tn_${base}_${n}`] !== path) {
+      n++;
+    }
+    candidate = `tn_${base}_${n}`;
+  }
+  usedQualifiers[candidate] = path;
+  return candidate;
 }
 
 // Register a `go:` import's local names. qualifier is the emitted package
@@ -87,6 +125,7 @@ export function registerGoImport(
   named: GoNamedImport[]
 ): void {
   pathToLocal[path] = qualifier;
+  usedQualifiers[qualifier] = path;
   if (defaultName) {
     localToPath[defaultName] = path;
     if (defaultName !== qualifier) memberAliases[defaultName] = qualifier;
@@ -107,16 +146,14 @@ export function registerGoBuiltin(local: string, imported: string): void {
 
 // Qualifier used in emitted code for a package path.
 export function goQualifier(path: string): string {
-  if (pathToLocal[path]) return pathToLocal[path];
-  const info = goPackage(path);
-  const name = info ? info.name : (path.split('/').pop() ?? path);
-  return goPathAliases[path] ?? name;
+  if (Object.hasOwn(pathToLocal, path)) return pathToLocal[path];
+  return allocateGoQualifier(path);
 }
 
 // Register the qualifier for a package pulled in only as a type reference.
 export function ensureGoQualifier(path: string): void {
-  if (!pathToLocal[path]) {
-    pathToLocal[path] = goQualifier(path);
+  if (!Object.hasOwn(pathToLocal, path)) {
+    pathToLocal[path] = allocateGoQualifier(path);
   }
 }
 

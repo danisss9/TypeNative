@@ -38,7 +38,7 @@ npx typenative --source hello.ts --script
 - **Run faster.** Code is compiled ahead of time to machine code through Go. CPU-bound work like recursive `fib(35)` runs ~2x faster than Node, and hashing a directory tree of files runs ~3x faster.
 - **Keep your TypeScript.** Same syntax, same types, and Node's own APIs (`node:fs`, `node:http`, `node:crypto`, …) with Node's signatures. The [examples](examples/) run unchanged under both `node` and TypeNative.
 - **Build GUI apps for desktop, Android and iOS.** One `@webviewjs/webview` source compiles to a windowed desktop app (`--gui`), an Android app (a Gradle project with `--emit-android`, or a signed `.apk` with `--output app.apk`) or an iOS app (an Xcode project with `--emit-ios`, or a `.app` / `.ipa` with `--output`). No Android NDK, and the Xcode project can be generated from Windows or Linux.
-- **Reach into Go.** Import any Go package directly (`import { Println } from 'go:fmt'`) when you need something Node doesn't have.
+- **Reach into Go.** Import any Go standard library package directly (`import { Println } from 'go:fmt'`), or install third-party pure-Go libraries with `--install-lib` and get automatic `.d.ts` type definitions.
 - **Know what works.** Type errors and unsupported syntax are reported against your `.ts` lines before anything builds, and every supported feature is backed by a runnable probe in [conformance.md](conformance.md).
 
 Numbers are medians from the [examples/](examples/) benchmarks (Windows 11, Ryzen 5 7600, Node 26, Go 1.27); each example's README has the full methodology. TypeNative compiles a subset of TypeScript, so it fits best for CLIs, servers and tools where you control the code, rather than for running arbitrary existing npm projects.
@@ -143,6 +143,7 @@ Scaffolded `tsconfig.json` targets the TypeNative type surface:
 | `--output <path>`      | build          | Where to copy the compiled binary (or `.apk` for Android, `.app` / `.ipa` for iOS WebView apps). If omitted with `--script`, the temp binary in `dist/` is executed and kept there.        |
 | `--script`             | run            | Build to `dist/native(.exe)` and execute immediately with inherited stdio. Combine with `--source`, or omit `--source` to type code into the prompt.                                    |
 | `--new`                | scaffold       | Create a new project directory (`main.ts`, `package.json`, `tsconfig.json`, `README.md`, `.gitignore`), check Node.js and Go versions, and run `npm install`.                           |
+| `--install-lib [pkg]`  | libs           | Install a third-party pure-Go library (e.g. `github.com/google/uuid`, `gopkg.in/yaml.v3@v3.0.1`, `golang.org/x/sync/...`) and generate automatic `.d.ts` types under `types/go/`. Omit `[pkg]` to sync/regenerate from `.typenative/go/libs.json`. |
 | `--skip-checks`        | scaffold/build | Skip the Node.js and Go version checks.                                                                                                                                                 |
 | `--skip-install`       | scaffold       | Skip running `npm install` after creating a new project (`--new`).                                                                                                                      |
 | `--no-typecheck`       | build / script | Skip the type-check that runs before transpiling.                                                                                                                                       |
@@ -230,7 +231,22 @@ import { ToUpper } from 'go:strings';
 Println(Sprintf('hi %s', ToUpper('bob')));
 ```
 
-Any Go package can be imported this way (`import { X } from 'go:pkg'` → `pkg.X` with numeric conversion and throw-on-error results). The full standard library is declared for typechecking (`npm run gen:go`), with 154 packages probed, see [conformance.md](conformance.md#go-bridges-gostar).
+The full Go standard library is declared for typechecking (`npm run gen:go`), with 154 packages probed — see [conformance.md](conformance.md#go-bridges-gostar).
+
+You can also install third-party pure-Go libraries with `--install-lib` and get automatic `.d.ts` files under `types/go/` (picked up automatically by `tsconfig.json` and VS Code):
+
+```sh
+npx typenative --install-lib github.com/google/uuid
+npx typenative --install-lib gopkg.in/yaml.v3@v3.0.1
+```
+
+```ts
+import * as uuid from 'go:github.com/google/uuid';
+
+console.log(uuid.NewString());
+```
+
+See [docs/go-interop.md](docs/go-interop.md#third-party-go-libraries---install-lib) for version pinning, subpackage expansion, transitive API types, and sync/restore (`typenative --install-lib`).
 
 **npm packages:**
 
@@ -376,7 +392,7 @@ main.ts --(type-check)--(parse)--> normalized JSON AST --(transpileToNative)--> 
 - **Type-check:** Both the Node CLI and the self-hosted binary share `src/typecheck.ts` — building a TypeScript program with the `typescript` npm package under Node or the embedded vendored TypeScript compiler (`vendor/typescript/`) in `native/typenative`.
 - **Parse:** Both runtimes share `src/parse-ast.ts`, normalizing the TypeScript AST into the same `{ kind: "Xxx", line, column, ... }` shape consumed by `src/transpiler.ts` (reusing `SourceFile`s already parsed during type-checking).
 - **Transpile:** `transpileToNative(code, { parse, readFile })` in `src/transpiler.ts` lowers the AST to Go, resolving relative and npm imports into additional Go files (`TranspileResult { main, files, diagnostics }`). Generated statements carry `/*line file.ts:line:col*/` directives; `diagnostics` lists source the transpiler can't compile.
-- **Build:** `run()` in `src/index.ts` writes `dist/code.go` (+ one Go file per module) and `dist/go.mod`, cleans stale `dist/*.go`, shells out to `go build -C dist` (with `GOOS` / `GOARCH` for `--target`), then either executes it (`--script`, stdio inherited) or copies it to `--output`. Third-party Go modules a program needs (`node:sqlite`'s driver, zlib's Brotli codec and `fs.watch`'s fsnotify, shipped in `govendor/`; `golang.org/x/text`, copied from GOROOT) are copied under `dist/tnvendor` and wired in with `replace` directives in `dist/go.mod`, so builds stay offline.
+- **Build:** `run()` in `src/index.ts` writes `dist/code.go` (+ one Go file per module) and `dist/go.mod`, cleans stale `dist/*.go`, shells out to `go build -C dist` (with `GOOS` / `GOARCH` for `--target`), then either executes it (`--script`, stdio inherited) or copies it to `--output`. Internal Go modules (`node:sqlite`'s driver, zlib's Brotli codec, `fs.watch`'s fsnotify, etc., shipped in `govendor/`) are copied under `dist/tnvendor` and wired in with `replace` directives so built-in builds stay offline, while user-installed Go libraries (`--install-lib`) are merged from `.typenative/go/go.mod` and `go.sum` using Go's module cache.
 
 ## Testing and conformance
 

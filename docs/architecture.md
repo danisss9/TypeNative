@@ -34,7 +34,7 @@ main.ts ──► Type-check ──► Parse (normalized JSON AST) ──► tra
 
 4. **Build & Offline Vendoring (`src/index.ts`)**
    - `run(opts)` writes `dist/code.go` (plus one `.go` file per imported module), `dist/go.mod`, any `//go:embed` files, and optional `tn_sea.go` (`--sea-config`) or CPU profile hooks (`--profile`).
-   - Third-party pure-Go modules needed by the program (such as `modernc.org/sqlite` for `node:sqlite`, Brotli for `node:zlib`, `fsnotify` for `fs.watch`, `wazero` for WebAssembly/WASI, `purego` for `node:ffi`, `golang.org/x/net` for `node:http2`, and `golang.org/x/text` for `Intl`) are copied from `govendor/` (or `GOROOT`) into `dist/tnvendor` and wired via `replace` directives in `dist/go.mod`. Builds stay **100% offline** and require **no cgo**.
+   - Internal pure-Go modules needed by built-in `node:*` APIs (such as `ncruces/go-sqlite3` for `node:sqlite`, Brotli for `node:zlib`, `fsnotify` for `fs.watch`, `wazero` for WebAssembly/WASI, `purego` for `node:ffi`, `golang.org/x/net` for `node:http2`, and `golang.org/x/text` for `Intl`) are copied from `govendor/` (or `GOROOT`) into `dist/tnvendor` and wired via `replace` directives in `dist/go.mod` so built-in builds stay **100% offline** with **no cgo**. User-installed Go libraries (`--install-lib`) are merged from `.typenative/go/go.mod` and `go.sum` using Go's module cache.
    - Invokes `go build -C dist` (with `GOOS`/`GOARCH` for `--target`, `-trimpath -ldflags="-s -w"` for `--release`, `-H=windowsgui` for `--gui`, `-cover -covermode=atomic` for `--cover`).
    - Executes the binary (`--script`) or copies it to `--output`.
 
@@ -50,7 +50,8 @@ main.ts ──► Type-check ──► Parse (normalized JSON AST) ──► tra
 | `src/transpiler.ts` | AST-to-Go transpiler (`transpileToNative`) and core JS runtime helpers. |
 | `src/regex_vm.ts` | Backtracking regex VM for JS features RE2 does not support (lookahead, lookbehind, backreferences). |
 | `src/node/` | `node:*` module implementations and `registry.ts` (maps JS/Node APIs to Go helpers). |
-| `src/go/` | `go:*` bridge (`bridge.ts`, `convert.ts`, `metadata.ts`, `overrides.ts`, `stdlib.generated.ts`). |
+| `src/go/` | `go:*` bridge (`bridge.ts`, `convert.ts`, `libs.ts`, `metadata.ts`, `overrides.ts`, `stdlib.generated.ts`). |
+| `golibgen/` | Pure-stdlib Go binding generator shared by `typenative --install-lib` and `scripts/gostd/` to emit `.d.ts` declarations and bridge metadata from `go/types`. |
 | `vendor/typescript/` | Unmodified Apache-2.0 TypeScript 6.0.3 compiler sources shared by `native/typenative` and `examples/tsc/`. |
 | `types/` | Ambient `.d.ts` contract (`typenative.d.ts`, `typenative-npm.d.ts`, `typenative-go.d.ts`). |
 | `govendor/` | Offline vendored pure-Go third-party modules (managed by `scripts/vendor-go.mjs`). |
@@ -94,4 +95,5 @@ Because the compiler self-hosts, `src/index.ts`, `src/transpiler.ts`, `src/parse
 
 - **Conformance suite:** `npm test` (or `npm run conformance:parallel`) type-checks, transpiles, builds, and executes every probe in `conformance/` plus builds all `examples/*/main.ts`. Filter with `node scripts/conformance.mjs <substring>`.
 - **Go type-check:** `npm run check:go-types` validates `lib-go-*` probes against `types/typenative-go.d.ts`.
+- **Third-party Go libraries:** `npm run test:go-libs` (and `node scripts/test-go-libs.mjs --native`) tests `--install-lib` end-to-end across pure-Go modules, transitive API types, subpackage expansion, `govendor/` coexistence, sync/restore, and cgo rejection.
 - **Performance suite:** `npm run perf` runs interleaved Node.js vs. TypeNative micro-benchmarks in `performance/` and verifies matching checksums. See [performance/README.md](../performance/README.md) for profiling tips.

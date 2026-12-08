@@ -9,6 +9,7 @@
   "types": "./index.d.ts",
   "files": [
     "bin/",
+    "golibgen/",
     "govendor/",
     "types/",
     "index.d.ts",
@@ -33,6 +34,7 @@
     "test:android": "node scripts/test-android.mjs",
     "test:ios": "node scripts/test-ios.mjs",
     "test:capacitor": "node scripts/test-capacitor.mjs",
+    "test:go-libs": "node scripts/test-go-libs.mjs",
     "bootstrap:check": "node scripts/bootstrap-check.mjs",
     "perf": "node scripts/performance.mjs",
     "test": "npm run conformance",
