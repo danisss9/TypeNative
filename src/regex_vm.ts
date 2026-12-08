@@ -57,6 +57,7 @@ type tnRxInst struct {
 	behind     bool
 	greedy     bool
 	possessive bool  // what follows can't match inside the repeat: nothing to give back
+	noCaps     bool  // lookaround body has no capture groups (no barrier/undo compaction needed)
 	next       int16 // the byte what follows must start with (-1: unknown)
 	x, y       int32
 	min, max   int32
@@ -380,8 +381,9 @@ vm:
 				pc++
 				continue
 			}
-			if pos+b-a <= len(s) && s[pos:pos+b-a] == s[a:b] {
-				pos += b - a
+			n := b - a
+			if n == 0 || (pos+n <= len(s) && s[pos] == s[a] && s[pos:pos+n] == s[a:b]) {
+				pos += n
 				pc++
 				continue
 			}
@@ -420,6 +422,42 @@ vm:
 			// (a lookahead whose body can't start at the next byte)
 			if in.first != nil && pos < len(s) && !in.first[s[pos]] {
 				if in.neg {
+					pc = in.y
+					continue
+				}
+				break
+			}
+			// Fast path for capture-free lookaround: no barrier or undo compaction needed
+			if in.noCaps {
+				mark := len(st)
+				m.stack = st
+				matched := false
+				if !in.behind {
+					matched = m.run(prog, pc+1, pos, -1)
+				} else {
+					start := pos
+					for steps := 0; ; steps++ {
+						if m.run(prog, pc+1, start, pos) {
+							matched = true
+							break
+						}
+						if m.over || start == 0 || (in.max >= 0 && steps >= int(in.max)) {
+							break
+						}
+						if s[start-1] < utf8.RuneSelf {
+							start--
+						} else {
+							_, w := utf8.DecodeLastRuneInString(s[:start])
+							start -= w
+						}
+					}
+				}
+				st = m.stack[:mark]
+				if m.over {
+					m.stack = st[:base]
+					return false
+				}
+				if matched != in.neg {
 					pc = in.y
 					continue
 				}
@@ -530,11 +568,16 @@ vm:
 				}
 				break
 			}
-			if !set.high && in.max < 0 {
+			if !set.high {
+				lim := len(s)
+				if in.max >= 0 && pos+int(in.max) < lim {
+					lim = pos + int(in.max)
+				}
 				start := pos
-				for pos < len(s) {
+				ascii := &set.ascii
+				for pos < lim {
 					c := s[pos]
-					if c >= utf8.RuneSelf || !set.ascii[c] {
+					if c >= utf8.RuneSelf || !ascii[c] {
 						break
 					}
 					pos++
@@ -582,6 +625,27 @@ vm:
 				count++
 			}
 			if count >= int(in.min) {
+				// Fast path for .*? before an ASCII byte: jump straight to the first
+				// candidate occurrence of next instead of failing at pos and backtracking
+				if in.next >= 0 && in.max < 0 && pos < len(s) && s[pos] != byte(in.next) && set.high && !set.ascii['\\n'] && !set.ascii['\\r'] {
+					if j := strings.IndexByte(s[pos:], byte(in.next)); j >= 0 {
+						span := s[pos : pos+j]
+						clean := true
+						for k := 0; k < len(span); k++ {
+							b := span[k]
+							if b >= utf8.RuneSelf || b == '\\n' || b == '\\r' {
+								clean = false
+								break
+							}
+						}
+						if clean {
+							pos += j
+						}
+					} else {
+						// Next required byte doesn't appear anywhere in s[pos:]
+						break
+					}
+				}
 				if in.max < 0 {
 					st = append(st, tnRxFrame{kind: tnRxLazy, pc: pc, pos: pos, n: -1})
 				} else if in.max > in.min {
@@ -1214,7 +1278,8 @@ func (c *tnRxCompiler) look(n *tnBtNode) {
 			return
 		}
 	}
-	at := c.emit(tnRxInst{op: tnRxLook, neg: n.negative, behind: n.behind, max: int32(n.max)})
+	loCap, hiCap := tnBtCaptureSlots(n.child)
+	at := c.emit(tnRxInst{op: tnRxLook, neg: n.negative, behind: n.behind, noCaps: loCap == hiCap, max: int32(n.max)})
 	if !n.behind {
 		first := new([256]bool)
 		if !c.firstOfLook(n.child, first) {

@@ -847,7 +847,7 @@ func TnNewIntlNumberFormat(locales interface{}, options interface{}) *TnIntlNumb
 	// Pre-cache fast-path formatting metadata for standard decimal/currency formatting
 	if f.notation == "standard" && !f.useSD && f.increment == 1 && f.mode == "halfExpand" &&
 		f.trailing == "auto" && f.sign == "auto" && tnIntlDigitsFor(f.loc) == "" &&
-		(f.style == "decimal" || (f.style == "currency" && f.currencyDisplay == "symbol")) {
+		(f.style == "decimal" || (f.style == "currency" && (f.currencyDisplay == "symbol" || f.currencyDisplay == "narrowSymbol" || f.currencyDisplay == "code"))) {
 		d := f.loc.data
 		f.fastGrp = tnIntlNumSym(d, "grp")
 		f.fastDec = tnIntlNumSym(d, "dec")
@@ -880,25 +880,51 @@ func TnNewIntlNumberFormat(locales interface{}, options interface{}) *TnIntlNumb
 			f.fastNegPre, f.fastNegSuf = minusSym, ""
 			f.fastStd = true
 		} else if f.style == "currency" {
-			curSym := tnIntlCurrencySymbol(f)
-			posTpl, negTpl := tnIntlCurrencyTemplate(f, "other")
-			expand := func(tpl string, neg bool) (string, string, bool) {
-				idx := strings.IndexByte(tpl, '#')
-				if idx < 0 {
-					return "", "", false
-				}
-				rep := func(s string) string {
-					s = strings.ReplaceAll(s, "¤", curSym)
-					if neg {
-						s = strings.ReplaceAll(s, "-", minusSym)
+			prefix, curVal := tnIntlCurrencyTemplate(f, "other")
+			posParts := tnIntlTemplate(d, prefix)
+			negParts := posParts
+			if neg, ok := tnIntlNumParts(d)[prefix+"N"]; ok {
+				negParts = neg
+			} else if neg := tnIntlNegTemplate(posParts); neg != nil {
+				negParts = neg
+			}
+			expand := func(parts []tnIntlPart, neg bool) (string, string, bool) {
+				var pre, suf strings.Builder
+				seenNum := false
+				for _, p := range parts {
+					dst := &pre
+					if seenNum {
+						dst = &suf
 					}
-					return s
+					switch p.kind {
+					case 'N':
+						if seenNum {
+							return "", "", false
+						}
+						seenNum = true
+					case 'M':
+						if neg {
+							dst.WriteString(minusSym)
+						}
+					case 'P':
+						if !neg {
+							dst.WriteString(tnIntlNumSym(d, "plus"))
+						}
+					case 'C':
+						if curVal != "" {
+							dst.WriteString(curVal)
+						} else {
+							dst.WriteString(p.text)
+						}
+					default:
+						dst.WriteString(p.text)
+					}
 				}
-				return rep(tpl[:idx]), rep(tpl[idx+1:]), true
+				return pre.String(), suf.String(), seenNum
 			}
 			var ok1, ok2 bool
-			f.fastPosPre, f.fastPosSuf, ok1 = expand(posTpl, false)
-			f.fastNegPre, f.fastNegSuf, ok2 = expand(negTpl, true)
+			f.fastPosPre, f.fastPosSuf, ok1 = expand(posParts, false)
+			f.fastNegPre, f.fastNegSuf, ok2 = expand(negParts, true)
 			f.fastStd = ok1 && ok2
 		}
 	}

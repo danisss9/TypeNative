@@ -13,6 +13,25 @@ var tnWasmRT wazero.Runtime
 var tnWasmOnce sync.Once
 var tnWasmCtx = context.Background()
 var tnWasmSeq int
+var tnWasmMemGen atomic.Uint64
+
+type tnWasmMemSnap struct {
+	gen uint64
+	buf []byte
+}
+
+func tnWasmNewMemSnap(mem0 wazeroapi.Memory) *tnWasmMemSnap {
+	g := tnWasmMemGen.Load()
+	b, _ := mem0.Read(0, mem0.Size())
+	return &tnWasmMemSnap{gen: g, buf: b}
+}
+
+//go:noinline
+func tnWasmRefreshMem(mem0 wazeroapi.Memory, p *atomic.Pointer[tnWasmMemSnap]) *tnWasmMemSnap {
+	sn := tnWasmNewMemSnap(mem0)
+	p.Store(sn)
+	return sn
+}
 
 func tnWasmRuntime() wazero.Runtime {
 	tnWasmOnce.Do(func() {
@@ -711,6 +730,7 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 					s = stack[:]
 				}
 				err := fn.CallWithStack(tnWasmCtx, s)
+				tnWasmMemGen.Add(1)
 				if &s[0] == &buf[0] {
 					inUse = false
 				}
@@ -750,6 +770,7 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 					}
 					s[0] = uint64(uint32(TnInt32(a)))
 					err := fn.CallWithStack(tnWasmCtx, s)
+					tnWasmMemGen.Add(1)
 					if &s[0] == &buf[0] {
 						inUse = false
 					}
@@ -763,32 +784,44 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 						off := ops[1].imm
 						switch ops[1].op {
 						case 0x2d:
+							var memSnap atomic.Pointer[tnWasmMemSnap]
+							memSnap.Store(tnWasmNewMemSnap(mem0))
 							return func(a float64) float64 {
+								sn := memSnap.Load()
+								if sn.gen != tnWasmMemGen.Load() {
+									sn = tnWasmRefreshMem(mem0, &memSnap)
+								}
 								addr := uint64(uint32(TnInt32(a))) + off
-								if addr <= math.MaxUint32 {
-									if b, ok := mem0.ReadByte(uint32(addr)); ok {
-										return float64(b)
-									}
+								if addr < uint64(len(sn.buf)) {
+									return float64(sn.buf[addr])
 								}
 								return fallback(a)
 							}
 						case 0x2c:
+							var memSnap atomic.Pointer[tnWasmMemSnap]
+							memSnap.Store(tnWasmNewMemSnap(mem0))
 							return func(a float64) float64 {
+								sn := memSnap.Load()
+								if sn.gen != tnWasmMemGen.Load() {
+									sn = tnWasmRefreshMem(mem0, &memSnap)
+								}
 								addr := uint64(uint32(TnInt32(a))) + off
-								if addr <= math.MaxUint32 {
-									if b, ok := mem0.ReadByte(uint32(addr)); ok {
-										return float64(int8(b))
-									}
+								if addr < uint64(len(sn.buf)) {
+									return float64(int8(sn.buf[addr]))
 								}
 								return fallback(a)
 							}
 						case 0x28:
+							var memSnap atomic.Pointer[tnWasmMemSnap]
+							memSnap.Store(tnWasmNewMemSnap(mem0))
 							return func(a float64) float64 {
+								sn := memSnap.Load()
+								if sn.gen != tnWasmMemGen.Load() {
+									sn = tnWasmRefreshMem(mem0, &memSnap)
+								}
 								addr := uint64(uint32(TnInt32(a))) + off
-								if addr <= math.MaxUint32 {
-									if v, ok := mem0.ReadUint32Le(uint32(addr)); ok {
-										return float64(int32(v))
-									}
+								if addr+4 <= uint64(len(sn.buf)) {
+									return float64(int32(binary.LittleEndian.Uint32(sn.buf[addr:])))
 								}
 								return fallback(a)
 							}
@@ -818,6 +851,7 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 					}
 					s[0] = math.Float64bits(a)
 					err := fn.CallWithStack(tnWasmCtx, s)
+					tnWasmMemGen.Add(1)
 					if &s[0] == &buf[0] {
 						inUse = false
 					}
@@ -875,6 +909,7 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 					s[0] = uint64(uint32(TnInt32(a)))
 					s[1] = uint64(uint32(TnInt32(b)))
 					err := fn.CallWithStack(tnWasmCtx, s)
+					tnWasmMemGen.Add(1)
 					if &s[0] == &buf[0] {
 						inUse = false
 					}
@@ -921,6 +956,7 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 					s[0] = math.Float64bits(a)
 					s[1] = math.Float64bits(b)
 					err := fn.CallWithStack(tnWasmCtx, s)
+					tnWasmMemGen.Add(1)
 					if &s[0] == &buf[0] {
 						inUse = false
 					}
@@ -971,6 +1007,7 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 			stack[i] = tnWasmFromJS(t, a)
 		}
 		err := fn.CallWithStack(tnWasmCtx, stack)
+		tnWasmMemGen.Add(1)
 		if usedBuf {
 			inUse = false
 		}
@@ -1045,6 +1082,7 @@ func (m *TnWasmMemory) grow(delta float64) float64 {
 	if !ok {
 		panic(tnWasmError("RangeError", "WebAssembly.Memory.grow(): Maximum memory size exceeded"))
 	}
+	tnWasmMemGen.Add(1)
 	return float64(prev)
 }
 
@@ -1371,6 +1409,7 @@ func TnNewWasmInstance(m *TnWasmModule, importObject ...interface{}) *TnWasmInst
 	if err != nil {
 		tnWasmFail(err, "LinkError")
 	}
+	tnWasmMemGen.Add(1)
 	inst := &TnWasmInstance{mod: mod, module: m, wasi: wasi}
 	var mem0 wazeroapi.Memory
 	var globals map[int]wazeroapi.Global
@@ -1591,7 +1630,7 @@ export function registerWebAssembly(r: NodeRegistry): void {
   defineHelper(
     r,
     'nodeWasm',
-    [WAZERO, `${WAZERO}/api`, `${WAZERO}/experimental`, 'context', 'fmt', 'math', 'math/big', 'reflect', 'strconv', 'strings', 'sync'],
+    [WAZERO, `${WAZERO}/api`, `${WAZERO}/experimental`, 'context', 'encoding/binary', 'fmt', 'math', 'math/big', 'reflect', 'strconv', 'strings', 'sync', 'sync/atomic'],
     ['dynamic', 'orderedMap', 'error', 'bigint', 'promise'],
     wasmHelper
   );

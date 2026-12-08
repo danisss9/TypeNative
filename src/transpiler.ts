@@ -4310,6 +4310,7 @@ export function transpileToNative(code: string, options?: TranspileOptions): Tra
   blockLabels.clear();
   assignmentNarrowed.clear();
   hoistedTypedArraySlices.clear();
+  hoistedReadOnlySlices.clear();
   hoistedDataViewVars.clear();
   generatorSeqCache.clear();
   discardedExpressions.clear();
@@ -5015,6 +5016,7 @@ function visitScoped(node: AstNode, options: VisitNodeOptions = {}): string {
   if (node && node.kind === 'BinaryExpression' && privateInt32Writes.has(node)) return visitPrivateInt32Write(node);
   // (a read of an integer local: the number it is)
   if (node && node.kind === 'Identifier' && intLocalReads.has(node)) return `float64(${intLocalReads.get(node)!.name})`;
+  if (node && node.kind === 'Identifier' && dynValLocalReads.has(node)) return `tnDynValAny(${dynValLocalReads.get(node)!})`;
   if (node && node.kind === 'Identifier' && stackStructEscapeReads.has(node)) {
     const info = stackStructEscapeReads.get(node)!;
     return `func() *${info.structName} { __c := ${info.goName}; return &__c }()`;
@@ -5031,7 +5033,7 @@ function visitScoped(node: AstNode, options: VisitNodeOptions = {}): string {
         return '';
       }
     }
-    const int32Const = visitInt32Const(node) ?? visitInt32MutLocal(node) ?? visitInt64MutLocal(node) ?? visitBigIntMutLocal(node) ?? visitStackStructLocal(node) ?? visitSeqOrPullGenLocal(node);
+    const int32Const = visitInt32Const(node) ?? visitInt32MutLocal(node) ?? visitInt64MutLocal(node) ?? visitBigIntMutLocal(node) ?? visitStackStructLocal(node) ?? visitSeqOrPullGenLocal(node) ?? visitDynValConst(node);
     if (int32Const) return int32Const;
   }
   // (a generator call spread — [...g()], f(...g()) —: collected through its push form)
@@ -5548,6 +5550,12 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       }
       const intIdx = intIndexExpr(node.argumentExpression);
       if (intIdx) {
+        if (isIdentifier(node.expression) && !hasQuestionDot(node)) {
+          const hs = hoistedReadOnlySlices.get(node.expression.text);
+          if (hs && hs.idxVar === intIdx) {
+            return `${hs.sliceVar}[${intIdx}]`;
+          }
+        }
         return `TnAtInt(${visit(node.expression)}, ${intIdx})`;
       }
       return `TnAt(${visit(node.expression)}, ${numericIndex(node.argumentExpression)})`;
@@ -6363,7 +6371,12 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
         setVarGoType(node.name.text, `*${valueType}`);
         variableTypes.delete(node.name.text);
         const name = getSafeName(node.name.text);
-        return `${name} := func() *${valueType} { if __v, ok := ${lookup.map}.Lookup(${lookup.key}); ok { return &__v }; return nil }()\n\t\t_ = ${name}`;
+        if (isForStatement(node.parent?.parent)) {
+          return `${name} := func() *${valueType} { if __v, ok := ${lookup.map}.Lookup(${lookup.key}); ok { return &__v }; return nil }()\n\t\t_ = ${name}`;
+        }
+        const valVar = getTempName('mv');
+        const okVar = getTempName('mok');
+        return `var ${name} *${valueType}\n\t\tif ${valVar}, ${okVar} := ${lookup.map}.Lookup(${lookup.key}); ${okVar} {\n\t\t\t${name} = &${valVar}\n\t\t}\n\t\t_ = ${name}`;
       }
     }
     // let ops = eachOperand(v) (a generator) later assigned an array (ops =
@@ -8788,7 +8801,10 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
       // (the variable, now read in the test)
       const condition: AstNode = { ...node.expression };
       condition.left = { ...hoisted.left, parent: condition };
-      const prefix = `${visit(hoisted, { inline: true })};\n\t\tif !(${visit(condition, {
+      discardedExpressions.add(hoisted);
+      const hoistedCode = visit(hoisted, { inline: true });
+      discardedExpressions.delete(hoisted);
+      const prefix = `${hoistedCode};\n\t\tif !(${visit(condition, {
         inline: true
       })}) {\n\t\t\tbreak\n\t\t}\n\t\t`;
       return `for ${visitLoopBody(node.statement, prefix)}`;
@@ -9091,6 +9107,29 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     // (a call whose arguments are converted copies the callee changes — its
     // converted arguments are written back after the call: a parser passing
     // its state object down, return this.parseCoverCall(…, state))
+    // `return cond ? a : b` → `if cond { return a }; return b` (avoids an IIFE
+    // closure and keeps small functions like union type switches inlineable in Go)
+    if (
+      node.expression &&
+      !options.inline &&
+      isConditionalExpression(unwrapParentheses(node.expression)) &&
+      enclosingFn &&
+      !isAsync &&
+      !enclosingFn.asteriskToken &&
+      goCallbackResult === undefined &&
+      !returnsArrayReference(enclosingFn) &&
+      !(tryReturn && enclosingFn === tryReturn.fn) &&
+      returnGoType &&
+      returnGoType !== ''
+    ) {
+      const condExpr = unwrapParentheses(node.expression);
+      const cCode = toGoCondition(condExpr.condition);
+      const tVal = withNarrowing(getNarrowedNames(condExpr.condition, true), () => toGoValueOfType(condExpr.whenTrue, returnGoType));
+      const fVal = withNarrowing(getNarrowedNames(condExpr.condition, false), () => toGoValueOfType(condExpr.whenFalse, returnGoType));
+      const countThen = typeof condExpr.covThen === 'number' ? `${coverageCount(condExpr.covThen)}; ` : '';
+      const countElse = typeof condExpr.covElse === 'number' ? `${coverageCount(condExpr.covElse)}; ` : '';
+      return `if ${cCode} { ${countThen}return ${tVal} }\n\t${countElse}return ${fVal};\n\t`;
+    }
     const wbSaved = callWriteBacks;
     callWriteBacks = node.expression && !returnsArrayReference(enclosingFn) && isCallExpression(unwrapParentheses(node.expression))
       ? { call: unwrapParentheses(node.expression), items: [] }
@@ -12223,36 +12262,70 @@ function isNonOptionalUnionIdent(ident: AstNode): boolean {
 function tryFastTypeAssertIf(node: AstNode, options: VisitNodeOptions): string | undefined {
   if (options.inline || node.parent?.kind === 'LabeledStatement') return undefined;
   const cond = unwrapParentheses(node.expression);
-  if (!isBinaryExpression(cond)) return undefined;
-  const kind = cond.operatorToken.kind;
   let targetIdent: AstNode | undefined;
   let targetGoType: string | undefined;
   let nonNilCheck = false;
-  if (kind === 'EqualsEqualsEqualsToken' || kind === 'EqualsEqualsToken') {
-    const typeOfNode = isTypeOfExpression(unwrapParentheses(cond.left))
-      ? unwrapParentheses(cond.left)
-      : isTypeOfExpression(unwrapParentheses(cond.right))
-        ? unwrapParentheses(cond.right)
-        : undefined;
-    const tagNode = typeOfNode ? unwrapParentheses(typeOfNode === unwrapParentheses(cond.left) ? cond.right : cond.left) : undefined;
-    if (typeOfNode && tagNode && (isStringLiteral(tagNode) || isNoSubstitutionTemplateLiteral(tagNode))) {
-      const opnd = unwrapParentheses(typeOfNode.expression);
-      if (isIdentifier(opnd) && inferExpressionType(opnd) === 'interface{}' && isNonOptionalUnionIdent(opnd)) {
-        const tag = tagNode.text;
-        if (tag === 'number') { targetIdent = opnd; targetGoType = 'float64'; }
-        else if (tag === 'string') { targetIdent = opnd; targetGoType = 'string'; }
-        else if (tag === 'boolean') { targetIdent = opnd; targetGoType = 'bool'; }
+  if (isCallExpression(cond) && isPropertyAccessExpression(cond.expression) && isIdentifier(cond.expression.expression) &&
+    cond.expression.expression.text === 'Array' && isIdentifier(cond.expression.name) && cond.expression.name.text === 'isArray' &&
+    (cond.arguments ?? []).length === 1) {
+    // Fast single-switch path for `if (Array.isArray(x)) return x.length` (avoids TnIsArray + TnLength)
+    const opnd = unwrapParentheses(cond.arguments[0]);
+    if (isIdentifier(opnd) && inferExpressionType(opnd) === 'interface{}' && !node.elseStatement) {
+      const retStmt = isReturnStatement(node.thenStatement)
+        ? node.thenStatement
+        : isBlock(node.thenStatement) && (node.thenStatement.statements ?? []).length === 1 && isReturnStatement(node.thenStatement.statements[0])
+          ? node.thenStatement.statements[0]
+          : undefined;
+      if (retStmt && retStmt.expression) {
+        const retExpr = unwrapParentheses(retStmt.expression);
+        if (isPropertyAccessExpression(retExpr) && !hasQuestionDot(retExpr) && isIdentifier(retExpr.expression) &&
+          retExpr.expression.text === opnd.text && isIdentifier(retExpr.name) && retExpr.name.text === 'length') {
+          const enclosingFn = getEnclosingFunction(node);
+          const isAsync = enclosingFn?.modifiers?.some((m: AstNode) => m.kind === 'AsyncKeyword');
+          if (enclosingFn && !isAsync && !enclosingFn.asteriskToken && !(tryReturn && enclosingFn === tryReturn.fn)) {
+            const retType = typeof enclosingFn.tnEmittedReturnType === 'string'
+              ? enclosingFn.tnEmittedReturnType
+              : withoutNarrowing(() => inferFunctionBodyReturnType(enclosingFn));
+            if (retType === 'float64') {
+              useHelper('isArray');
+              const goName = getSafeName(opnd.text);
+              const lenVar = getTempName('alen');
+              const okVar = getTempName('ok');
+              return `if ${lenVar}, ${okVar} := tnIsArrayLen(${goName}); ${okVar} {\n\t\treturn float64(${lenVar})\n\t};`;
+            }
+          }
+        }
       }
     }
-  } else if (kind === 'InstanceOfKeyword') {
-    const opnd = unwrapParentheses(cond.left);
-    const rhs = unwrapParentheses(cond.right);
-    if (isIdentifier(opnd) && isIdentifier(rhs) && inferExpressionType(opnd) === 'interface{}' && classNames.has(rhs.text) && !isPolymorphicClass(rhs.text)) {
-      const cls = declaredClasses.get(rhs.text);
-      if (cls && !(cls.typeParameters ?? []).length && !mixinBaseOf.has(rhs.text)) {
-        targetIdent = opnd;
-        targetGoType = `*${getSafeName(rhs.text)}`;
-        nonNilCheck = true;
+    return undefined;
+  } else if (isBinaryExpression(cond)) {
+    const kind = cond.operatorToken.kind;
+    if (kind === 'EqualsEqualsEqualsToken' || kind === 'EqualsEqualsToken') {
+      const typeOfNode = isTypeOfExpression(unwrapParentheses(cond.left))
+        ? unwrapParentheses(cond.left)
+        : isTypeOfExpression(unwrapParentheses(cond.right))
+          ? unwrapParentheses(cond.right)
+          : undefined;
+      const tagNode = typeOfNode ? unwrapParentheses(typeOfNode === unwrapParentheses(cond.left) ? cond.right : cond.left) : undefined;
+      if (typeOfNode && tagNode && (isStringLiteral(tagNode) || isNoSubstitutionTemplateLiteral(tagNode))) {
+        const opnd = unwrapParentheses(typeOfNode.expression);
+        if (isIdentifier(opnd) && inferExpressionType(opnd) === 'interface{}' && isNonOptionalUnionIdent(opnd)) {
+          const tag = tagNode.text;
+          if (tag === 'number') { targetIdent = opnd; targetGoType = 'float64'; }
+          else if (tag === 'string') { targetIdent = opnd; targetGoType = 'string'; }
+          else if (tag === 'boolean') { targetIdent = opnd; targetGoType = 'bool'; }
+        }
+      }
+    } else if (kind === 'InstanceOfKeyword') {
+      const opnd = unwrapParentheses(cond.left);
+      const rhs = unwrapParentheses(cond.right);
+      if (isIdentifier(opnd) && isIdentifier(rhs) && inferExpressionType(opnd) === 'interface{}' && classNames.has(rhs.text) && !isPolymorphicClass(rhs.text)) {
+        const cls = declaredClasses.get(rhs.text);
+        if (cls && !(cls.typeParameters ?? []).length && !mixinBaseOf.has(rhs.text)) {
+          targetIdent = opnd;
+          targetGoType = `*${getSafeName(rhs.text)}`;
+          nonNilCheck = true;
+        }
       }
     }
   }
@@ -13503,8 +13576,11 @@ const bitwiseOps: Record<string, string> = {
 // every read is an operand of arithmetic, a comparison, a bitwise operator,
 // an index or a template, so no other emitter sees the Go integer.
 const intLocalReads = new WeakMap<AstNode, { name: string; kind: 'int' | 'int32' | 'int64' }>();
+const dynValLocalReads = new WeakMap<AstNode, string>();
 const hoistedTypedArraySlices = new Map<string, { sliceVar: string; goType: string }>();
+const hoistedReadOnlySlices = new Map<string, { sliceVar: string; idxVar: string }>();
 const hoistedDataViewVars = new Map<string, { bufVar: string; lim4Var: string; lim8Var: string }>();
+let hoistedDataViewTempIntReads: AstNode[] | undefined;
 const presizedPushTargets = new Set<string>();
 const stackStructEscapeReads = new WeakMap<AstNode, { goName: string; structName: string }>();
 const intLocalBounds = new WeakMap<AstNode, { nonNeg: boolean; maxAbs: number }>();
@@ -13974,8 +14050,12 @@ const INT_LOCAL_OPERATORS = new Set([
 function intLocalReadsIn(name: string, scopes: AstNode[], skip?: AstNode): AstNode[] | undefined {
   const reads: AstNode[] = [];
   let ok = true;
-  const walk = (n: AstNode | undefined): void => {
+  const walk = (n: AstNode | undefined, depth: number): void => {
     if (!n || !ok || n === skip) return;
+    if (isFunctionDeclaration(n) || isFunctionExpression(n) || isArrowFunction(n) || isMethodDeclaration(n)) {
+      walkChildren(n, depth + 1);
+      return;
+    }
     if (isIdentifier(n) && n.text === name) {
       const parent = n.parent;
       // (a property's name, not the variable)
@@ -13993,6 +14073,7 @@ function intLocalReadsIn(name: string, scopes: AstNode[], skip?: AstNode): AstNo
         (isCallExpression(up) && isPropertyAccessExpression(up.expression) && ['charCodeAt', 'charAt', 'codePointAt'].includes(up.expression.name.text) && up.arguments?.[0] === child) ||
         // (a DataView offset: an integer itself, see the hoisted DataView paths)
         (isCallExpression(up) && isPropertyAccessExpression(up.expression) && /^(get|set)(Int|Uint|Float|BigInt|BigUint)(8|16|32|64)$/.test(up.expression.name.text) && up.arguments?.[0] === child) ||
+        (depth === 0 && (isCallExpression(up) || isNewExpression(up)) && (up.arguments ?? []).includes(child)) ||
         up.kind === 'TemplateSpan' ||
         (up.kind === 'PropertyAssignment' && up.initializer === child) ||
         (isPrefixUnaryExpression(up) && ['MinusToken', 'PlusToken', 'TildeToken'].includes(up.operator))
@@ -14006,27 +14087,36 @@ function intLocalReadsIn(name: string, scopes: AstNode[], skip?: AstNode): AstNo
       ok = false;
       return;
     }
+    walkChildren(n, depth);
+  };
+  const walkChildren = (n: AstNode, depth: number): void => {
     for (const key of Object.keys(n)) {
       if (key === 'parent') continue;
       const v = (n as any)[key];
       if (Array.isArray(v)) {
-        for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') walk(c);
-      } else if (v && typeof v === 'object' && typeof v.kind === 'string') walk(v);
+        for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') walk(c, depth);
+      } else if (v && typeof v === 'object' && typeof v.kind === 'string') walk(v, depth);
     }
   };
-  for (const scope of scopes) walk(scope);
+  for (const scope of scopes) walk(scope, 0);
   return ok ? reads : undefined;
 }
 
-// for (let i = <int>; <cond>; i++ / i--) with i an integer local: the header
-// with i a Go int, or undefined
+// for (let i = <int>; <cond>; i++ / i-- / i += <posInt>) with i an integer local:
+// the header with i a Go int, or undefined
 function visitIntCounterFor(node: AstNode): string | undefined {
   const list = node.initializer;
   if (!list || !isVariableDeclarationList(list) || list.declarationKind !== 'let' || (list.declarations ?? []).length !== 1) return undefined;
   const decl = list.declarations[0];
   if (!isIdentifier(decl.name) || decl.type || !decl.initializer || literalInt32(decl.initializer) === undefined || !isNumericLiteral(unwrapParentheses(decl.initializer)) && !isPrefixUnaryExpression(unwrapParentheses(decl.initializer))) return undefined;
   const inc = node.incrementor;
-  if (!inc || !(isPostfixUnaryExpression(inc) || isPrefixUnaryExpression(inc)) || !['PlusPlusToken', 'MinusMinusToken'].includes(inc.operator) || !isIdentifier(inc.operand) || inc.operand.text !== decl.name.text) return undefined;
+  const isPlusMinusOne = !!inc && (isPostfixUnaryExpression(inc) || isPrefixUnaryExpression(inc)) && ['PlusPlusToken', 'MinusMinusToken'].includes(inc.operator) && isIdentifier(inc.operand) && inc.operand.text === decl.name.text;
+  let plusStep: number | undefined;
+  if (!isPlusMinusOne && inc && isBinaryExpression(inc) && inc.operatorToken.kind === 'PlusEqualsToken' && isIdentifier(unwrapParentheses(inc.left)) && unwrapParentheses(inc.left).text === decl.name.text) {
+    const sv = exactLiteralInt32(inc.right);
+    if (sv !== undefined && sv > 0 && sv <= 1000000) plusStep = sv;
+  }
+  if (!isPlusMinusOne && plusStep === undefined) return undefined;
   const name: string = decl.name.text;
   const reads = intLocalReadsIn(name, [node.condition, node.statement].filter(Boolean));
   if (!reads) return undefined;
@@ -14034,9 +14124,10 @@ function visitIntCounterFor(node: AstNode): string | undefined {
   const goName = getSafeName(name);
   if (variableGoTypes.get(name) !== 'float64') return undefined;
   const value = literalInt32(decl.initializer)!;
+  if (plusStep !== undefined && value < 0) return undefined;
   if (!new RegExp(`^${goName} := (float64\\()?-?\\(?${Math.abs(value)}\\)?\\)?$`).test(init.trim()) && init.trim() !== `${goName} := float64(${value})`) return undefined;
-  const step = visit(inc, { inline: true }).trim().replace(/;$/, '');
-  if (step !== `${goName}++` && step !== `${goName}--`) return undefined;
+  const step = plusStep !== undefined ? `${goName} += ${plusStep}` : visit(inc, { inline: true }).trim().replace(/;$/, '');
+  if (plusStep === undefined && step !== `${goName}++` && step !== `${goName}--`) return undefined;
   // Track conservative bounds for `for (let i = 0; i < N; i++)` so int64SafeExpr can
   // safely fold integer arithmetic / floor-div / `% C` without overflow risk.
   let bound: { nonNeg: boolean; maxAbs: number } | undefined;
@@ -14173,13 +14264,121 @@ function visitIntCounterFor(node: AstNode): string | undefined {
         guards.push(`${safeVar} != nil && !${safeVar}.oob`);
         bindings.push(`${bufVar} := ${safeVar}.view; ${lim4Var} := ${safeVar}.lim4; ${lim8Var} := ${safeVar}.lim8; _, _, _ = ${bufVar}, ${lim4Var}, ${lim8Var}`);
       }
+      const prevTempReads = hoistedDataViewTempIntReads;
+      const dvTempReads: AstNode[] = [];
+      hoistedDataViewTempIntReads = dvTempReads;
       const fastBody = visitLoopBody(node.statement);
+      hoistedDataViewTempIntReads = prevTempReads;
+      for (const r of dvTempReads) {
+        intLocalReads.delete(r);
+        intLocalBounds.delete(r);
+      }
       for (const [vn, prev] of saved) {
         if (prev) hoistedDataViewVars.set(vn, prev);
         else hoistedDataViewVars.delete(vn);
       }
       const slowBody = visitLoopBody(node.statement);
       return `if ${guards.join(' && ')} {\n\t\t${bindings.join('\n\t\t')}\n\t\tfor ${goName} := ${value}; ${node.condition ? toGoCondition(node.condition) : ''}; ${step}${fastBody}\n\t} else {\n\t\tfor ${goName} := ${value}; ${node.condition ? toGoCondition(node.condition) : ''}; ${step}${slowBody}\n\t};\n\t`;
+    }
+  }
+  // Hoist read-only slice deref out of `for (let i = 0; i < arr.length; i++)` so
+  // `arr[i]` indexes the local slice directly (zero TnDerefSlice nil check, zero TnAtInt, full Go BCE).
+  if (
+    value >= 0 &&
+    step === `${goName}++` &&
+    node.parent?.kind !== 'LabeledStatement' &&
+    node.condition &&
+    isBinaryExpression(unwrapParentheses(node.condition)) &&
+    unwrapParentheses(node.condition).operatorToken.kind === 'LessThanToken' &&
+    isIdentifier(unwrapParentheses(unwrapParentheses(node.condition).left)) &&
+    unwrapParentheses(unwrapParentheses(node.condition).left).text === name
+  ) {
+    const rhs = unwrapParentheses(unwrapParentheses(node.condition).right);
+    if (isPropertyAccessExpression(rhs) && !hasQuestionDot(rhs) && isIdentifier(rhs.expression) && rhs.name.text === 'length') {
+      const arrName: string = rhs.expression.text;
+      const arrGoType = inferExpressionType(rhs.expression) ?? '';
+      if ((arrGoType.startsWith('*[]') || (arrGoType.startsWith('[]') && arrGoType !== '[]byte')) && !hoistedReadOnlySlices.has(arrName)) {
+        // Verify arrName is only read via arrName[idx] or arrName.length inside the loop
+        // and never mutated, reassigned, redeclared, or escaped inside any nested/called function.
+        let safeArr = true;
+        let usesAtIdx = false;
+        const hasCalls = containsNode(node.statement, (n) => isCallExpression(n) || isNewExpression(n));
+        const scanLoop = (n: AstNode | undefined): void => {
+          if (!n || !safeArr) return;
+          if ((n.kind === 'VariableDeclaration' || n.kind === 'Parameter' || n.kind === 'BindingElement') && n.name && isIdentifier(n.name) && n.name.text === arrName) {
+            safeArr = false;
+            return;
+          }
+          if (isIdentifier(n) && n.text === arrName) {
+            const p = n.parent;
+            if (!p) { safeArr = false; return; }
+            if (isPropertyAccessExpression(p) && p.name === n) return;
+            if (p.kind === 'PropertyAssignment' && p.name === n) return;
+            if (isElementAccessExpression(p) && p.expression === n && !hasQuestionDot(p) && !isAssignmentTarget(p)) {
+              const arg = unwrapParentheses(p.argumentExpression);
+              if (isIdentifier(arg) && arg.text === name) usesAtIdx = true;
+              return;
+            }
+            if (isPropertyAccessExpression(p) && p.expression === n && p.name.text === 'length' && !isAssignmentTarget(p)) {
+              return;
+            }
+            safeArr = false;
+            return;
+          }
+          for (const key of Object.keys(n)) {
+            if (key === 'parent') continue;
+            const v = (n as any)[key];
+            if (Array.isArray(v)) {
+              for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') scanLoop(c);
+            } else if (v && typeof v === 'object' && typeof v.kind === 'string') scanLoop(v);
+          }
+        };
+        scanLoop(node.statement);
+        if (safeArr && usesAtIdx && hasCalls) {
+          // Ensure arrName cannot be mutated indirectly by a function called inside the loop:
+          // check the enclosing scope (function or SourceFile) that arrName is never captured
+          // inside any function/method/arrow and never passed/assigned as an aliased value.
+          let root: AstNode | undefined = node.parent;
+          while (root && root.kind !== 'SourceFile' && !FUNCTION_LIKE_KINDS.has(root.kind)) root = root.parent;
+          if (!root) {
+            safeArr = false;
+          } else {
+            const scanScope = (n: AstNode | undefined, inFn: boolean): void => {
+              if (!n || !safeArr) return;
+              const nextInFn = inFn || (n !== root && FUNCTION_LIKE_KINDS.has(n.kind));
+              if (isIdentifier(n) && n.text === arrName) {
+                const p = n.parent;
+                if (!p) { safeArr = false; return; }
+                if (isPropertyAccessExpression(p) && p.name === n) return;
+                if (p.kind === 'PropertyAssignment' && p.name === n) return;
+                if (p.kind === 'VariableDeclaration' && p.name === n) return;
+                if (nextInFn) { safeArr = false; return; }
+                if (isElementAccessExpression(p) && p.expression === n) return;
+                if (isPropertyAccessExpression(p) && p.expression === n) return;
+                if (isForOfStatement(p) && p.expression === n) return;
+                safeArr = false;
+                return;
+              }
+              for (const key of Object.keys(n)) {
+                if (key === 'parent') continue;
+                const v = (n as any)[key];
+                if (Array.isArray(v)) {
+                  for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') scanScope(c, nextInFn);
+                } else if (v && typeof v === 'object' && typeof v.kind === 'string') scanScope(v, nextInFn);
+              }
+            };
+            scanScope(root, false);
+          }
+        }
+        if (safeArr && usesAtIdx) {
+          const sliceVar = getTempName('sl');
+          const arrExpr = visit(rhs.expression);
+          hoistedReadOnlySlices.set(arrName, { sliceVar, idxVar: goName });
+          const body = visitLoopBody(node.statement);
+          hoistedReadOnlySlices.delete(arrName);
+          return `${sliceVar} := ${arrExpr}\n\t\tfor ${goName} := ${value}; ${goName} < len(${sliceVar}); ${step}${body}`;
+        }
+      }
     }
   }
   return `for ${goName} := ${value}; ${node.condition ? toGoCondition(node.condition) : ''}; ${step}${visitLoopBody(node.statement)}`;
@@ -14208,6 +14407,56 @@ function visitInt32Const(node: AstNode): string | undefined {
     const value = bitwiseInt(init, bitOp);
     if (value.unsigned) return undefined;
     valueCode = value.code;
+  } else if (
+    isCallExpression(init) &&
+    isPropertyAccessExpression(init.expression) &&
+    !init.expression.questionDotToken &&
+    isIdentifier(init.expression.expression) &&
+    hoistedDataViewVars.has(init.expression.expression.text) &&
+    (init.expression.name.text === 'getInt32' || init.expression.name.text === 'getUint32') &&
+    ((init.arguments ?? []).length === 1 ||
+      ((init.arguments ?? []).length === 2 &&
+        (unwrapParentheses(init.arguments[1]).kind === 'TrueKeyword' || unwrapParentheses(init.arguments[1]).kind === 'FalseKeyword')))
+  ) {
+    // Hoisted DataView getInt32/getUint32 into a local const: keep as Go int32 / int64 without float64 round trip
+    const name: string = decl.name.text;
+    const statements: AstNode[] = block.statements ?? [];
+    const at = statements.indexOf(node);
+    const reads = intLocalReadsIn(name, statements.slice(at + 1));
+    if (!reads || intLocalReadsIn(name, statements.slice(0, at)) === undefined) return undefined;
+    const m = init.expression.name.text;
+    const args = init.arguments ?? [];
+    const le = args.length === 2 && unwrapParentheses(args[1]).kind === 'TrueKeyword';
+    const endian = le ? 'binary.LittleEndian' : 'binary.BigEndian';
+    const h = hoistedDataViewVars.get(init.expression.expression.text)!;
+    const recv = visit(init.expression.expression);
+    const oInt = int64SafeExpr(args[0]);
+    const goName = getSafeName(name);
+    importedPackages.add('encoding/binary');
+    importedPackages.add('unsafe');
+    variableGoTypes.set(name, 'float64');
+    const slice4 = `unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(${h.bufVar})), __s)), 4)`;
+    if (m === 'getInt32') {
+      for (const r of reads) {
+        intLocalReads.set(r, { name: goName, kind: 'int32' });
+        if (hoistedDataViewTempIntReads) hoistedDataViewTempIntReads.push(r);
+      }
+      if (oInt) {
+        return `var ${goName} int32\n\tif __s := uint(${oInt.code}); __s < ${h.lim4Var} { ${goName} = int32(${endian}.Uint32(${slice4})) } else { ${goName} = int32(${recv}.getInt32Slow(float64(${oInt.code}), ${le})) }\n\t_ = ${goName};\n\t`;
+      }
+      const o = visit(args[0]);
+      return `var ${goName} int32\n\tif __o := ${o}; uint(int(__o)) < ${h.lim4Var} { __s := uint(int(__o)); ${goName} = int32(${endian}.Uint32(${slice4})) } else { ${goName} = int32(${recv}.getInt32Slow(__o, ${le})) }\n\t_ = ${goName};\n\t`;
+    }
+    for (const r of reads) {
+      intLocalReads.set(r, { name: goName, kind: 'int64' });
+      intLocalBounds.set(r, { nonNeg: true, maxAbs: 4294967295 });
+      if (hoistedDataViewTempIntReads) hoistedDataViewTempIntReads.push(r);
+    }
+    if (oInt) {
+      return `var ${goName} int64\n\tif __s := uint(${oInt.code}); __s < ${h.lim4Var} { ${goName} = int64(${endian}.Uint32(${slice4})) } else { ${goName} = int64(${recv}.getUint32Slow(float64(${oInt.code}), ${le})) }\n\t_ = ${goName};\n\t`;
+    }
+    const o = visit(args[0]);
+    return `var ${goName} int64\n\tif __o := ${o}; uint(int(__o)) < ${h.lim4Var} { __s := uint(int(__o)); ${goName} = int64(${endian}.Uint32(${slice4})) } else { ${goName} = int64(${recv}.getUint32Slow(__o, ${le})) }\n\t_ = ${goName};\n\t`;
   } else {
     // (an exact integer expression of bounded integer locals — const off =
     // i * stride —: an int64, read as float64 only where a number is needed)
@@ -14310,6 +14559,26 @@ function nestedBitwise(side: AstNode): { code: string; unsigned: boolean } | und
       const lCode = lConst !== undefined ? `int32(${lConst})` : lNest!.code;
       const rCode = rConst !== undefined ? `int32(${rConst})` : rNest!.code;
       return { code: `(${lCode} ${opKind === 'PlusToken' ? '+' : '-'} ${rCode})`, unsigned: false };
+    }
+  }
+  // Exact int32 * small literal inside bitwise ops: |int32| * |c| <= 2^31 * (2^22-1) < 2^53,
+  // so float64 product is exact and low 32 bits match int32 multiplication
+  if (opKind === 'AsteriskToken') {
+    const lConst = literalInt32(side.left);
+    const rConst = literalInt32(side.right);
+    const fitsExact = (n: AstNode, maxC: number): boolean => {
+      if (isIdentifier(n)) {
+        const b = intLocalBounds.get(n);
+        if (b && b.maxAbs > 2147483647) return b.maxAbs * maxC <= 9007199254740991;
+      }
+      return true;
+    };
+    if (rConst !== undefined && Math.abs(rConst) <= 4194303 && fitsExact(side.left, Math.abs(rConst))) {
+      const lNest = lConst !== undefined ? { code: `int32(${lConst})`, unsigned: false } : nestedBitwise(side.left);
+      if (lNest && !lNest.unsigned) return { code: `(${lNest.code} * int32(${rConst}))`, unsigned: false };
+    } else if (lConst !== undefined && Math.abs(lConst) <= 4194303 && fitsExact(side.right, Math.abs(lConst))) {
+      const rNest = nestedBitwise(side.right);
+      if (rNest && !rNest.unsigned) return { code: `(int32(${lConst}) * ${rNest.code})`, unsigned: false };
     }
   }
   const bitOp = bitwiseOps[opKind];
@@ -15703,7 +15972,17 @@ function inlineTypedDispatch(node: AstNode, code: string): string | undefined {
     if (!isIdentifier(unwrapParentheses(expr.left))) return undefined;
     expr = unwrapParentheses(expr.right);
   }
-  const site = typedDispatchSites.get(expr);
+  let site = typedDispatchSites.get(expr);
+  if (!site && expr && isBinaryExpression(expr)) {
+    const l = unwrapParentheses(expr.left);
+    const r = unwrapParentheses(expr.right);
+    const lSite = typedDispatchSites.get(l);
+    const rSite = typedDispatchSites.get(r);
+    const isSimple = (n: AstNode): boolean =>
+      n.kind === 'NumericLiteral' || n.kind === 'StringLiteral' || n.kind === 'TrueKeyword' || n.kind === 'FalseKeyword' || isIdentifier(n);
+    if (lSite && !rSite && isSimple(r)) site = lSite;
+    else if (rSite && !lSite && isSimple(l)) site = rSite;
+  }
   if (!site) return undefined;
   const d = typedDispatchers.get(site.name);
   if (!d) return undefined;
@@ -15728,8 +16007,14 @@ function finishInlineDispatch(code: string): string {
   return code.replace(/\u0005(\d+)\u0006/g, (_, i: string) => {
     const p = pendingInlineDispatch[Number(i)];
     const d = typedDispatchers.get(p.name);
-    const cases = d ? typedDispatchCases(d, true) : [];
+    if (!d) return '';
+    const cases = typedDispatchCases(d, true);
     if (cases.length > 4) return '';
+    if (cases.length === 0) {
+      const fnType = `func(${d.params.join(', ')})${d.result ? ` ${d.result}` : ''}`;
+      const callArgs = [p.v, ...p.args].join(', ');
+      return `case *TnMap[string, interface{}]: if __f, __ok := tnHitMethod[${fnType}](${p.v}, &__tnCallIC_${p.name}); __ok && __f != nil { ${p.withCall(`__f(${p.args.join(', ')})`)} } else { ${p.withCall(`tnCallSlow_${p.name}(${callArgs})`)} }; `;
+    }
     return cases.map((c) => `case *${getSafeName(c.className)}: ${p.withCall(`${p.v}.${c.goName}(${p.args.join(', ')})`)}; `).join('');
   });
 }
@@ -16549,6 +16834,11 @@ function intIndexExpr(node: AstNode): string | undefined {
       const r = intIndexExpr(e.right);
       if (l && r) return `(${l} ${kind === 'PlusToken' ? '+' : kind === 'MinusToken' ? '-' : '&'} ${r})`;
     }
+    if ((kind === 'AmpersandToken' || kind === 'GreaterThanGreaterThanToken' || kind === 'GreaterThanGreaterThanGreaterThanToken') &&
+      inferExpressionType(e.left) !== '*tnbig.Int' && inferExpressionType(e.right) !== '*tnbig.Int') {
+      const nb = nestedBitwise(e);
+      if (nb) return `int(${nb.code})`;
+    }
   }
   return undefined;
 }
@@ -17260,19 +17550,113 @@ const COMPOUND_BITWISE_OPS: Record<string, string> = {
   GreaterThanGreaterThanEqualsToken: '>>', GreaterThanGreaterThanGreaterThanEqualsToken: '>>>'
 };
 
+// Whether an expression is guaranteed to evaluate to an exact int32 value in [-2^31, 2^31-1].
+function isExactInt32RangeExpr(n: AstNode | undefined): boolean {
+  if (!n) return false;
+  const e = unwrapParentheses(n);
+  if (exactLiteralInt32(e) !== undefined) return true;
+  if (isMathImulCall(e)) return true;
+  if (isPrefixUnaryExpression(e) && e.operator === 'TildeToken') return true;
+  if (isBinaryExpression(e)) {
+    const k = e.operatorToken.kind;
+    if (bitwiseOps[k] && k !== 'GreaterThanGreaterThanGreaterThanToken') {
+      return inferExpressionType(e.left) !== '*tnbig.Int' && inferExpressionType(e.right) !== '*tnbig.Int';
+    }
+    if (k === 'PlusToken' || k === 'MinusToken') {
+      const bounded = (side: AstNode): boolean => {
+        const u = unwrapParentheses(side);
+        if (exactLiteralInt32(u) !== undefined) return Math.abs(exactLiteralInt32(u)!) <= 0x3fffffff;
+        if (isBinaryExpression(u) && u.operatorToken.kind === 'AmpersandToken') {
+          const rm = exactLiteralInt32(u.right);
+          const lm = exactLiteralInt32(u.left);
+          return (rm !== undefined && rm >= 0 && rm <= 0x3fffffff) || (lm !== undefined && lm >= 0 && lm <= 0x3fffffff);
+        }
+        return false;
+      };
+      if (bounded(e.left) && bounded(e.right)) return true;
+    }
+  }
+  return false;
+}
+
+// Returns the set of constructor parameter names of a non-exported top-level class
+// whose call sites all pass guaranteed exact-int32 expressions and that are never reassigned.
+function ctorInt32ParamNames(cls: AstNode): Set<string> {
+  const result = new Set<string>();
+  const clsName: string = cls.name?.text ?? '';
+  if (!clsName || hasModifier(cls, 'ExportKeyword') || cls.parent?.kind !== 'SourceFile') return result;
+  const ctor = (cls.members ?? []).find((m: AstNode) => isConstructorDeclaration(m));
+  if (!ctor || !ctor.body) return result;
+  const params: AstNode[] = ctor.parameters ?? [];
+  if (params.length === 0) return result;
+  const candidateIdx: number[] = [];
+  for (let i = 0; i < params.length; i++) {
+    const p = params[i];
+    if (!isIdentifier(p.name) || p.dotDotDotToken || p.initializer || p.questionToken) continue;
+    if (p.type && p.type.kind !== 'NumberKeyword') continue;
+    const pName: string = p.name.text;
+    const reassigned = containsNode(ctor.body, (n) =>
+      (isBinaryExpression(n) && isAssignmentOperatorKind(n.operatorToken.kind) && isIdentifier(unwrapParentheses(n.left)) && unwrapParentheses(n.left).text === pName) ||
+      ((isPrefixUnaryExpression(n) || isPostfixUnaryExpression(n)) && (n.operator === 'PlusPlusToken' || n.operator === 'MinusMinusToken') && isIdentifier(unwrapParentheses(n.operand)) && unwrapParentheses(n.operand).text === pName)
+    );
+    if (!reassigned) candidateIdx.push(i);
+  }
+  if (candidateIdx.length === 0) return result;
+  const alive = new Set<number>(candidateIdx);
+  let escaped = false;
+  let sawCtorCall = false;
+  const walk = (n: AstNode | undefined): void => {
+    if (!n || escaped || alive.size === 0 || typeof n !== 'object') return;
+    if (isIdentifier(n) && n.text === clsName) {
+      const p = n.parent;
+      if (!p) { escaped = true; return; }
+      if (p === cls && p.name === n) return;
+      if (p.kind === 'TypeReference' && p.typeName === n) return;
+      if (isPropertyAccessExpression(p) && p.name === n) return;
+      if (isPropertyAccessExpression(p) && p.expression === n) return;
+      if (isBinaryExpression(p) && p.operatorToken.kind === 'InstanceOfKeyword' && p.right === n) return;
+      if (isNewExpression(p) && p.expression === n) {
+        sawCtorCall = true;
+        const args: AstNode[] = p.arguments ?? [];
+        for (const idx of [...alive]) {
+          if (idx >= args.length || !isExactInt32RangeExpr(args[idx])) alive.delete(idx);
+        }
+        return;
+      }
+      escaped = true;
+      return;
+    }
+    for (const key of Object.keys(n)) {
+      if (key === 'parent') continue;
+      const v = (n as any)[key];
+      if (Array.isArray(v)) {
+        for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') walk(c);
+      } else if (v && typeof v === 'object' && typeof v.kind === 'string') walk(v);
+    }
+  };
+  walk(cls.parent);
+  if (!escaped && sawCtorCall) {
+    for (const idx of alive) result.add(params[idx].name.text);
+  }
+  return result;
+}
+
 function int32PrivateField(member: AstNode): boolean {
   const cached = int32PrivateFieldCache.get(member);
   if (cached !== undefined) return cached;
+  const cls = member.parent;
+  const hasInt32Init = !!member.initializer && exactLiteralInt32(member.initializer) !== undefined;
+  const noInitNumber = !member.initializer && member.type?.kind === 'NumberKeyword';
   let ok = isPropertyDeclaration(member) && member.name?.kind === 'PrivateIdentifier' && !member.questionToken &&
     !hasModifier(member, 'StaticKeyword') && !hasModifier(member, 'DeclareKeyword') && getDecorators(member).length === 0 && !isAutoAccessor(member) &&
-    !!member.initializer && exactLiteralInt32(member.initializer) !== undefined && (!member.type || member.type.kind === 'NumberKeyword');
-  const cls = member.parent;
+    (hasInt32Init || noInitNumber) && (!member.type || member.type.kind === 'NumberKeyword');
   if (ok && (!cls || !(cls.members ?? []).includes(member))) ok = false;
+  const ctorParams = ok ? ctorInt32ParamNames(cls) : new Set<string>();
   const reads: AstNode[] = [];
   const writes: { node: AstNode; access: AstNode }[] = [];
   if (ok) {
     const text: string = member.name.text;
-    const walk = (n: AstNode | undefined, rebound: boolean): void => {
+    const walk = (n: AstNode | undefined, rebound: boolean, inCtor: boolean): void => {
       if (!n || !ok || typeof n !== 'object') return;
       // (a function or class of its own: its `this` is another value)
       const rebinds = rebound || isFunctionDeclaration(n) || isFunctionExpression(n) || isClassDeclaration(n) || n.kind === 'ClassExpression';
@@ -17290,9 +17674,11 @@ function int32PrivateField(member: AstNode): boolean {
         if (up && isBinaryExpression(up) && up.left === child && isAssignmentOperatorKind(up.operatorToken.kind)) {
           const op = up.operatorToken.kind;
           const statement = up.parent?.kind === 'ExpressionStatement';
-          if (statement && ((op === 'EqualsToken' && isInt32ProducingExpr(up.right)) || COMPOUND_BITWISE_OPS[op])) {
+          const rhsU = unwrapParentheses(up.right);
+          const isCtorInt32Param = inCtor && !rebound && isIdentifier(rhsU) && ctorParams.has(rhsU.text);
+          if (statement && ((op === 'EqualsToken' && (isInt32ProducingExpr(up.right) || isCtorInt32Param)) || COMPOUND_BITWISE_OPS[op])) {
             writes.push({ node: up, access: n });
-            walk(up.right, rebinds);
+            walk(up.right, rebinds, inCtor);
             return;
           }
           ok = false;
@@ -17311,15 +17697,16 @@ function int32PrivateField(member: AstNode): boolean {
         if (key === 'parent') continue;
         const v = (n as any)[key];
         if (Array.isArray(v)) {
-          for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') walk(c, rebinds);
-        } else if (v && typeof v === 'object' && typeof v.kind === 'string') walk(v, rebinds);
+          for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') walk(c, rebinds, inCtor);
+        } else if (v && typeof v === 'object' && typeof v.kind === 'string') walk(v, rebinds, inCtor);
       }
     };
     for (const m of cls.members ?? []) {
       // (a static member's `this` is the class)
       const isStatic = hasModifier(m, 'StaticKeyword') || m.kind === 'ClassStaticBlockDeclaration';
-      walk(m, isStatic);
+      walk(m, isStatic, isConstructorDeclaration(m));
     }
+    if (noInitNumber && writes.length === 0) ok = false;
   }
   if (ok) {
     const goName = privateGoName(member.name.text);
@@ -22394,12 +22781,16 @@ function peekRead(code: string): string {
 }
 
 function readAsNumber(code: string): string {
+  const dv = unwrapWholeCall(code, 'tnDynValAny');
+  if (dv !== undefined) return `tnDynValNum(${dv})`;
   const ic = unwrapWholeCall(code, 'TnGetRefIC') ?? unwrapWholeCall(code, 'TnGetPeekIC');
   if (ic !== undefined) return `TnGetNumberIC(${ic})`;
   return `TnNumber(${peekRead(code)})`;
 }
 
 function readAsFloat(code: string): string {
+  const dv = unwrapWholeCall(code, 'tnDynValAny');
+  if (dv !== undefined) return `tnDynValFloat(${dv})`;
   const ic = unwrapWholeCall(code, 'TnGetRefIC') ?? unwrapWholeCall(code, 'TnGetPeekIC');
   if (ic !== undefined) return `TnGetFloatIC(${ic})`;
   return `TnAs[float64](${peekRead(code)})`;
@@ -22412,15 +22803,115 @@ function readLength(code: string): string {
 }
 
 function readAsTruthy(code: string): string {
+  const dv = unwrapWholeCall(code, 'tnDynValAny');
+  if (dv !== undefined) return `tnDynValTruthy(${dv})`;
   const ic = unwrapWholeCall(code, 'TnGetRefIC') ?? unwrapWholeCall(code, 'TnGetPeekIC');
   if (ic !== undefined) return `TnGetTruthyIC(${ic})`;
   return `TnTruthy(${peekRead(code)})`;
 }
 
 function toDynValExpr(code: string): string | undefined {
+  const dv = unwrapWholeCall(code, 'tnDynValAny');
+  if (dv !== undefined) return dv;
   const ic = unwrapWholeCall(code, 'TnGetRefIC') ?? unwrapWholeCall(code, 'TnGetPeekIC');
   if (ic !== undefined) return `TnGetValIC(${ic})`;
   return undefined;
+}
+
+const DYN_VAL_SAFE_BINOPS = new Set([
+  'PlusToken', 'MinusToken', 'AsteriskToken', 'SlashToken', 'PercentToken', 'AsteriskAsteriskToken',
+  'LessThanToken', 'LessThanEqualsToken', 'GreaterThanToken', 'GreaterThanEqualsToken',
+  'EqualsEqualsToken', 'ExclamationEqualsToken', 'EqualsEqualsEqualsToken', 'ExclamationEqualsEqualsToken',
+  'AmpersandToken', 'BarToken', 'CaretToken', 'LessThanLessThanToken', 'GreaterThanGreaterThanToken', 'GreaterThanGreaterThanGreaterThanToken'
+]);
+
+const DYN_VAL_SAFE_UNARY = new Set(['PlusToken', 'MinusToken', 'ExclamationToken', 'TildeToken']);
+
+function dynValReadsIn(name: string, statements: AstNode[]): AstNode[] | undefined {
+  const reads: AstNode[] = [];
+  let ok = true;
+  const scan = (n: AstNode | undefined, inFn: boolean): void => {
+    if (!n || !ok) return;
+    if ((n.kind === 'VariableDeclaration' || n.kind === 'Parameter' || n.kind === 'BindingElement') && n.name && isIdentifier(n.name) && n.name.text === name) {
+      ok = false;
+      return;
+    }
+    const nextInFn = inFn || FUNCTION_LIKE_KINDS.has(n.kind);
+    if (isIdentifier(n) && n.text === name) {
+      const p = n.parent;
+      if (!p) { ok = false; return; }
+      if (isPropertyAccessExpression(p) && p.name === n) return;
+      if (p.kind === 'PropertyAssignment' && p.name === n) return;
+      if (nextInFn || isAssignmentTarget(n)) { ok = false; return; }
+      let cur: AstNode = n;
+      let up: AstNode | undefined = p;
+      while (up && isParenthesizedExpression(up)) { cur = up; up = up.parent; }
+      if (!up) { ok = false; return; }
+      const safe =
+        (isBinaryExpression(up) && DYN_VAL_SAFE_BINOPS.has(up.operatorToken.kind)) ||
+        (isPrefixUnaryExpression(up) && DYN_VAL_SAFE_UNARY.has(up.operator)) ||
+        ((up.kind === 'IfStatement' || up.kind === 'WhileStatement' || up.kind === 'DoStatement') && up.expression === cur) ||
+        (isConditionalExpression(up) && up.condition === cur);
+      if (!safe) { ok = false; return; }
+      reads.push(n);
+      return;
+    }
+    for (const key of Object.keys(n)) {
+      if (key === 'parent') continue;
+      const v = (n as any)[key];
+      if (Array.isArray(v)) {
+        for (const c of v) if (c && typeof c === 'object' && typeof c.kind === 'string') scan(c, nextInFn);
+      } else if (v && typeof v === 'object' && typeof v.kind === 'string') scan(v, nextInFn);
+    }
+  };
+  for (const s of statements) scan(s, false);
+  return ok ? reads : undefined;
+}
+
+// const p = obj.prop (dynamic property read) whose uses only inspect primitive/numeric/comparison
+// values: keep as Go tnDynVal to avoid tnBoxFloat allocation + interface{} unboxing at every read.
+function visitDynValConst(node: AstNode): string | undefined {
+  const list = node.declarationList;
+  if (!list || list.declarationKind !== 'const' || (list.declarations ?? []).length !== 1) return undefined;
+  const block = node.parent;
+  const isMainSF = block?.kind === 'SourceFile' && !emittingModuleFile;
+  if (!block || (block.kind !== 'Block' && block.kind !== 'CaseClause' && block.kind !== 'DefaultClause' && !isMainSF)) return undefined;
+  const decl = list.declarations[0];
+  if (!isIdentifier(decl.name) || decl.type || !decl.initializer) return undefined;
+  const name: string = decl.name.text;
+  if (isMainSF && (decl.tnForwardDeclared || mainGlobalVarNames.has(name))) return undefined;
+  const init = unwrapParentheses(decl.initializer);
+  if (
+    !isPropertyAccessExpression(init) ||
+    hasQuestionDot(init) ||
+    !isIdentifier(init.name) ||
+    init.name.text === 'length' ||
+    init.name.text === 'size' ||
+    !hasDynamicProperties(init.expression) ||
+    isProcessEnv(init.expression) ||
+    typedAccessorFor(init.expression, memberKey(init.name) ?? init.name.text, 'get')
+  ) {
+    return undefined;
+  }
+  const statements: AstNode[] = block.statements ?? [];
+  const at = statements.indexOf(node);
+  const reads = dynValReadsIn(name, statements.slice(at + 1));
+  if (!reads || reads.length === 0) return undefined;
+  const priorReads = dynValReadsIn(name, statements.slice(0, at));
+  if (priorReads === undefined || priorReads.length > 0) return undefined;
+  const initRaw = visit(init);
+  const icArgs = unwrapWholeCall(initRaw, 'TnGetRefIC');
+  const goName = getSafeName(name);
+  variableGoTypes.set(name, 'interface{}');
+  if (icArgs === undefined) {
+    return `${goName} := ${initRaw};\n\t_ = ${goName};\n\t`;
+  }
+  for (const r of reads) dynValLocalReads.set(r, goName);
+  const exp = expandTopLevelIC(`TnGetValIC(${icArgs})`);
+  if (exp.pre.length > 0) {
+    return `${exp.pre.join(';\n\t\t')};\n\t\t${goName} := ${exp.expr};\n\t\t_ = ${goName};\n\t`;
+  }
+  return `${goName} := ${exp.expr};\n\t_ = ${goName};\n\t`;
 }
 
 // Split a top-level comma-separated Go argument list into its arguments
@@ -22651,14 +23142,15 @@ function expandTopLevelIC(code: string): { pre: string[]; expr: string } {
               const useFast = !!icEnt && !!activeLoopICScope?.fastMode;
               const mapVar = useFast ? loopICMapVar(objVar) : undefined;
               const directMap = useFast && !!mapVar && !!activeLoopICScope?.shapeGuarded;
+              const typedMapVar = mapVar ?? (useFast && variableGoTypes.get(objVar) === '*TnMap[string, interface{}]' ? objVar : undefined);
               const hitFloat = useFast
-                ? (mapVar ? `tnHitMapFieldsFloat(${mapVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})` : `tnHitObjFieldsFloat(${objVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})`)
+                ? (typedMapVar ? `tnHitMapFieldsFloat(${typedMapVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})` : `tnHitObjFieldsFloat(${objVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})`)
                 : `tnHitFloat(${objVar}, ${effIC})`;
               const hitAny = useFast
-                ? (mapVar ? `tnHitMapFieldsAny(${mapVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})` : `tnHitObjFieldsAny(${objVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})`)
+                ? (typedMapVar ? `tnHitMapFieldsAny(${typedMapVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})` : `tnHitObjFieldsAny(${objVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})`)
                 : `tnHitAny(${objVar}, ${effIC})`;
               const hitLen = useFast
-                ? (mapVar ? `tnHitMapFieldsLen(${mapVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})` : `tnHitObjFieldsLen(${objVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})`)
+                ? (typedMapVar ? `tnHitMapFieldsLen(${typedMapVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})` : `tnHitObjFieldsLen(${objVar}, ${icEnt!.shVar}, ${icEnt!.idxVar}, ${icEnt!.maskVar})`)
                 : `tnHitLen(${objVar}, ${effIC})`;
               if (fn === 'TnGetValIC') {
                 if (directMap) {
@@ -36832,14 +37324,40 @@ func tnCollationUnits(s string, numeric bool, ignorePunctuation bool) []tnCollat
 	return units
 }
 
+// ASCII fast table for root collation: low 2 bits = class (1 space/punct/sym,
+// 2 digit, 3 letter/other), upper bits = primary lowercase ASCII byte.
+var tnCollationASCII = func() [128]uint16 {
+	var t [128]uint16
+	for r := rune(0); r < 128; r++ {
+		cls := uint16(3)
+		prim := unicode.ToLower(r)
+		switch {
+		case unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
+			cls = 1
+		case unicode.IsDigit(r):
+			cls = 2
+			prim = r
+		}
+		t[r] = uint16(prim)<<2 | cls
+	}
+	return t
+}()
+
 // The next unit of s from byte i (non-numeric collation): its class (0 at the
 // end), its primary key (a digit compares as itself) and the next byte
 func tnCollationNext(s string, i int, ignorePunctuation bool) (int, rune, int) {
 	for i < len(s) {
-		r, size := rune(s[i]), 1
-		if r >= 0x80 {
-			r, size = utf8.DecodeRuneInString(s[i:])
+		c := s[i]
+		if c < 0x80 {
+			i++
+			e := tnCollationASCII[c]
+			cls := int(e & 3)
+			if cls == 1 && ignorePunctuation {
+				continue
+			}
+			return cls, rune(e >> 2), i
 		}
+		r, size := utf8.DecodeRuneInString(s[i:])
 		i += size
 		base := r
 		if r >= 0xc0 && r <= 0x17f {
@@ -37499,6 +38017,67 @@ func tnIsArraySlow(v interface{}) bool {
 		rv = rv.Elem()
 	}
 	return rv.Kind() == reflect.Slice
+}
+
+func tnIsArrayLen(v interface{}) (int, bool) {
+	switch t := v.(type) {
+	case *[]interface{}:
+		if t != nil {
+			return len(*t), true
+		}
+		return 0, false
+	case []interface{}:
+		return len(t), true
+	case *[]float64:
+		if t != nil {
+			return len(*t), true
+		}
+		return 0, false
+	case []float64:
+		return len(t), true
+	case *[]string:
+		if t != nil {
+			return len(*t), true
+		}
+		return 0, false
+	case []string:
+		return len(t), true
+	case nil, float64, string, bool:
+		return 0, false
+	}
+	return tnIsArrayLenSlow(v)
+}
+
+//go:noinline
+func tnIsArrayLenSlow(v interface{}) (int, bool) {
+	switch t := v.(type) {
+	case []byte, *[]byte:
+		return 0, false
+	case []bool:
+		return len(t), true
+	case *[]bool:
+		if t != nil {
+			return len(*t), true
+		}
+		return 0, false
+	case []int:
+		return len(t), true
+	case *[]int:
+		if t != nil {
+			return len(*t), true
+		}
+		return 0, false
+	case interface{ TnItems() *[]interface{} }:
+		return len(*t.TnItems()), true
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer && !rv.IsNil() {
+		rv = rv.Elem()
+	}
+	if rv.Kind() == reflect.Slice {
+		return rv.Len(), true
+	}
+	return 0, false
 }`,
   mapAssign: `// A Map / Set's contents replaced by another's (a converted copy a callee
 // changed — retainWhere_Set deleting from it): the caller's map, in the
@@ -37562,7 +38141,7 @@ var tnZeroFloat64Val interface{} = float64(0)
 var tnFloat64TypePtr = (*[2]unsafe.Pointer)(unsafe.Pointer(&tnZeroFloat64Val))[0]
 
 func tnBoxFloat(f float64) interface{} {
-	if i := int(f); i >= 0 && i < len(tnSmallFloats) && float64(i) == f && (i != 0 || 1/f > 0) {
+	if i := int(f); i >= 0 && i < len(tnSmallFloats) && float64(i) == f && (i != 0 || !math.Signbit(f)) {
 		return tnSmallFloats[i]
 	}
 	return f
@@ -37902,13 +38481,16 @@ func tnFastLen(v interface{}) float64 {
 	return 0
 }
 
-// Inlineable monomorphic fast-hit helpers (each under Go's inline budget so
+// Inlineable mono/polymorphic fast-hit helpers (each under Go's inline budget so
 // callers inline the shape check directly into hot loops and CSE m / m.shape).
 func tnHitFloat(obj interface{}, ic *tnPIC) (float64, bool) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
-		if s := ic.s0.Load(); s != nil && s.isNum {
-			if sh := m.shape; sh != nil && (sh == s.shape || sh.ctorRoot == s.shape) {
-				return m.nums[s.idx], true
+		if t := ic.poly.Load(); t != nil {
+			if sh := m.shape; sh != nil {
+				e := &t.direct[(uint64(uintptr(unsafe.Pointer(sh)))*t.mult)>>60]
+				if e.shape == sh && e.isNum {
+					return m.nums[e.idx], true
+				}
 			}
 		}
 	}
@@ -37934,10 +38516,13 @@ func tnHitAny(obj interface{}, ic *tnPIC) (interface{}, bool) {
 
 func tnHitSetFloat(obj interface{}, val float64, ic *tnPIC) bool {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil {
-		if s := ic.s0.Load(); s != nil && s.isNum {
-			if sh := m.shape; sh != nil && (sh == s.shape || sh.ctorRoot == s.shape) {
-				m.nums[s.idx] = val
-				return true
+		if t := ic.poly.Load(); t != nil {
+			if sh := m.shape; sh != nil {
+				e := &t.direct[(uint64(uintptr(unsafe.Pointer(sh)))*t.mult)>>60]
+				if e.shape == sh && e.isNum {
+					m.nums[e.idx] = val
+					return true
+				}
 			}
 		}
 	}
@@ -38110,6 +38695,34 @@ func tnDynValOf(v interface{}) tnDynVal {
 		return tnDynVal{num: f, isNum: true}
 	}
 	return tnDynVal{val: v}
+}
+
+func tnDynValAny(v tnDynVal) interface{} {
+	if v.isNum {
+		return tnBoxFloat(v.num)
+	}
+	return v.val
+}
+
+func tnDynValNum(v tnDynVal) float64 {
+	if v.isNum {
+		return v.num
+	}
+	return tnNumberSlow(v.val)
+}
+
+func tnDynValFloat(v tnDynVal) float64 {
+	if v.isNum {
+		return v.num
+	}
+	return TnAs[float64](v.val)
+}
+
+func tnDynValTruthy(v tnDynVal) bool {
+	if v.isNum {
+		return v.num != 0 && !math.IsNaN(v.num)
+	}
+	return TnTruthy(v.val)
 }
 
 func TnDynamicAddFloatV(a tnDynVal, b tnDynVal) float64 {
@@ -38312,7 +38925,13 @@ func TnGetValIC(obj interface{}, key string, ic *tnPIC) tnDynVal {
 
 func tnGetValICSlow(obj interface{}, key string, ic *tnPIC) tnDynVal {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.shape != nil {
-		if s := ic.find(m.shape); s != nil {
+		s := ic.findSlow(m.shape)
+		if s == nil {
+			if s0 := ic.s0.Load(); s0 != nil && (s0.shape == m.shape || (s0.shape == m.shape.ctorRoot && s0.mask != 0)) {
+				s = s0
+			}
+		}
+		if s != nil {
 			if s.isNum {
 				return tnDynVal{num: m.nums[s.idx], isNum: true}
 			}
@@ -38929,7 +39548,13 @@ func TnSetFloatIC(obj interface{}, key string, val float64, ic *tnPIC) {
 func tnSetFloatICSlow(obj interface{}, key string, val float64, ic *tnPIC) {
 	if m, ok := obj.(*TnMap[string, interface{}]); ok && m != nil && m.flags&(tnFlagJSMask|tnFlagHasAccessor) == 0 {
 		if m.shape != nil {
-			if s := ic.find(m.shape); s != nil && s.mask != 0 {
+			s := ic.findSlow(m.shape)
+			if s == nil {
+				if s0 := ic.s0.Load(); s0 != nil && (s0.shape == m.shape || (s0.shape == m.shape.ctorRoot && s0.mask != 0)) {
+					s = s0
+				}
+			}
+			if s != nil && s.mask != 0 {
 				if s.isNum {
 					m.nums[s.idx] = val
 					return
@@ -42081,6 +42706,13 @@ func TnLength(v interface{}) float64 {
 			return float64(len(*t))
 		}
 		return 0
+	}
+	return tnLengthSlow(v)
+}
+
+//go:noinline
+func tnLengthSlow(v interface{}) float64 {
+	switch t := v.(type) {
 	case *TnMap[string, interface{}]:
 		if t != nil {
 			if lv, ok := tnMapGetStr(t, "length"); ok {
@@ -42366,10 +42998,34 @@ func TnStableSort[T any](s []T, cmp func(a, b T) float64) {
 	}
 }
 
+const tnDigits100 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+func tnAppendSmallInt(b []byte, i int64) []byte {
+	if uint64(i) < 10000 {
+		u := uint(i)
+		if u < 10 {
+			return append(b, byte('0'+u))
+		}
+		if u < 100 {
+			p := u * 2
+			return append(b, tnDigits100[p], tnDigits100[p+1])
+		}
+		if u < 1000 {
+			q := u / 100
+			p := (u - q*100) * 2
+			return append(b, byte('0'+q), tnDigits100[p], tnDigits100[p+1])
+		}
+		hi := (u / 100) * 2
+		lo := (u % 100) * 2
+		return append(b, tnDigits100[hi], tnDigits100[hi+1], tnDigits100[lo], tnDigits100[lo+1])
+	}
+	return strconv.AppendInt(b, i, 10)
+}
+
 // b with TnNumStr(f) appended (a template's number, formatted in place)
 func tnAppendNum(b []byte, f float64) []byte {
 	if f == math.Trunc(f) && f < 9007199254740992 && f > -9007199254740992 && (f != 0 || !math.Signbit(f)) {
-		return strconv.AppendInt(b, int64(f), 10)
+		return tnAppendSmallInt(b, int64(f))
 	}
 	if f == 0 {
 		return append(b, '0')
@@ -42432,6 +43088,14 @@ func TnObjectTypeTag(v interface{}) string {
 }
 
 func TnNumber(v interface{}) float64 {
+	if f, ok := v.(float64); ok {
+		return f
+	}
+	return tnNumberSlow(v)
+}
+
+//go:noinline
+func tnNumberSlow(v interface{}) float64 {
 	switch t := v.(type) {
 	case float64:
 		return t
@@ -42451,6 +43115,21 @@ func TnNumber(v interface{}) float64 {
 		}
 		return 0
 	case string:
+		if len(t) > 0 && len(t) <= 15 && t[0] >= '0' && t[0] <= '9' {
+			var u uint64
+			allDigits := true
+			for i := 0; i < len(t); i++ {
+				c := t[i]
+				if c < '0' || c > '9' {
+					allDigits = false
+					break
+				}
+				u = u*10 + uint64(c-'0')
+			}
+			if allDigits {
+				return float64(u)
+			}
+		}
 		s := strings.TrimSpace(t)
 		if s == "" {
 			return 0
@@ -42594,7 +43273,7 @@ slowParseInt:
 // Almost every operand of a bitwise op is already an int32 (flags, masks,
 // indexes): that path is one compare and a conversion, small enough to inline
 func TnInt32(f float64) int32 {
-	if f > -9.2e18 && f < 9.2e18 {
+	if math.Float64bits(f)<<1 < 0x87c0000000000000 {
 		return int32(int64(f))
 	}
 	return tnInt32Wide(f)
@@ -42621,9 +43300,9 @@ func TnMod(a, b float64) float64 {
 		if a < b {
 			return a
 		}
-		ia, ib := int32(a), int32(b)
-		if ia > 0 && ib > 0 && float64(ia) == a && float64(ib) == b {
-			return float64(ia % ib)
+		ua, ub := uint32(a), uint32(b)
+		if ub != 0 && float64(ua) == a && float64(ub) == b {
+			return float64(ua % ub)
 		}
 	}
 	return tnModSlow(a, b)
@@ -43308,6 +43987,14 @@ func TnAsPtr[T any](v interface{}) *T {
 }
 
 func TnAs[T any](v interface{}) T {
+	if t, ok := v.(T); ok {
+		return t
+	}
+	return tnAsSlow[T](v)
+}
+
+//go:noinline
+func tnAsSlow[T any](v interface{}) T {
 	if p, ok := v.(*T); ok && p != nil {
 		return *p
 	}
@@ -43317,8 +44004,8 @@ func TnAs[T any](v interface{}) T {
 			return items
 		}
 	}
-	t, ok := v.(T)
-	if !ok && v != nil {
+	var t T
+	if v != nil {
 		// (a structural view copy converted back to its origin type or a sibling type)
 		if tnAnyViews.Load() {
 			if origin, vok := tnViewOrigin(v); vok {
@@ -46173,6 +46860,9 @@ func tnStrCount(s string) int {
 	if len(s) < 64 && tnStrIsASCII(s) {
 		return len(s)
 	}
+	if len(s) < 24 {
+		return utf8.RuneCountInString(s)
+	}
 	p := unsafe.StringData(s)
 	if c := tnStrIdxLast.Load(); c != nil && c.p == p && c.n == len(s) {
 		if c.ascii {
@@ -46188,9 +46878,10 @@ func tnStrCount(s string) int {
 			}
 			return len(c.offs) - 1
 		}
-		// Short uncached string (e.g. one-off s.slice(2, 9).length): count
-		// directly without allocating a tnStrIdx or []int offsets slice
-		if len(s) < 64 {
+		// Short/medium uncached string (e.g. s.slice(...).length or decoded
+		// buffer text): count directly without allocating a tnStrIdx or
+		// []int/[]rune tables that may never be indexed.
+		if len(s) < 512 {
 			return utf8.RuneCountInString(s)
 		}
 	}
@@ -46264,17 +46955,16 @@ func tnStrASCII(s string) bool {
 
 // Fast bounds-checked ASCII character access (when caller already proved tnStrASCII(s))
 func TnAsciiCharAt(s string, i float64) string {
-	n := tnStrPos(i)
-	if i >= 0 && n < len(s) {
+	if i >= 0 && i < float64(len(s)) {
+		n := int(i)
 		return s[n : n+1]
 	}
 	return ""
 }
 
 func TnAsciiCharCodeAt(s string, i float64) float64 {
-	n := tnStrPos(i)
-	if i >= 0 && n < len(s) {
-		return float64(s[n])
+	if i >= 0 && i < float64(len(s)) {
+		return float64(s[int(i)])
 	}
 	return math.NaN()
 }
@@ -46314,18 +47004,18 @@ func TnCharCodeAt(s string, i float64) float64 {
 	if i < 0 {
 		return math.NaN()
 	}
-	// (a short ASCII prefix: byte n is UTF-16 unit n, no index needed)
-	if n < 32 && n < len(s) {
-		j := 0
-		for ; j <= n && s[j] < 0x80; j++ {
-		}
-		if j > n {
-			return float64(s[n])
-		}
-	}
 	p := unsafe.StringData(s)
 	c := tnStrIdxLast.Load()
 	if c == nil || c.p != p || c.n != len(s) {
+		// (a short ASCII prefix: byte n is UTF-16 unit n, no index needed)
+		if n < 32 && n < len(s) {
+			j := 0
+			for ; j <= n && s[j] < 0x80; j++ {
+			}
+			if j > n {
+				return float64(s[n])
+			}
+		}
 		c = tnStrIndexOf(s)
 	}
 	if c.ascii {
@@ -46710,17 +47400,21 @@ const (
 )
 
 type tnJTField struct {
-	key  string
-	off  uintptr
-	plan *tnJTPlan
+	key       string
+	quotedKey string
+	off       uintptr
+	plan      *tnJTPlan
 }
 
 type tnJTPlan struct {
-	kind   int
-	t      reflect.Type // the struct (tnJTPtrStruct) or slice (tnJTSlice, tnJTPtrSlice) type
-	elem   *tnJTPlan
-	fields []tnJTField
-	ok     bool
+	kind       int
+	t          reflect.Type // the struct (tnJTPtrStruct) or slice (tnJTSlice, tnJTPtrSlice) type
+	elem       *tnJTPlan
+	elemSlice  reflect.Type // reflect.SliceOf(elem.t) for slab allocation of tnJTPtrStruct slices
+	elemSize   uintptr      // elem.t.Size() for slab indexing
+	plainSlice uint8        // 1 = []string, 2 = []float64
+	fields     []tnJTField
+	ok         bool
 }
 
 var tnJTPlans sync.Map
@@ -46754,6 +47448,14 @@ func tnJTBuild(t reflect.Type, building map[reflect.Type]*tnJTPlan) *tnJTPlan {
 	case reflect.Slice:
 		p.kind, p.t = tnJTSlice, t
 		p.elem = tnJTBuild(t.Elem(), building)
+		if t == reflect.TypeOf([]string(nil)) {
+			p.plainSlice = 1
+		} else if t == reflect.TypeOf([]float64(nil)) {
+			p.plainSlice = 2
+		} else if p.elem.kind == tnJTPtrStruct && p.elem.t != nil {
+			p.elemSlice = reflect.SliceOf(p.elem.t)
+			p.elemSize = p.elem.t.Size()
+		}
 		p.ok = true
 	case reflect.Pointer:
 		e := t.Elem()
@@ -46770,6 +47472,14 @@ func tnJTBuild(t reflect.Type, building map[reflect.Type]*tnJTPlan) *tnJTPlan {
 		case reflect.Slice:
 			p.kind, p.t = tnJTPtrSlice, e
 			p.elem = tnJTBuild(e.Elem(), building)
+			if e == reflect.TypeOf([]string(nil)) {
+				p.plainSlice = 1
+			} else if e == reflect.TypeOf([]float64(nil)) {
+				p.plainSlice = 2
+			} else if p.elem.kind == tnJTPtrStruct && p.elem.t != nil {
+				p.elemSlice = reflect.SliceOf(p.elem.t)
+				p.elemSize = p.elem.t.Size()
+			}
 			p.ok = true
 		case reflect.Struct:
 			// (not a class instance, a Map / Record type or an embedding struct)
@@ -46794,7 +47504,12 @@ func tnJTBuild(t reflect.Type, building map[reflect.Type]*tnJTPlan) *tnJTPlan {
 					continue
 				}
 				fp := tnJTBuild(f.Type, building)
-				p.fields = append(p.fields, tnJTField{key: strings.TrimSuffix(f.Name, "_"), off: f.Offset, plan: fp})
+				k := strings.TrimSuffix(f.Name, "_")
+				qk := ""
+				if !strings.ContainsAny(k, "\\"\\\\") {
+					qk = "\\"" + k + "\\":"
+				}
+				p.fields = append(p.fields, tnJTField{key: k, quotedKey: qk, off: f.Offset, plan: fp})
 			}
 			if len(p.fields) == 0 {
 				p.ok = false
@@ -46892,40 +47607,47 @@ func (d *tnJTDecoder) value(p *tnJTPlan, at unsafe.Pointer) bool {
 		if d.s[d.i] != '{' {
 			return false
 		}
-		d.i++
 		obj := reflect.New(p.t).UnsafePointer()
-		for n, f := range p.fields {
-			d.ws()
-			if n > 0 {
-				if d.i >= len(d.s) || d.s[d.i] != ',' {
-					return false
-				}
-				d.i++
-				d.ws()
-			}
-			key, ok := d.str()
-			if !ok || key != f.key {
-				return false
-			}
-			d.ws()
-			if d.i >= len(d.s) || d.s[d.i] != ':' {
-				return false
-			}
-			d.i++
-			if !d.value(f.plan, unsafe.Add(obj, f.off)) {
-				return false
-			}
-		}
-		d.ws()
-		if d.i >= len(d.s) || d.s[d.i] != '}' {
+		if !d.decodeStruct(p, obj) {
 			return false
 		}
-		d.i++
 		*(*unsafe.Pointer)(at) = obj
 		return true
 	case tnJTSlice:
+		if p.plainSlice == 1 {
+			out, ok := d.strSlice()
+			if !ok {
+				return false
+			}
+			*(*[]string)(at) = out
+			return true
+		}
+		if p.plainSlice == 2 {
+			out, ok := d.floatSlice()
+			if !ok {
+				return false
+			}
+			*(*[]float64)(at) = out
+			return true
+		}
 		return d.slice(p, reflect.NewAt(p.t, at).Elem())
 	case tnJTPtrSlice:
+		if p.plainSlice == 1 {
+			out, ok := d.strSlice()
+			if !ok {
+				return false
+			}
+			*(**[]string)(at) = &out
+			return true
+		}
+		if p.plainSlice == 2 {
+			out, ok := d.floatSlice()
+			if !ok {
+				return false
+			}
+			*(**[]float64)(at) = &out
+			return true
+		}
 		sp := reflect.New(p.t)
 		if !d.slice(p, sp.Elem()) {
 			return false
@@ -46934,6 +47656,141 @@ func (d *tnJTDecoder) value(p *tnJTPlan, at unsafe.Pointer) bool {
 		return true
 	}
 	return false
+}
+
+func (d *tnJTDecoder) decodeStruct(p *tnJTPlan, obj unsafe.Pointer) bool {
+	s := d.s
+	if d.i >= len(s) || s[d.i] != '{' {
+		return false
+	}
+	d.i++
+	for n := range p.fields {
+		f := &p.fields[n]
+		if n > 0 {
+			if d.i < len(s) && s[d.i] == ',' {
+				d.i++
+			} else {
+				d.ws()
+				if d.i >= len(s) || s[d.i] != ',' {
+					return false
+				}
+				d.i++
+			}
+		}
+		if f.quotedKey != "" && len(s)-d.i >= len(f.quotedKey) && s[d.i:d.i+len(f.quotedKey)] == f.quotedKey {
+			d.i += len(f.quotedKey)
+		} else {
+			d.ws()
+			key, ok := d.str()
+			if !ok || key != f.key {
+				return false
+			}
+			d.ws()
+			if d.i >= len(s) || s[d.i] != ':' {
+				return false
+			}
+			d.i++
+		}
+		if !d.value(f.plan, unsafe.Add(obj, f.off)) {
+			return false
+		}
+	}
+	if d.i < len(s) && s[d.i] == '}' {
+		d.i++
+		return true
+	}
+	d.ws()
+	if d.i >= len(s) || s[d.i] != '}' {
+		return false
+	}
+	d.i++
+	return true
+}
+
+func (d *tnJTDecoder) strSlice() ([]string, bool) {
+	s := d.s
+	if d.i >= len(s) || s[d.i] != '[' {
+		return nil, false
+	}
+	d.i++
+	d.ws()
+	if d.i < len(s) && s[d.i] == ']' {
+		d.i++
+		return []string{}, true
+	}
+	out := make([]string, 0, 4)
+	for {
+		d.ws()
+		e, ok := d.str()
+		if !ok {
+			return nil, false
+		}
+		out = append(out, e)
+		if d.i < len(s) && s[d.i] == ',' {
+			d.i++
+			continue
+		}
+		if d.i < len(s) && s[d.i] == ']' {
+			d.i++
+			return out, true
+		}
+		d.ws()
+		if d.i >= len(s) {
+			return nil, false
+		}
+		if s[d.i] == ',' {
+			d.i++
+			continue
+		}
+		if s[d.i] != ']' {
+			return nil, false
+		}
+		d.i++
+		return out, true
+	}
+}
+
+func (d *tnJTDecoder) floatSlice() ([]float64, bool) {
+	s := d.s
+	if d.i >= len(s) || s[d.i] != '[' {
+		return nil, false
+	}
+	d.i++
+	d.ws()
+	if d.i < len(s) && s[d.i] == ']' {
+		d.i++
+		return []float64{}, true
+	}
+	out := make([]float64, 0, 4)
+	for {
+		d.ws()
+		e, ok := d.number()
+		if !ok {
+			return nil, false
+		}
+		out = append(out, e)
+		if d.i < len(s) && s[d.i] == ',' {
+			d.i++
+			continue
+		}
+		if d.i < len(s) && s[d.i] == ']' {
+			d.i++
+			return out, true
+		}
+		d.ws()
+		if d.i >= len(s) {
+			return nil, false
+		}
+		if s[d.i] == ',' {
+			d.i++
+			continue
+		}
+		if s[d.i] != ']' {
+			return nil, false
+		}
+		d.i++
+		return out, true
+	}
 }
 
 // [a, b, …], each element read by elem
@@ -47000,16 +47857,63 @@ func (d *tnJTDecoder) slice(p *tnJTPlan, sv reflect.Value) bool {
 		sv.Set(reflect.ValueOf(out).Convert(p.t))
 		return true
 	case tnJTPtrStruct:
-		ptrs := make([]unsafe.Pointer, 0, 8)
-		if !d.items(func() bool {
-			var e unsafe.Pointer
-			if !d.value(p.elem, unsafe.Pointer(&e)) {
+		s := d.s
+		if d.i >= len(s) || s[d.i] != '[' {
+			return false
+		}
+		d.i++
+		d.ws()
+		if d.i < len(s) && s[d.i] == ']' {
+			d.i++
+			sv.Set(reflect.MakeSlice(p.t, 0, 0))
+			return true
+		}
+		ptrs := make([]unsafe.Pointer, 0, 16)
+		const slabCap = 64
+		var slabBase unsafe.Pointer
+		slabUsed := slabCap
+		elemPlan := p.elem
+		elemSize := p.elemSize
+		for {
+			if d.i >= len(s) || s[d.i] != '{' {
+				d.ws()
+			}
+			var obj unsafe.Pointer
+			if p.elemSlice != nil {
+				if slabUsed == slabCap {
+					slabBase = reflect.MakeSlice(p.elemSlice, slabCap, slabCap).UnsafePointer()
+					slabUsed = 0
+				}
+				obj = unsafe.Add(slabBase, uintptr(slabUsed)*elemSize)
+				slabUsed++
+			} else {
+				obj = reflect.New(elemPlan.t).UnsafePointer()
+			}
+			if !d.decodeStruct(elemPlan, obj) {
 				return false
 			}
-			ptrs = append(ptrs, e)
-			return true
-		}) {
-			return false
+			ptrs = append(ptrs, obj)
+			if d.i < len(s) && s[d.i] == ',' {
+				d.i++
+				continue
+			}
+			if d.i < len(s) && s[d.i] == ']' {
+				d.i++
+				break
+			}
+			d.ws()
+			if d.i >= len(s) {
+				return false
+			}
+			if s[d.i] == ',' {
+				d.i++
+				continue
+			}
+			if s[d.i] != ']' {
+				return false
+			}
+			d.i++
+			break
 		}
 		items := reflect.MakeSlice(p.t, len(ptrs), len(ptrs))
 		if len(ptrs) > 0 {
@@ -47061,29 +47965,48 @@ func (d *tnJTDecoder) slice(p *tnJTPlan, sv reflect.Value) bool {
 	return true
 }
 
+var tnJTPow10 = [16]float64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+}
+
 // A JSON number (its exact grammar; anything else, or out of range, doesn't match)
 func (d *tnJTDecoder) number() (float64, bool) {
 	start := d.i
 	s := d.s
+	neg := false
 	if d.i < len(s) && s[d.i] == '-' {
+		neg = true
 		d.i++
 	}
 	if d.i >= len(s) {
 		return 0, false
 	}
+	var mant uint64
+	ndigits := 0
 	if s[d.i] == '0' {
 		d.i++
 	} else if s[d.i] >= '1' && s[d.i] <= '9' {
 		for d.i < len(s) && s[d.i] >= '0' && s[d.i] <= '9' {
+			if ndigits < 16 {
+				mant = mant*10 + uint64(s[d.i]-'0')
+			}
+			ndigits++
 			d.i++
 		}
 	} else {
 		return 0, false
 	}
+	fracDigits := 0
 	if d.i < len(s) && s[d.i] == '.' {
 		d.i++
 		digits := d.i
 		for d.i < len(s) && s[d.i] >= '0' && s[d.i] <= '9' {
+			if ndigits < 16 {
+				mant = mant*10 + uint64(s[d.i]-'0')
+			}
+			ndigits++
+			fracDigits++
 			d.i++
 		}
 		if d.i == digits {
@@ -47102,6 +48025,21 @@ func (d *tnJTDecoder) number() (float64, bool) {
 		if d.i == digits {
 			return 0, false
 		}
+		n, err := strconv.ParseFloat(s[start:d.i], 64)
+		return n, err == nil
+	}
+	if ndigits <= 15 && fracDigits < len(tnJTPow10) {
+		v := float64(mant)
+		if fracDigits > 0 {
+			v /= tnJTPow10[fracDigits]
+		}
+		if neg {
+			if v == 0 {
+				return math.Copysign(0, -1), true
+			}
+			v = -v
+		}
+		return v, true
 	}
 	n, err := strconv.ParseFloat(s[start:d.i], 64)
 	return n, err == nil
@@ -47924,6 +48862,10 @@ func tnJSONGetPlan(t reflect.Type) *tnJSONStructPlan {
 				kind = 4
 			case reflect.TypeOf([]float64(nil)):
 				kind = 5
+			case reflect.TypeOf((*[]string)(nil)):
+				kind = 7
+			case reflect.TypeOf((*[]float64)(nil)):
+				kind = 8
 			default:
 				// (an object field: written in place too, see fastStructPtr)
 				if f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct && f.Type.String() != "*big.Int" {
@@ -48038,6 +48980,40 @@ func (w *tnJSONWriter) fastStructPtr(base unsafe.Pointer, plan *tnJSONStructPlan
 				}
 			}
 			goto slow
+		case 7:
+			sp := *(**[]string)(p)
+			if sp == nil {
+				goto slow
+			}
+			w.buf = append(w.buf, '[')
+			for i, e := range *sp {
+				if i > 0 {
+					w.buf = append(w.buf, ',')
+				}
+				w.newline(depth + 2)
+				w.buf = tnJSONAppendQuote(w.buf, e)
+			}
+			if len(*sp) > 0 {
+				w.newline(depth + 1)
+			}
+			w.buf = append(w.buf, ']')
+		case 8:
+			sp := *(**[]float64)(p)
+			if sp == nil {
+				goto slow
+			}
+			w.buf = append(w.buf, '[')
+			for i, e := range *sp {
+				if i > 0 {
+					w.buf = append(w.buf, ',')
+				}
+				w.newline(depth + 2)
+				w.buf = tnJSONAppendNum(w.buf, e)
+			}
+			if len(*sp) > 0 {
+				w.newline(depth + 1)
+			}
+			w.buf = append(w.buf, ']')
 		default:
 			goto slow
 		}
@@ -48203,6 +49179,11 @@ func tnFastJSONString(s string, i int) (string, int, bool) {
 	return "", 0, false
 }
 
+var tnFastJSONPow10 = [16]float64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+}
+
 func tnFastJSONNumber(s string, i int) (float64, int, bool) {
 	start := i
 	neg := false
@@ -48213,6 +49194,8 @@ func tnFastJSONNumber(s string, i int) (float64, int, bool) {
 			return 0, 0, false
 		}
 	}
+	var mant uint64
+	ndigits := 0
 	if s[i] == '0' {
 		i++
 		if i < len(s) && s[i] >= '0' && s[i] <= '9' {
@@ -48220,24 +49203,31 @@ func tnFastJSONNumber(s string, i int) (float64, int, bool) {
 		}
 	} else if s[i] >= '1' && s[i] <= '9' {
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			if ndigits < 16 {
+				mant = mant*10 + uint64(s[i]-'0')
+			}
+			ndigits++
 			i++
 		}
 	} else {
 		return 0, 0, false
 	}
-	isInt := true
+	fracDigits := 0
 	if i < len(s) && s[i] == '.' {
-		isInt = false
 		i++
 		if i >= len(s) || s[i] < '0' || s[i] > '9' {
 			return 0, 0, false
 		}
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			if ndigits < 16 {
+				mant = mant*10 + uint64(s[i]-'0')
+			}
+			ndigits++
+			fracDigits++
 			i++
 		}
 	}
 	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
-		isInt = false
 		i++
 		if i < len(s) && (s[i] == '+' || s[i] == '-') {
 			i++
@@ -48248,23 +49238,24 @@ func tnFastJSONNumber(s string, i int) (float64, int, bool) {
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 			i++
 		}
+		f, err := strconv.ParseFloat(s[start:i], 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		return f, i, true
 	}
-	digits := start
-	if neg {
-		digits++
-	}
-	if isInt && i-digits <= 15 {
-		var u uint64
-		for j := digits; j < i; j++ {
-			u = u*10 + uint64(s[j]-'0')
+	if ndigits <= 15 && fracDigits < len(tnFastJSONPow10) {
+		v := float64(mant)
+		if fracDigits > 0 {
+			v /= tnFastJSONPow10[fracDigits]
 		}
 		if neg {
-			if u == 0 {
+			if v == 0 {
 				return math.Copysign(0, -1), i, true
 			}
-			return -float64(u), i, true
+			return -v, i, true
 		}
-		return float64(u), i, true
+		return v, i, true
 	}
 	f, err := strconv.ParseFloat(s[start:i], 64)
 	if err != nil {
@@ -48384,6 +49375,42 @@ func tnFastJSONValueH(s string, i int, depth int, hints *[4]*tnShape) (interface
 					tnMapSetFloat(m, k, f)
 				}
 				next = nextNum
+			} else if i < len(s) && s[i] == '"' {
+				sv, nextStr, okStr := tnFastJSONString(s, i)
+				if !okStr {
+					return nil, 0, false
+				}
+				if matching {
+					sl := hShape.slots[idx]
+					m.vals[sl.idx] = sv
+					if len(sv) < 64 && tnStrIsASCII(sv) {
+						m.isASCII |= sl.mask
+					}
+				} else {
+					tnMapSetStr(m, k, sv)
+				}
+				next = nextStr
+			} else if i+4 <= len(s) && s[i:i+4] == "true" {
+				if matching {
+					m.vals[hShape.slots[idx].idx] = true
+				} else {
+					tnMapSetStr(m, k, true)
+				}
+				next = i + 4
+			} else if i+5 <= len(s) && s[i:i+5] == "false" {
+				if matching {
+					m.vals[hShape.slots[idx].idx] = false
+				} else {
+					tnMapSetStr(m, k, false)
+				}
+				next = i + 5
+			} else if i+4 <= len(s) && s[i:i+4] == "null" {
+				if matching {
+					m.vals[hShape.slots[idx].idx] = TnNull
+				} else {
+					tnMapSetStr(m, k, TnNull)
+				}
+				next = i + 4
 			} else {
 				val, nextVal, okVal := tnFastJSONValueH(s, i, depth+1, hints)
 				if !okVal {
@@ -48695,15 +49722,61 @@ type tnShapeSlot struct {
 	isNum bool
 }
 
+type tnPICFast struct {
+	shape *tnShape
+	idx   uint16
+	isNum bool
+}
+
+type tnPICTable struct {
+	mult   uint64
+	direct [16]tnPICFast
+	n      int
+	slots  [8]tnShapeSlot
+}
+
+var tnPICMults = [16]uint64{
+	0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 0x517CC1B727220A95,
+	0x2545F4914F6CDD1D, 0x6C62272E07BB0143, 0xD6E8FEB86659FD93, 0xA0761D6478BD642F,
+	0xE7037ED1A0B428DB, 0x8EBC6AF09C88C6E3, 0x589965CC75374CC3, 0x1D8E4E27C47D124F,
+	0x369DEA0F31A53F85, 0xDB4F0B9175AE2165, 0x4CF5AD432745937F, 0x9FB21C651E98DF25,
+}
+
+func (t *tnPICTable) buildDirect() {
+	bestMult := tnPICMults[0]
+	bestUnique := -1
+	for _, mult := range tnPICMults {
+		var seen uint16
+		unique := 0
+		for i := 0; i < t.n; i++ {
+			bit := uint16(1) << ((uint64(uintptr(unsafe.Pointer(t.slots[i].shape))) * mult) >> 60)
+			if seen&bit == 0 {
+				seen |= bit
+				unique++
+			}
+		}
+		if unique == t.n {
+			bestMult = mult
+			break
+		}
+		if unique > bestUnique {
+			bestUnique = unique
+			bestMult = mult
+		}
+	}
+	t.mult = bestMult
+	for i := 0; i < t.n; i++ {
+		sl := &t.slots[i]
+		h := (uint64(uintptr(unsafe.Pointer(sl.shape))) * bestMult) >> 60
+		if t.direct[h].shape == nil {
+			t.direct[h] = tnPICFast{shape: sl.shape, idx: sl.idx, isNum: sl.isNum && sl.mask != 0}
+		}
+	}
+}
+
 type tnPIC struct {
-	s0 atomic.Pointer[tnShapeSlot]
-	s1 atomic.Pointer[tnShapeSlot]
-	s2 atomic.Pointer[tnShapeSlot]
-	s3 atomic.Pointer[tnShapeSlot]
-	s4 atomic.Pointer[tnShapeSlot]
-	s5 atomic.Pointer[tnShapeSlot]
-	s6 atomic.Pointer[tnShapeSlot]
-	s7 atomic.Pointer[tnShapeSlot]
+	s0   atomic.Pointer[tnShapeSlot]
+	poly atomic.Pointer[tnPICTable]
 	// a property-add transition this store site learned (from shape + key →
 	// the child shape and the appended slot): constructor adds skip the
 	// shape.transition lookup entirely
@@ -48718,6 +49791,18 @@ type tnTransition struct {
 	isNum bool
 }
 
+func tnHitMethod[F any](m *TnMap[string, interface{}], ic *tnPIC) (F, bool) {
+	if m != nil {
+		if s := ic.s0.Load(); s != nil && s.shape == m.shape && s.mask != 0 && !s.isNum {
+			if f, ok := m.vals[s.idx].(F); ok {
+				return f, true
+			}
+		}
+	}
+	var zero F
+	return zero, false
+}
+
 func (ic *tnPIC) find(sh *tnShape) *tnShapeSlot {
 	if s := ic.s0.Load(); s != nil {
 		if s.shape == sh || (s.shape == sh.ctorRoot && s.mask != 0) {
@@ -48729,37 +49814,19 @@ func (ic *tnPIC) find(sh *tnShape) *tnShapeSlot {
 }
 
 func (ic *tnPIC) findSlow(sh *tnShape) *tnShapeSlot {
-	cr := sh.ctorRoot
-	if s := ic.s1.Load(); s != nil {
-		if s.shape == sh || (s.shape == cr && s.mask != 0) {
-			return s
+	t := ic.poly.Load()
+	if t == nil {
+		return nil
+	}
+	for i := 0; i < t.n; i++ {
+		if t.slots[i].shape == sh {
+			return &t.slots[i]
 		}
-		if s = ic.s2.Load(); s != nil {
-			if s.shape == sh || (s.shape == cr && s.mask != 0) {
-				return s
-			}
-			if s = ic.s3.Load(); s != nil {
-				if s.shape == sh || (s.shape == cr && s.mask != 0) {
-					return s
-				}
-				if s = ic.s4.Load(); s != nil {
-					if s.shape == sh || (s.shape == cr && s.mask != 0) {
-						return s
-					}
-					if s = ic.s5.Load(); s != nil {
-						if s.shape == sh || (s.shape == cr && s.mask != 0) {
-							return s
-						}
-						if s = ic.s6.Load(); s != nil {
-							if s.shape == sh || (s.shape == cr && s.mask != 0) {
-								return s
-							}
-							if s = ic.s7.Load(); s != nil && (s.shape == sh || (s.shape == cr && s.mask != 0)) {
-								return s
-							}
-						}
-					}
-				}
+	}
+	if cr := sh.ctorRoot; cr != nil {
+		for i := 0; i < t.n; i++ {
+			if t.slots[i].shape == cr && t.slots[i].mask != 0 {
+				return &t.slots[i]
 			}
 		}
 	}
@@ -48770,68 +49837,34 @@ func (ic *tnPIC) findSlow(sh *tnShape) *tnShapeSlot {
 // present), false if all 8 slots are occupied (megamorphic — caller uses the
 // global stub cache instead of thrashing atomic pointers).
 func (ic *tnPIC) store(slot *tnShapeSlot) bool {
-	s0 := ic.s0.Load()
-	if s0 == nil {
-		ic.s0.Store(slot)
-		return true
+	if ic.s0.Load() == nil {
+		ic.s0.CompareAndSwap(nil, slot)
 	}
-	if s0 == slot {
-		return true
+	for {
+		old := ic.poly.Load()
+		var next *tnPICTable
+		if old == nil {
+			next = &tnPICTable{n: 1}
+			next.slots[0] = *slot
+		} else {
+			n := old.n
+			for i := 0; i < n; i++ {
+				if old.slots[i].shape == slot.shape {
+					return true
+				}
+			}
+			if n >= len(old.slots) {
+				return false
+			}
+			next = &tnPICTable{n: n + 1}
+			next.slots = old.slots
+			next.slots[n] = *slot
+		}
+		next.buildDirect()
+		if ic.poly.CompareAndSwap(old, next) {
+			return true
+		}
 	}
-	s1 := ic.s1.Load()
-	if s1 == nil {
-		ic.s1.Store(slot)
-		return true
-	}
-	if s1 == slot {
-		return true
-	}
-	s2 := ic.s2.Load()
-	if s2 == nil {
-		ic.s2.Store(slot)
-		return true
-	}
-	if s2 == slot {
-		return true
-	}
-	s3 := ic.s3.Load()
-	if s3 == nil {
-		ic.s3.Store(slot)
-		return true
-	}
-	if s3 == slot {
-		return true
-	}
-	s4 := ic.s4.Load()
-	if s4 == nil {
-		ic.s4.Store(slot)
-		return true
-	}
-	if s4 == slot {
-		return true
-	}
-	s5 := ic.s5.Load()
-	if s5 == nil {
-		ic.s5.Store(slot)
-		return true
-	}
-	if s5 == slot {
-		return true
-	}
-	s6 := ic.s6.Load()
-	if s6 == nil {
-		ic.s6.Store(slot)
-		return true
-	}
-	if s6 == slot {
-		return true
-	}
-	s7 := ic.s7.Load()
-	if s7 == nil {
-		ic.s7.Store(slot)
-		return true
-	}
-	return s7 == slot
 }
 
 type tnShape struct {
@@ -49064,8 +50097,7 @@ func tnJSHash[K comparable](k K, kind uint8) uint64 {
 		h *= 0xff51afd7ed558ccd
 		return h ^ (h >> 33)
 	case 3:
-		ai := any(k)
-		p := (*[2]uintptr)(unsafe.Pointer(&ai))[1]
+		p := *(*uintptr)(unsafe.Pointer(&k))
 		h := uint64(p) * 0x9e3779b97f4a7c15
 		return h ^ (h >> 32)
 	}
@@ -51459,16 +52491,22 @@ func TnRegexAt(site *TnRegexSite, pattern string, flags string, source string) *
 }
 
 func (r *TnRegex) program() *tnRxProg {
-	if r.vm {
-		r.vm = false
-		r.prog = tnRxProgramOf(r.source, r.flags)
-		if r.site != nil {
-			r.site.global = r.global
-			r.site.sticky = r.sticky
-			r.site.indices = r.indices
-			r.site.prog.Store(r.prog)
-			r.site.resolved.Store(true)
-		}
+	if !r.vm {
+		return r.prog
+	}
+	return r.programSlow()
+}
+
+//go:noinline
+func (r *TnRegex) programSlow() *tnRxProg {
+	r.vm = false
+	r.prog = tnRxProgramOf(r.source, r.flags)
+	if r.site != nil {
+		r.site.global = r.global
+		r.site.sticky = r.sticky
+		r.site.indices = r.indices
+		r.site.prog.Store(r.prog)
+		r.site.resolved.Store(true)
 	}
 	return r.prog
 }
@@ -51731,10 +52769,69 @@ func (r *TnRegex) replace(s string, repl string, all bool) string {
 	if r.global {
 		r.lastIndex = 0
 	}
+	plain := strings.IndexByte(repl, '$') < 0
+	// Fast direct loop for plain replacements (no $ expansion, no closure call per match)
+	if plain {
+		if p := r.program(); p != nil && !r.useRE2 && !r.indices {
+			if p.miss(s, 0, r.sticky) {
+				return s
+			}
+			m := tnRxAcquire(p, s, 0)
+			lo := p.search(m, 0, r.sticky)
+			if m.over {
+				tnRxRelease(m)
+				if r.re2() == nil {
+					p.limit = 0
+				} else {
+					r.useRE2 = true
+				}
+			} else if lo < 0 {
+				tnRxRelease(m)
+				return s
+			} else {
+				var out strings.Builder
+				out.Grow(len(s) + max(0, len(repl)-1))
+				last := 0
+				for {
+					hi := m.end
+					out.WriteString(s[last:lo])
+					out.WriteString(repl)
+					last = hi
+					if !all {
+						break
+					}
+					at := hi
+					if hi == lo {
+						if at == len(s) {
+							break
+						}
+						_, size := utf8.DecodeRuneInString(s[at:])
+						at += size
+					}
+					lo = p.search(m, at, r.sticky)
+					if m.over {
+						tnRxRelease(m)
+						if r.re2() == nil {
+							p.limit = 0
+						} else {
+							r.useRE2 = true
+						}
+						goto generalReplace
+					}
+					if lo < 0 {
+						break
+					}
+				}
+				tnRxRelease(m)
+				out.WriteString(s[last:])
+				return out.String()
+			}
+		}
+	}
+generalReplace:
 	var out strings.Builder
 	grown := false
 	last := 0
-	plain := strings.IndexByte(repl, '$') < 0
 	r.scan(s, !plain, func(groups []string, lo int, hi int) bool {
 		if !grown {
 			out.Grow(len(s) + max(0, len(repl)-1))
@@ -52968,6 +54065,13 @@ func TnBigInt(s string) *tnbig.Int {
 }
 
 func tnBigAddTo(dst, a, b *tnbig.Int) *tnbig.Int {
+	aw, bw := a.Bits(), b.Bits()
+	if len(aw) == 1 && len(bw) == 1 && a.Sign() > 0 && b.Sign() > 0 && bits.UintSize == 64 {
+		sum, carry := bits.Add64(uint64(aw[0]), uint64(bw[0]), 0)
+		if carry == 0 {
+			return dst.SetUint64(sum)
+		}
+	}
 	if a.IsInt64() && b.IsInt64() {
 		av, bv := a.Int64(), b.Int64()
 		sum := av + bv
@@ -52988,28 +54092,32 @@ func tnBigSubTo(dst, a, b *tnbig.Int) *tnbig.Int {
 	return dst.Sub(a, b)
 }
 func tnBigMulTo(dst, a, b *tnbig.Int) *tnbig.Int {
-	if a.IsInt64() && b.IsInt64() {
-		av, bv := a.Int64(), b.Int64()
-		if av == 0 || bv == 0 {
-			return dst.SetInt64(0)
-		}
-		neg := (av < 0) != (bv < 0)
-		ua, ub := uint64(av), uint64(bv)
-		if av < 0 {
-			ua = -ua
-		}
-		if bv < 0 {
-			ub = -ub
-		}
-		hi, lo := bits.Mul64(ua, ub)
+	aw, bw := a.Bits(), b.Bits()
+	if len(aw) == 0 || len(bw) == 0 {
+		return dst.SetUint64(0)
+	}
+	if len(aw) == 1 && len(bw) == 1 && bits.UintSize == 64 {
+		hi, lo := bits.Mul64(uint64(aw[0]), uint64(bw[0]))
+		neg := (a.Sign() < 0) != (b.Sign() < 0)
 		if hi == 0 {
-			if !neg && lo <= math.MaxInt64 {
-				return dst.SetInt64(int64(lo))
+			dst.SetUint64(lo)
+			if neg {
+				dst.Neg(dst)
 			}
-			if neg && lo <= 1<<63 {
-				return dst.SetInt64(-int64(lo))
-			}
+			return dst
 		}
+		w := dst.Bits()
+		if cap(w) < 2 {
+			w = make([]tnbig.Word, 2)
+		} else {
+			w = w[:2]
+		}
+		w[0], w[1] = tnbig.Word(lo), tnbig.Word(hi)
+		dst.SetBits(w)
+		if neg {
+			dst.Neg(dst)
+		}
+		return dst
 	}
 	return dst.Mul(a, b)
 }
@@ -53023,6 +54131,20 @@ func tnBigDivTo(dst, a, b *tnbig.Int) *tnbig.Int {
 	return dst.Div(a, b)
 }
 func tnBigRemTo(dst, a, b *tnbig.Int) *tnbig.Int {
+	aw, bw := a.Bits(), b.Bits()
+	if len(bw) == 1 && b.Sign() > 0 && a.Sign() >= 0 && bits.UintSize == 64 {
+		bv := uint64(bw[0])
+		if len(aw) == 0 {
+			return dst.SetUint64(0)
+		}
+		if len(aw) == 1 {
+			return dst.SetUint64(uint64(aw[0]) % bv)
+		}
+		if len(aw) == 2 {
+			_, r := bits.Div64(uint64(aw[1])%bv, uint64(aw[0]), bv)
+			return dst.SetUint64(r)
+		}
+	}
 	if a.IsInt64() && b.IsInt64() {
 		bv := b.Int64()
 		if bv == -1 {
@@ -55789,10 +56911,15 @@ func TnAwaitAll[T any](chs []chan T) []T {
 // (sorted: a Go map keeps none), listed only when something first needs them
 // (a record read by key never does). Anything else converts as TnAsPtr does.
 func TnRecordOf(v interface{}) *TnMap[string, interface{}] {
-	// (the common case first: an object already is one)
+	// (the common case first: an object already is one; inlineable fast path)
 	if m, ok := v.(*TnMap[string, interface{}]); ok {
 		return m
 	}
+	return tnRecordOfSlow(v)
+}
+
+//go:noinline
+func tnRecordOfSlow(v interface{}) *TnMap[string, interface{}] {
 	if m, ok := v.(map[string]interface{}); ok && m != nil {
 		return &TnMap[string, interface{}]{dict: &tnMapDict[string, interface{}]{values: m}, flags: tnFlagKeyConcrete | tnFlagView}
 	}
@@ -55824,9 +56951,57 @@ func TnRecordOf(v interface{}) *TnMap[string, interface{}] {
 // used part, so no string it returned ever changes
 type tnStrAcc struct{ b []byte }
 
-func (a *tnStrAcc) WriteString(s string) { a.b = append(a.b, s...) }
+const tnAccDigits100 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
-func (a *tnStrAcc) AppendInt(i int64) { a.b = strconv.AppendInt(a.b, i, 10) }
+func (a *tnStrAcc) grow(need int) {
+	n := len(a.b) + need
+	c := cap(a.b) * 2
+	if c < 256 {
+		c = 256
+	}
+	for c < n {
+		c *= 2
+	}
+	nb := make([]byte, len(a.b), c)
+	copy(nb, a.b)
+	a.b = nb
+}
+
+func (a *tnStrAcc) WriteString(s string) {
+	if len(a.b)+len(s) > cap(a.b) {
+		a.grow(len(s))
+	}
+	a.b = append(a.b, s...)
+}
+
+func (a *tnStrAcc) AppendInt(i int64) {
+	if len(a.b)+20 > cap(a.b) {
+		a.grow(20)
+	}
+	if uint64(i) < 10000 {
+		u := uint(i)
+		if u < 10 {
+			a.b = append(a.b, byte('0'+u))
+			return
+		}
+		if u < 100 {
+			p := u * 2
+			a.b = append(a.b, tnAccDigits100[p], tnAccDigits100[p+1])
+			return
+		}
+		if u < 1000 {
+			q := u / 100
+			p := (u - q*100) * 2
+			a.b = append(a.b, byte('0'+q), tnAccDigits100[p], tnAccDigits100[p+1])
+			return
+		}
+		hi := (u / 100) * 2
+		lo := (u % 100) * 2
+		a.b = append(a.b, tnAccDigits100[hi], tnAccDigits100[hi+1], tnAccDigits100[lo], tnAccDigits100[lo+1])
+		return
+	}
+	a.b = strconv.AppendInt(a.b, i, 10)
+}
 
 func (a *tnStrAcc) String() string { return unsafe.String(unsafe.SliceData(a.b), len(a.b)) }`,
   strAppend: `// s += part on a string field or variable. Go copies all of s on each +=,
@@ -56218,27 +57393,32 @@ function visitNodeCall(node: AstNode): string | undefined {
       const oInt = int64SafeExpr(node.arguments[0]);
       const at = oInt ? `uint(${oInt.code})` : `uint(int(${o}))`;
       const vInt = isSet && (m === 'setInt32' || m === 'setUint32') ? int64SafeExpr(node.arguments[1]) : undefined;
+      const vBit = isSet && !vInt && (m === 'setInt32' || m === 'setUint32') ? nestedBitwise(node.arguments[1]) : undefined;
       importedPackages.add('encoding/binary');
+      importedPackages.add('unsafe');
+      const slice4 = `unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(${h.bufVar})), __s)), 4)`;
+      const slice8 = `unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(${h.bufVar})), __s)), 8)`;
       if (m === 'getInt32') {
-        return `func() float64 { if __s := ${at}; __s < ${h.lim4Var} { return float64(int32(${endian}.Uint32(${h.bufVar}[__s:]))) }; return ${call.recv}.getInt32Slow(${o}, ${le}) }()`;
+        return `func() float64 { if __s := ${at}; __s < ${h.lim4Var} { return float64(int32(${endian}.Uint32(${slice4}))) }; return ${call.recv}.getInt32Slow(${o}, ${le}) }()`;
       }
       if (m === 'getUint32') {
-        return `func() float64 { if __s := ${at}; __s < ${h.lim4Var} { return float64(${endian}.Uint32(${h.bufVar}[__s:])) }; return ${call.recv}.getUint32Slow(${o}, ${le}) }()`;
+        return `func() float64 { if __s := ${at}; __s < ${h.lim4Var} { return float64(${endian}.Uint32(${slice4})) }; return ${call.recv}.getUint32Slow(${o}, ${le}) }()`;
       }
       if (m === 'getFloat64') {
         importedPackages.add('math');
-        return `func() float64 { if __s := ${at}; __s < ${h.lim8Var} { return math.Float64frombits(${endian}.Uint64(${h.bufVar}[__s:])) }; return ${call.recv}.getFloat64Slow(${o}, ${le}) }()`;
+        return `func() float64 { if __s := ${at}; __s < ${h.lim8Var} { return math.Float64frombits(${endian}.Uint64(${slice8})) }; return ${call.recv}.getFloat64Slow(${o}, ${le}) }()`;
       }
       const v = call.args[1];
+      const vU32 = vInt ? `uint32(${vInt.code})` : vBit ? `uint32(${vBit.code})` : `uint32(int64(${v}))`;
       if (m === 'setInt32') {
-        return `if __s := ${at}; __s < ${h.lim4Var} { ${endian}.PutUint32(${h.bufVar}[__s:], ${vInt ? `uint32(${vInt.code})` : `uint32(int64(${v}))`}) } else { ${call.recv}.setInt32Slow(${o}, ${v}, ${le}) }`;
+        return `if __s := ${at}; __s < ${h.lim4Var} { ${endian}.PutUint32(${slice4}, ${vU32}) } else { ${call.recv}.setInt32Slow(${o}, ${v}, ${le}) }`;
       }
       if (m === 'setUint32') {
-        return `if __s := ${at}; __s < ${h.lim4Var} { ${endian}.PutUint32(${h.bufVar}[__s:], ${vInt ? `uint32(${vInt.code})` : `uint32(int64(${v}))`}) } else { ${call.recv}.setUint32Slow(${o}, ${v}, ${le}) }`;
+        return `if __s := ${at}; __s < ${h.lim4Var} { ${endian}.PutUint32(${slice4}, ${vU32}) } else { ${call.recv}.setUint32Slow(${o}, ${v}, ${le}) }`;
       }
       if (m === 'setFloat64') {
         importedPackages.add('math');
-        return `if __s := ${at}; __s < ${h.lim8Var} { ${endian}.PutUint64(${h.bufVar}[__s:], math.Float64bits(${v})) } else { ${call.recv}.setFloat64Slow(${o}, ${v}, ${le}) }`;
+        return `if __s := ${at}; __s < ${h.lim8Var} { ${endian}.PutUint64(${slice8}, math.Float64bits(${v})) } else { ${call.recv}.setFloat64Slow(${o}, ${v}, ${le}) }`;
       }
     }
   }

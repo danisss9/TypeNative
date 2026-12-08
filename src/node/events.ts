@@ -242,92 +242,179 @@ func (e *TnEventEmitter) removeAllListeners(event ...string) *TnEventEmitter {
 }
 
 func TnEmit0(e *TnEventEmitter, event string) bool {
-	if e.state == nil && event != "error" {
-		var matched [4]interface{}
-		mn := 0
-		for i := 0; i < e.inlineN; i++ {
+	if e.state == nil && !(len(event) == 5 && event[0] == 'e' && event == "error") {
+		n := e.inlineN
+		first := -1
+		for i := 0; i < n; i++ {
 			if tnSameEvent(e.inlineEv[i], event) {
-				matched[mn] = e.inlineFn[i]
-				mn++
+				first = i
+				break
 			}
 		}
-		if mn == 0 {
+		if first < 0 {
 			return false
 		}
-		for i := 0; i < mn; i++ {
-			if f, ok := matched[i].(func()); ok {
-				f()
-			} else {
-				TnInvoke(matched[i])
+		for i := first + 1; i < n; i++ {
+			if tnSameEvent(e.inlineEv[i], event) {
+				return tnEmit0Multi(e, event, first, i)
 			}
+		}
+		fn := e.inlineFn[first]
+		if f, ok := fn.(func()); ok {
+			f()
+		} else {
+			TnInvoke(fn)
 		}
 		return true
 	}
 	return e.emit(event)
 }
 
+//go:noinline
+func tnEmit0Multi(e *TnEventEmitter, event string, first, second int) bool {
+	var matched [4]interface{}
+	matched[0] = e.inlineFn[first]
+	matched[1] = e.inlineFn[second]
+	mn := 2
+	for i := second + 1; i < e.inlineN; i++ {
+		if tnSameEvent(e.inlineEv[i], event) {
+			matched[mn] = e.inlineFn[i]
+			mn++
+		}
+	}
+	for i := 0; i < mn; i++ {
+		if f, ok := matched[i].(func()); ok {
+			f()
+		} else {
+			TnInvoke(matched[i])
+		}
+	}
+	return true
+}
+
 // Whether a listener's event name is event: the same literal is the same
-// bytes, so most lookups end at the pointer comparison
+// bytes, so most lookups end at the pointer comparison; a first-byte check
+// avoids calling runtime.memequal on distinct same-length names.
 func tnSameEvent(a, b string) bool {
-	return len(a) == len(b) && (unsafe.StringData(a) == unsafe.StringData(b) || a == b)
+	return len(a) == len(b) && (unsafe.StringData(a) == unsafe.StringData(b) || (len(a) > 0 && a[0] == b[0] && a == b))
 }
 
 func TnEmit1[A any](e *TnEventEmitter, event string, a0 A) bool {
-	if e.state == nil && event != "error" {
-		var matched [4]interface{}
-		mn := 0
-		for i := 0; i < e.inlineN; i++ {
+	if e.state == nil && !(len(event) == 5 && event[0] == 'e' && event == "error") {
+		n := e.inlineN
+		first := -1
+		for i := 0; i < n; i++ {
 			if tnSameEvent(e.inlineEv[i], event) {
-				matched[mn] = e.inlineFn[i]
-				mn++
+				first = i
+				break
 			}
 		}
-		if mn == 0 {
+		if first < 0 {
 			return false
 		}
-		for i := 0; i < mn; i++ {
-			switch f := matched[i].(type) {
-			case func(A):
-				f(a0)
-			case func():
-				f()
-			default:
-				TnInvoke(matched[i], a0)
+		for i := first + 1; i < n; i++ {
+			if tnSameEvent(e.inlineEv[i], event) {
+				return tnEmit1Multi(e, event, first, i, a0)
 			}
+		}
+		fn := e.inlineFn[first]
+		switch f := fn.(type) {
+		case func(A):
+			f(a0)
+		case func():
+			f()
+		default:
+			TnInvoke(fn, a0)
 		}
 		return true
 	}
 	return e.emit(event, a0)
 }
 
+//go:noinline
+func tnEmit1Multi[A any](e *TnEventEmitter, event string, first, second int, a0 A) bool {
+	var matched [4]interface{}
+	matched[0] = e.inlineFn[first]
+	matched[1] = e.inlineFn[second]
+	mn := 2
+	for i := second + 1; i < e.inlineN; i++ {
+		if tnSameEvent(e.inlineEv[i], event) {
+			matched[mn] = e.inlineFn[i]
+			mn++
+		}
+	}
+	for i := 0; i < mn; i++ {
+		switch f := matched[i].(type) {
+		case func(A):
+			f(a0)
+		case func():
+			f()
+		default:
+			TnInvoke(matched[i], a0)
+		}
+	}
+	return true
+}
+
 func TnEmit2[A, B any](e *TnEventEmitter, event string, a0 A, a1 B) bool {
-	if e.state == nil && event != "error" {
-		var matched [4]interface{}
-		mn := 0
-		for i := 0; i < e.inlineN; i++ {
+	if e.state == nil && !(len(event) == 5 && event[0] == 'e' && event == "error") {
+		n := e.inlineN
+		first := -1
+		for i := 0; i < n; i++ {
 			if tnSameEvent(e.inlineEv[i], event) {
-				matched[mn] = e.inlineFn[i]
-				mn++
+				first = i
+				break
 			}
 		}
-		if mn == 0 {
+		if first < 0 {
 			return false
 		}
-		for i := 0; i < mn; i++ {
-			switch f := matched[i].(type) {
-			case func(A, B):
-				f(a0, a1)
-			case func(A):
-				f(a0)
-			case func():
-				f()
-			default:
-				TnInvoke(matched[i], a0, a1)
+		for i := first + 1; i < n; i++ {
+			if tnSameEvent(e.inlineEv[i], event) {
+				return tnEmit2Multi(e, event, first, i, a0, a1)
 			}
+		}
+		fn := e.inlineFn[first]
+		switch f := fn.(type) {
+		case func(A, B):
+			f(a0, a1)
+		case func(A):
+			f(a0)
+		case func():
+			f()
+		default:
+			TnInvoke(fn, a0, a1)
 		}
 		return true
 	}
 	return e.emit(event, a0, a1)
+}
+
+//go:noinline
+func tnEmit2Multi[A, B any](e *TnEventEmitter, event string, first, second int, a0 A, a1 B) bool {
+	var matched [4]interface{}
+	matched[0] = e.inlineFn[first]
+	matched[1] = e.inlineFn[second]
+	mn := 2
+	for i := second + 1; i < e.inlineN; i++ {
+		if tnSameEvent(e.inlineEv[i], event) {
+			matched[mn] = e.inlineFn[i]
+			mn++
+		}
+	}
+	for i := 0; i < mn; i++ {
+		switch f := matched[i].(type) {
+		case func(A, B):
+			f(a0, a1)
+		case func(A):
+			f(a0)
+		case func():
+			f()
+		default:
+			TnInvoke(matched[i], a0, a1)
+		}
+	}
+	return true
 }
 
 func (e *TnEventEmitter) emit(event string, args ...interface{}) bool {

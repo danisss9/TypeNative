@@ -49,6 +49,15 @@ func TnBufferFromString(s string, enc string) []byte {
 		}
 		return out
 	case "base64", "base64url":
+		if len(s) == 0 {
+			return []byte{}
+		}
+		// Fast path for clean standard base64 (avoids strings.Map allocation)
+		if len(s)%4 == 0 {
+			if out, err := base64.StdEncoding.DecodeString(s); err == nil {
+				return out
+			}
+		}
 		// Both alphabets, padding optional, whitespace ignored
 		clean := strings.Map(func(r rune) rune {
 			switch r {
@@ -536,14 +545,92 @@ func tnBase64Space(c byte) bool {
 	return c == ' ' || c == '\\t' || c == '\\n' || c == '\\f' || c == '\\r'
 }
 
+var tnB64StdDec, tnB64URLDec = func() ([256]int8, [256]int8) {
+	var std, url [256]int8
+	for i := range std {
+		std[i] = -1
+		url[i] = -1
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		v := int8(c - 'A')
+		std[c], url[c] = v, v
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		v := int8(c - 'a' + 26)
+		std[c], url[c] = v, v
+	}
+	for c := '0'; c <= '9'; c++ {
+		v := int8(c - '0' + 52)
+		std[c], url[c] = v, v
+	}
+	std['+'], std['/'] = 62, 63
+	url['-'], url['_'] = 62, 63
+	return std, url
+}()
+
 // The proposal's FromBase64: the bytes decoded (at most maxLength), the
 // characters read, and an error message ("" for none)
 func tnFromBase64(s string, url bool, last string, maxLength int) ([]byte, int, string) {
+	if maxLength == 0 {
+		return []byte{}, 0, ""
+	}
+	// Fast path for clean 4-char-aligned base64 (no whitespace, valid alphabet)
+	if n := len(s); n >= 4 && n&3 == 0 && maxLength >= (n>>2)*3 {
+		tbl := &tnB64StdDec
+		if url {
+			tbl = &tnB64URLDec
+		}
+		end := n
+		pad := 0
+		if s[n-1] == '=' {
+			pad = 1
+			if s[n-2] == '=' {
+				pad = 2
+			}
+			end = n - 4
+		}
+		out := make([]byte, (n>>2)*3-pad)
+		ok := true
+		j := 0
+		for i := 0; i < end; i += 4 {
+			a, b, c, d := tbl[s[i]], tbl[s[i+1]], tbl[s[i+2]], tbl[s[i+3]]
+			if (a | b | c | d) < 0 {
+				ok = false
+				break
+			}
+			v := uint32(a)<<18 | uint32(b)<<12 | uint32(c)<<6 | uint32(d)
+			out[j] = byte(v >> 16)
+			out[j+1] = byte(v >> 8)
+			out[j+2] = byte(v)
+			j += 3
+		}
+		if ok && pad > 0 {
+			a, b := tbl[s[end]], tbl[s[end+1]]
+			if (a | b) < 0 {
+				ok = false
+			} else if pad == 2 {
+				if last == "strict" && (b&0x0f) != 0 {
+					ok = false
+				} else {
+					out[j] = byte(uint32(a)<<2 | uint32(b)>>4)
+				}
+			} else {
+				c := tbl[s[end+2]]
+				if c < 0 || (last == "strict" && (c&0x03) != 0) {
+					ok = false
+				} else {
+					v := uint32(a)<<12 | uint32(b)<<6 | uint32(c)
+					out[j] = byte(v >> 10)
+					out[j+1] = byte(v >> 2)
+				}
+			}
+		}
+		if ok {
+			return out, n, ""
+		}
+	}
 	out := []byte{}
 	read := 0
-	if maxLength == 0 {
-		return out, 0, ""
-	}
 	chunk := make([]int, 0, 4)
 	decode := func(strict bool) string {
 		n := len(chunk)
