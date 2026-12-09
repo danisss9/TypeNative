@@ -5,10 +5,49 @@ All notable changes to TypeNative will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.1] - 2026-12-09
+
+### Added
+
+- **Third-party Go library support (`--install-lib`):** install pure-Go modules
+  from the Go ecosystem (e.g., `github.com/google/uuid`,
+  `gopkg.in/yaml.v3@v3.0.1`, `golang.org/x/sync/...`) and import them directly
+  via `go:<import-path>`.
+  - Generates per-package `.d.ts` declarations under
+    `types/go/<import-path>.d.ts` and managed Go module state and metadata under
+    `.typenative/go/` (`go.mod`, `go.sum`, `libs.json`, `metadata.json`);
+    running bare `--install-lib` restores/regenerates declarations from
+    `.typenative/go/libs.json`.
+  - Automatically expands module roots without root `.go` files to non-internal
+    subpackages, generates transitive type declarations for referenced
+    third-party packages, and rejects cgo packages to preserve cross-compilation.
+  - Added `golibgen/` code generator, `src/go/libs.ts`, CLI/Go interop docs,
+    and `npm run test:go-libs` (`scripts/test-go-libs.mjs`).
+- **AOT regular expression compiler (`src/regex_aot.ts`):** compiles static
+  JavaScript regular expressions ahead-of-time into Go code for faster matching
+  on hot paths, alongside regex VM lookaround, repeat, and backreference fast
+  paths.
 
 ### Changed
 
+- **Faster compression (`node:zlib`):** swapped vendored Brotli from
+  `github.com/andybalholm/brotli` to `github.com/molecule-man/go-brrr`
+  (`v1.3.1`) and switched `flate`/`gzip`/`zlib` (and zip/iter helpers) to
+  `github.com/klauspost/compress` (`v1.20.5`).
+- **Runtime and transpiler performance optimizations:**
+  - Replaced linear polymorphic IC scan with a 16-slot direct-mapped perfect
+    hash (`tnPICTable`) and unboxed `tnDynVal` const locals; split
+    `TnRecordOf`, `TnNumber`, `TnAs`, `TnLength`, and `TnRegex.program` into
+    inlineable fast paths + noinline slow paths, and added inline `tnHitMethod`
+    dispatch for structural interface calls.
+  - Optimized `Intl.NumberFormat` currency fast path, direct `Buffer` base64
+    decode & 4-char lookup table, hoisted `DataView` bounds-check and float
+    round-trip elimination, `EventEmitter` 1-listener emit fast path,
+    generation-guarded `[]byte` views for WebAssembly memory loads, linked-list
+    `AsyncLocalStorage` context propagation, and `stream/web` promise settling.
+  - Added typed JSON `[]string`/`[]float64` & Clinger decimal fast paths, int32
+    private constructor fields, 2-digit string accumulator formatting, 64/128-bit
+    BigInt fast paths, and an ASCII collation table.
 - **Faster async code and dynamic access at run time:** the mongodb-driver
   example's warm `bench-wire 500` loop takes 773 ms instead of 900 ms (Node:
   414 ms).
@@ -24,6 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     cache.
 - The angular-templates benchmark takes `--flat`, which generates templates
   whose `@let` and `#ref` bindings all live in the root view.
+
+### Fixed
+
+- Fixed native CI stack overflow in `typeof` / `instanceof` single-assertion
+  narrowing, recursive nested slice literal element typing, and loop slice
+  hoisting when a slice variable is captured or non-local.
 
 ## [0.8.0] - 2026-12-04
 
