@@ -212,7 +212,7 @@ Last run 2026-12-04: Windows_NT 10.0.26300, AMD Ryzen 5 7600 6-Core Processor, N
 
 End-to-end benchmarks across all 14 standalone apps in [examples/](../examples/). Every benchmark builds the example with TypeNative and runs the unmodified TypeScript source under Node.js vs the compiled native binary on the same machine.
 
-Last run 2026-12-04: Windows_NT 10.0.26300, AMD Ryzen 5 7600 6-Core Processor (12 threads), Node v26.13.0, go1.27.4 windows/amd64, TypeNative 0.8.0. All timings are complete spawn-to-exit process wall times unless noted otherwise (medians).
+Last run 2026-12-04: Windows_NT 10.0.26300, AMD Ryzen 5 7600 6-Core Processor (12 threads), Node v26.13.0, go1.27.4 windows/amd64, TypeNative 0.8.0. All timings are complete spawn-to-exit process wall times unless noted otherwise (medians). The mongodb-driver rows were re-run on 2026-12-05, after the async and dynamic-conversion runtime changes.
 
 | Example | Workload | Node.js | TypeNative | TypeNative vs Node |
 | --- | --- | ---: | ---: | :--- |
@@ -229,10 +229,10 @@ Last run 2026-12-04: Windows_NT 10.0.26300, AMD Ryzen 5 7600 6-Core Processor (1
 | [mandelbrot-png](../examples/mandelbrot-png/) | 1920x1080 render + PNG encode + write (10 runs) | 513.34 ms | 465.89 ms | **1.1x faster** |
 | [marked-cli](../examples/marked-cli/) | `marked < README.md` (3.5 KB, 30 runs) | 114.70 ms | 13.67 ms | **8.4x faster** |
 | | `marked < generated.md` (10.0 MB, 5 runs) | 637.42 ms (15.69 MB/s) | 607.63 ms (16.46 MB/s) | **1.0x faster** |
-| [mongodb-driver](../examples/mongodb-driver/) | Cold CLI `ping` (live TCP `OP_MSG`, 20 runs) | 168.35 ms | 33.36 ms | **5.0x faster** |
-| | End-to-end CLI `crud` (10 ops/run, 20 runs) | 175.49 ms | 41.58 ms | **4.2x faster** |
-| | Warm `OP_MSG` throughput (`bench-wire 500`, 5 runs) | 381.24 ms (5,246/s) | 854.70 ms (2,340/s) | 2.2x slower |
-| | BSON serialize + deserialize (`bson-bench 5000`, 5 runs) | 189.10 ms (26,441/s) | 162.04 ms (30,856/s) | **1.2x faster** |
+| [mongodb-driver](../examples/mongodb-driver/) | Cold CLI `ping` (live TCP `OP_MSG`, 20 runs) | 168.21 ms | 34.02 ms | **4.9x faster** |
+| | End-to-end CLI `crud` (10 ops/run, 20 runs) | 173.26 ms | 39.92 ms | **4.3x faster** |
+| | Warm `OP_MSG` throughput (`bench-wire 500`, 5 runs) | 406.86 ms (4,916/s) | 755.85 ms (2,646/s) | 1.9x slower |
+| | BSON serialize + deserialize (`bson-bench 5000`, 5 runs) | 190.44 ms (26,255/s) | 159.26 ms (31,395/s) | **1.2x faster** |
 | [openai-chat](../examples/openai-chat/) | One-shot SSE streaming CLI against local server (30 runs) | 784.62 ms | 701.79 ms | **1.1x faster** |
 | [react-compiler](../examples/react-compiler/) | Built-in demo compile (30 runs) | 387.30 ms | 107.56 ms | **3.6x faster** |
 | | 9 KB / 17 KB / 32 KB / 64 KB JSX (5 runs each) | 778.59 / 841.94 / 974.86 / 1,158.91 ms | 312.03 / 379.95 / 473.00 / 707.74 ms | **2.5x / 2.2x / 2.1x / 1.6x faster** |

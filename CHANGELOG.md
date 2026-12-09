@@ -5,6 +5,26 @@ All notable changes to TypeNative will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Faster async code and dynamic access at run time:** the mongodb-driver
+  example's warm `bench-wire 500` loop takes 773 ms instead of 900 ms (Node:
+  414 ms).
+  - Async function bodies run on reused goroutines, so a deep call no longer
+    grows a fresh goroutine stack by copying it.
+  - A getter read through a dynamic property access calls its method directly
+    instead of through `reflect.Value.Call`.
+  - Dynamic conversions return identity cases (a value already of the type,
+    anything into `any`, `null`/`undefined`, a scalar into a pointer to its
+    type) and plain callback adapters (including `(...args) => void`) without
+    the reflective slow path.
+  - Indexing a short ASCII string (up to 256 bytes) skips the string-index
+    cache.
+- The angular-templates benchmark takes `--flat`, which generates templates
+  whose `@let` and `#ref` bindings all live in the root view.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

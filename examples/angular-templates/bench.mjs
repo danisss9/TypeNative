@@ -12,10 +12,13 @@
 //       bindings, pipes, i18n attributes and ICUs, ng-template references and
 //       ng-content. Each card is its own embedded view (`@if (panels.x)`), as
 //       sections of a real template are, so its @let and #refs stay local.
+//       With --flat the cards have no @if of their own: every @let and #ref
+//       is in the root view, which Angular copies into each child view, so
+//       the compile is quadratic in both runtimes.
 // Runs alternate Node and native, so drift on the machine hits both alike.
 // Both runtimes' output must be identical, or the benchmark stops.
 //
-// Usage:  node bench.mjs [runs=30] [sizeRuns=5] [kilobytes=8,16,32,64]
+// Usage:  node bench.mjs [--flat] [runs=30] [sizeRuns=5] [kilobytes=8,16,32,64]
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -28,9 +31,11 @@ const cli = path.join(repoRoot, 'bin', 'cli.js');
 const cache = path.join(here, '.cache');
 const exePath = path.join(cache, process.platform === 'win32' ? 'ng-compile.exe' : 'ng-compile');
 const bigPath = path.join(cache, 'generated.component.html');
-const runs = Number(process.argv[2] ?? '30') || 30;
-const sizeRuns = Number(process.argv[3] ?? '5') || 5;
-const sizes = (process.argv[4] ?? '8,16,32,64').split(',').map(Number).filter((n) => n > 0);
+const flat = process.argv.includes('--flat');
+const args = process.argv.slice(2).filter((a) => a !== '--flat');
+const runs = Number(args[0] ?? '30') || 30;
+const sizeRuns = Number(args[1] ?? '5') || 5;
+const sizes = (args[2] ?? '8,16,32,64').split(',').map(Number).filter((n) => n > 0);
 
 // Deterministic pseudo-random numbers (a fixed-seed LCG): the same template
 // on every run and every machine
@@ -77,7 +82,8 @@ function card(i) {
         `  <ng-container *ngTemplateOutlet="tpl${i}; context: { value: ${a}.${b} }" />`);
   }
   lines.push(`  <button type="button" (click)="remove(${i})" [attr.aria-label]="'Remove ' + ${a}.${b}">Remove</button>`, `</article>`, `}`);
-  return lines.join('\n');
+  // (--flat: without the card's own @if, its contents are in the root view)
+  return (flat ? lines.slice(1, -1) : lines).join('\n');
 }
 
 function template(bytes) {
@@ -159,7 +165,7 @@ table(nodeCall, nativeCall);
 console.log(`\nTypeNative is ${(nodeCall.median / nativeCall.median).toFixed(1)}x faster per call (median).`);
 
 // 3. Scaling on generated templates.
-console.log(`\n(b) \`ng-compile generated.component.html\`, ${sizeRuns} runs per size (medians):\n`);
+console.log(`\n(b) \`ng-compile generated.component.html\`${flat ? ' (--flat: one root view)' : ''}, ${sizeRuns} runs per size (medians):\n`);
 console.log('| Template          | Node.js      | TypeNative   | TypeNative vs Node |');
 console.log('|-------------------|--------------|--------------|--------------------|');
 for (const size of sizes) {

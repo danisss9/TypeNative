@@ -76,7 +76,7 @@ must report the same messages).
 
 ## Benchmark: Node.js vs TypeNative
 
-Reproduce with `node bench.mjs [runs=30] [sizeRuns=5] [kilobytes=8,16,32,64]`.
+Reproduce with `node bench.mjs [--flat] [runs=30] [sizeRuns=5] [kilobytes=8,16,32,64]`.
 The script compiles `main.ts`, then times **complete process runs** (spawn to
 exit) of `ng-compile` under both runtimes, alternating Node and native runs,
 and checks that the two outputs are identical:
@@ -138,5 +138,9 @@ run).
 A template whose sections all share the root view is another matter: Angular
 copies every `@let` and `#ref` of a view into each of its child views, so with
 hundreds of them at the top level the compile becomes quadratic in both
-runtimes. In this generator without the per-card `@if`, 64 KB took 2.7 s under
-Node and 7.3 s natively.
+runtimes. `node bench.mjs --flat` generates that case (the cards without their
+`@if`). Measured on 2026-12-05, 16 KB is still 2.6x faster natively (120 ms vs
+316 ms), but 64 KB is 1.2x slower (815 ms vs 685 ms). There the time goes to
+property reads across Angular's many IR op shapes, which miss TypeNative's
+inline caches. This note earlier gave 2.7 s under Node and 7.3 s natively,
+measured on a different flat template than the one `--flat` generates.
