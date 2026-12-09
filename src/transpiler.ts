@@ -5356,12 +5356,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     return `regexp.MustCompile("${goFlags}${goPattern}")`;
   } else if (isArrayLiteralExpression(node)) {
     const type = getArrayLiteralElementType(node) || 'interface{}';
-    const hasSpread = (node.elements ?? []).some((e) => isSpreadElement(e));
-    if (hasSpread) {
-      return visitSpreadArrayLiteral(node, type);
-    }
-    // (dynamic elements of a typed literal assert their type)
-    return `[]${type} {${(node.elements ?? []).map((e) => (arrayElementNeedsConversion(e, type) ? toGoValueOfType(e, type) : visit(e))).join(', ')}}`;
+    return visitArrayLiteralOfType(node, type);
   } else if (isBlock(node)) {
     const preShaped = tryPreShapedCtorBody(node, options);
     if (preShaped !== undefined) return preShaped;
@@ -9069,42 +9064,7 @@ function visitNode(node: AstNode, options: VisitNodeOptions = {}): string {
     const again = getTempName('do');
     return `for ${again} := true; ${again}; ${again} = ${toGoCondition(node.expression)}${visitLoopBody(node.statement)}`;
   } else if (isIfStatement(node)) {
-    // Fast single-assertion narrowing for `if (typeof x === 'number'|'string'|'boolean')` (on a
-    // declared non-optional union) and `if (x instanceof ConcreteClass)` (on any interface{}).
-    // Shadows `x` inside the then-branch with its concrete Go type so Go avoids double assertions,
-    // TnIsNumber/TnIsString slow paths, and TnNarrow.
-    const fastIf = tryFastTypeAssertIf(node, options);
-    if (fastIf !== undefined) return fastIf;
-    // Go requires the branch body to be a block even for single statements
-    // Go requires a block body; `} else` must stay on the same line, so the
-    // terminating ';' is only added when no else branch follows
-    const thenTerm = node.elseStatement ? '' : ';';
-    // (the condition first: its names have their types before the branches run)
-    const rawCondCode = toGoCondition(node.expression);
-    const condExp = !options.inline && node.parent?.kind !== 'LabeledStatement' ? expandTopLevelIC(rawCondCode) : { pre: [], expr: rawCondCode };
-    const conditionCode = condExp.expr;
-    const thenCode = withNarrowing(getNarrowedNames(node.expression, true), () =>
-      isBlock(node.thenStatement)
-        ? visit(node.thenStatement, { inline: !!node.elseStatement })
-        : `{\n${withLineMarker(node.thenStatement, visit(node.thenStatement))}\n}${thenTerm}`
-    );
-    const condition = `if ${conditionCode} ${thenCode}`;
-    let fullIf = condition;
-    if (node.elseStatement) {
-      // else-if chains stay chained; other single statements get a block
-      const elseCode = withNarrowing(getNarrowedNames(node.expression, false), () =>
-        isBlock(node.elseStatement) || isIfStatement(node.elseStatement)
-          ? visit(node.elseStatement)
-          : `{\n${withLineMarker(node.elseStatement, visit(node.elseStatement))}\n};\n\t`
-      );
-      fullIf = `${condition} else ${elseCode}`;
-    }
-    if (condExp.pre.length > 0) {
-      const isElseIf = node.parent && isIfStatement(node.parent) && node.parent.elseStatement === node;
-      const prefix = condExp.pre.join(';\n\t\t') + ';\n\t\t';
-      return isElseIf ? `{\n\t\t${prefix}${fullIf}\n\t};\n\t` : `${prefix}${fullIf}`;
-    }
-    return fullIf;
+    return visitIfStatement(node, options);
   } else if (isSwitchStatement(node)) {
     // Discriminated union switch (`switch (e.kind)` where `e: A | B | C` and each
     // variant has a unique literal discriminant): emit a Go type switch so each case
@@ -11692,6 +11652,19 @@ function toGoValueOfType(expr: AstNode, goType: string | undefined): string {
     if (mapArgs) return orderedMapLiteral(mapArgs[0], mapArgs[1], []);
     return `${goType}{}`;
   }
+  if (
+    goType &&
+    goType.startsWith('[]') &&
+    goType !== '[]byte' &&
+    !goType.includes('...') &&
+    isArrayLiteralExpression(unwrapParentheses(expr))
+  ) {
+    const arrLit = unwrapParentheses(expr);
+    const targetElem = goType.slice(2);
+    if (targetElem && (!isUnboundGoType(targetElem) || isTypeParameterInScope(targetElem, arrLit))) {
+      return visitArrayLiteralOfType(arrLit, targetElem);
+    }
+  }
     // an Array subclass instance where an array is expected: its elements
     // (by reference for an any[] slot, so pushes reach the instance)
     if (goType && /^\*?\[\]/.test(goType) && arraySubclassOf(unwrapParentheses(expr))) {
@@ -11772,8 +11745,15 @@ function toGoValueOfType(expr: AstNode, goType: string | undefined): string {
         const lhsName = getSafeName(assignExpr0.left.text);
         return `func() ${goType} { ${lhsName} = ${toGoValueOfType(assignExpr0.right, goType)}; return ${lhsName} }()`;
       }
-      if (isArrayLiteralExpression(expr)) {
-        const code = visit(expr);
+      if (isArrayLiteralExpression(unwrapParentheses(expr))) {
+        const arrLit = unwrapParentheses(expr);
+        const targetElem = goType.slice(3);
+        const code =
+          targetElem &&
+          goType !== '*[]byte' &&
+          (!isUnboundGoType(targetElem) || isTypeParameterInScope(targetElem, arrLit))
+            ? visitArrayLiteralOfType(arrLit, targetElem)
+            : visit(arrLit);
         // Spread-built arrays (append chains) are not addressable
         return code.startsWith('[')
           ? `&${code}`
@@ -12147,6 +12127,67 @@ function withoutNarrowing(compute: () => string | undefined): string | undefined
 }
 
 // Emits `emit()` with `names` narrowed
+function visitIfStatement(node: AstNode, options: VisitNodeOptions): string {
+  const chain: { condition: string; pre: string[]; isElseIf: boolean }[] = [];
+  const addedNarrowings: string[][] = [];
+  let tailElse: string | undefined;
+  let cur: AstNode = node;
+  let curOpts: VisitNodeOptions = options;
+  while (true) {
+    // Fast single-assertion narrowing for `if (typeof x === 'number'|'string'|'boolean')` (on a
+    // declared non-optional union) and `if (x instanceof ConcreteClass)` (on any interface{}).
+    // Shadows `x` inside the then-branch with its concrete Go type so Go avoids double assertions,
+    // TnIsNumber/TnIsString slow paths, and TnNarrow.
+    const fastIf = tryFastTypeAssertIf(cur, curOpts);
+    if (fastIf !== undefined) {
+      tailElse = fastIf;
+      break;
+    }
+    // Go requires the branch body to be a block even for single statements
+    // Go requires a block body; `} else` must stay on the same line, so the
+    // terminating ';' is only added when no else branch follows
+    const thenTerm = cur.elseStatement ? '' : ';';
+    // (the condition first: its names have their types before the branches run)
+    const rawCondCode = toGoCondition(cur.expression);
+    const condExp = !curOpts.inline && cur.parent?.kind !== 'LabeledStatement' ? expandTopLevelIC(rawCondCode) : { pre: [], expr: rawCondCode };
+    const conditionCode = condExp.expr;
+    const thenCode = withNarrowing(getNarrowedNames(cur.expression, true), () =>
+      isBlock(cur.thenStatement)
+        ? visit(cur.thenStatement, { inline: !!cur.elseStatement })
+        : `{\n${withLineMarker(cur.thenStatement, visit(cur.thenStatement))}\n}${thenTerm}`
+    );
+    const isElseIf = !!(cur.parent && isIfStatement(cur.parent) && cur.parent.elseStatement === cur);
+    chain.push({ condition: `if ${conditionCode} ${thenCode}`, pre: condExp.pre, isElseIf });
+    if (!cur.elseStatement) break;
+    const added = getNarrowedNames(cur.expression, false).filter((n) => !narrowedVariables.has(n));
+    for (const name of added) narrowedVariables.add(name);
+    addedNarrowings.push(added);
+    if (isIfStatement(cur.elseStatement)) {
+      cur = cur.elseStatement;
+      curOpts = {};
+      continue;
+    }
+    tailElse = isBlock(cur.elseStatement)
+      ? visit(cur.elseStatement)
+      : `{\n${withLineMarker(cur.elseStatement, visit(cur.elseStatement))}\n};\n\t`;
+    break;
+  }
+  for (let i = addedNarrowings.length - 1; i >= 0; i--) {
+    for (const name of addedNarrowings[i]) narrowedVariables.delete(name);
+  }
+  let acc = tailElse ?? '';
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const entry = chain[i];
+    let fullIf = i === chain.length - 1 && tailElse === undefined ? entry.condition : `${entry.condition} else ${acc}`;
+    if (entry.pre.length > 0) {
+      const prefix = entry.pre.join(';\n\t\t') + ';\n\t\t';
+      fullIf = entry.isElseIf ? `{\n\t\t${prefix}${fullIf}\n\t};\n\t` : `${prefix}${fullIf}`;
+    }
+    acc = fullIf;
+  }
+  return acc;
+}
+
 function withNarrowing(names: string[], emit: () => string): string {
   const added = names.filter((n) => !narrowedVariables.has(n));
   for (const name of added) narrowedVariables.add(name);
@@ -15194,13 +15235,14 @@ function visitIntCounterFor(node: AstNode): string | undefined {
         scanLoop(node.statement);
         if (safeArr && usesAtIdx && hasCalls) {
           // Ensure arrName cannot be mutated indirectly by a function called inside the loop:
-          // check the enclosing scope (function or SourceFile) that arrName is never captured
-          // inside any function/method/arrow and never passed/assigned as an aliased value.
+          // arrName must be a local variable declared in the enclosing function (not a module-level
+          // variable or parameter), never captured by any nested function, and never aliased out.
           let root: AstNode | undefined = node.parent;
           while (root && root.kind !== 'SourceFile' && !FUNCTION_LIKE_KINDS.has(root.kind)) root = root.parent;
-          if (!root) {
+          if (!root || root.kind === 'SourceFile') {
             safeArr = false;
           } else {
+            let declaredInRoot = false;
             const scanScope = (n: AstNode | undefined, inFn: boolean): void => {
               if (!n || !safeArr) return;
               const nextInFn = inFn || (n !== root && FUNCTION_LIKE_KINDS.has(n.kind));
@@ -15209,7 +15251,18 @@ function visitIntCounterFor(node: AstNode): string | undefined {
                 if (!p) { safeArr = false; return; }
                 if (isPropertyAccessExpression(p) && p.name === n) return;
                 if (p.kind === 'PropertyAssignment' && p.name === n) return;
-                if (p.kind === 'VariableDeclaration' && p.name === n) return;
+                if (p.kind === 'VariableDeclaration' && p.name === n) {
+                  if (!nextInFn) {
+                    declaredInRoot = true;
+                    if (arrGoType.startsWith('*[]')) {
+                      const initU = p.initializer ? unwrapParentheses(p.initializer) : undefined;
+                      if (!initU || (!isArrayLiteralExpression(initU) && !isNewExpression(initU))) {
+                        safeArr = false;
+                      }
+                    }
+                  }
+                  return;
+                }
                 if (nextInFn) { safeArr = false; return; }
                 if (isElementAccessExpression(p) && p.expression === n) return;
                 if (isPropertyAccessExpression(p) && p.expression === n) return;
@@ -15226,6 +15279,7 @@ function visitIntCounterFor(node: AstNode): string | undefined {
               }
             };
             scanScope(root, false);
+            if (!declaredInRoot) safeArr = false;
           }
         }
         if (safeArr && usesAtIdx) {
@@ -15267,7 +15321,12 @@ function visitIntCounterFor(node: AstNode): string | undefined {
   }
   // Hoist read-only arrays indexed via masked integer expressions `arr[expr & CONST_MASK]`
   // out of tight int-counter loops so `len(sl) > mask` is checked once before the loop.
-  if (node.parent?.kind !== 'LabeledStatement' && value === 0 && step === `${goName}++`) {
+  if (
+    node.parent?.kind !== 'LabeledStatement' &&
+    value === 0 &&
+    step === `${goName}++` &&
+    !containsNode(node.statement, (n) => isCallExpression(n) || isNewExpression(n))
+  ) {
     const maskCands = new Map<string, number>();
     const badArrs = new Set<string>();
     const scanMasked = (n: AstNode | undefined): void => {
@@ -32523,6 +32582,15 @@ function coerceBuiltinMethodArguments(node: AstNode, objectType: string, args: s
   }
 }
 
+function visitArrayLiteralOfType(node: AstNode, type: string): string {
+  const hasSpread = (node.elements ?? []).some((e) => isSpreadElement(e));
+  if (hasSpread) {
+    return visitSpreadArrayLiteral(node, type);
+  }
+  // (dynamic elements of a typed literal assert their type)
+  return `[]${type} {${(node.elements ?? []).map((e) => (arrayElementNeedsConversion(e, type) ? toGoValueOfType(e, type) : visit(e))).join(', ')}}`;
+}
+
 // An array literal element that is dynamic, or of another object type, where
 // the literal's elements are typed
 function arrayElementNeedsConversion(element: AstNode, elementType: string): boolean {
@@ -32534,12 +32602,14 @@ function arrayElementNeedsConversion(element: AstNode, elementType: string): boo
   }
   // ([arrows, []]: an empty literal takes the elements' array type)
   if (isEmptyObjectOrArrayLiteral(element) && (elementType.startsWith('[]') || elementType.startsWith('*'))) return true;
+  // (nested array literal where the target element type is a slice: propagate target slice element type)
+  if (isArrayLiteralExpression(unwrapParentheses(element)) && (elementType.startsWith('[]') || elementType.startsWith('*[]')) && elementType !== '[]byte' && elementType !== '*[]byte') return true;
   const t = inferExpressionType(element) || (isIdentifier(element) && declaredFunctions.has(element.text) ? functionValueGoType(element) : undefined);
   // (a T among T | undefined elements is boxed)
   if (NULLABLE_PRIMITIVE_TYPES.includes(elementType) && t === elementType.slice(1)) return true;
   if (!!t && NULLABLE_PRIMITIVE_TYPES.includes(t) && t.slice(1) === elementType) return true;
   if (elementType.startsWith('func(') && !!t && t.startsWith('func(') && t !== elementType) return true;
-  return t === 'interface{}' || (!!t && t !== elementType && t.startsWith('*') && elementType.startsWith('*'));
+  return t === 'interface{}' || (!!t && t !== elementType && ((t.startsWith('*') && elementType.startsWith('*')) || (t.startsWith('[]') && elementType.startsWith('[]'))));
 }
 
 // isNaN(x), isFinite(x), Math.*(x…): their arguments convert to numbers
