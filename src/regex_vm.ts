@@ -45,7 +45,7 @@ const (
 )
 
 type tnRxCharSet struct {
-	ascii [utf8.RuneSelf]bool
+	ascii [256]bool       // indices 128..255 are always false (eliminates < RuneSelf + bounds checks)
 	match func(rune) bool // (any rune; ascii answers for the ASCII ones)
 	high  bool            // it can match a non-ASCII rune
 }
@@ -74,11 +74,14 @@ type tnRxProg struct {
 	prefix       string     // the text every match starts with
 	pureLit      bool       // entire pattern is just p.prefix with no capture groups
 	simpleASCII  bool       // entire pattern is first[b] followed by 0+ tailASCII[b] (ncaps == 2)
-	tailASCII    *[128]bool // ASCII continuation set for simpleASCII
+	tailASCII    *[256]bool // ASCII continuation set for simpleASCII
 	behindPrefix string     // literal ASCII text required immediately before a match ((?<=lit))
 	wordStart    bool       // match starts with \b before a word byte
 	anchored     bool       // it can only match at the input's start
 	contextual   bool       // its ^, \\\\b or \\\\B see the text before the match
+	clearCaps    bool       // whether m.caps[:p.ncaps] must be reset to -1 before each attempt
+	skipInst0    bool       // when scanning via candidate(), insts[0] is already verified
+	skipBytes    int        // bytes consumed by skipped insts[0] (0 for \b / lookbehind, len for char/lit)
 	limit        int        // backtracks before RE2 takes over (0: RE2 can't run it)
 }
 
@@ -171,11 +174,24 @@ func (p *tnRxProg) candidate(s string, pos int) int {
 		return from + i + blen
 	}
 	if p.wordStart {
+		if pos > 0 && tnRxWord[s[pos-1]] {
+			for pos < len(s) && tnRxWord[s[pos]] {
+				pos++
+			}
+		}
 		for pos < len(s) {
-			if p.first[s[pos]] && (pos == 0 || !tnRxWord[s[pos-1]]) {
+			for pos < len(s) && !tnRxWord[s[pos]] {
+				pos++
+			}
+			if pos >= len(s) {
+				return -1
+			}
+			if p.first[s[pos]] {
 				return pos
 			}
-			pos++
+			for pos < len(s) && tnRxWord[s[pos]] {
+				pos++
+			}
 		}
 		return -1
 	}
@@ -212,12 +228,20 @@ func (p *tnRxProg) searchFrom(m *tnRxMatcher, start int, sticky bool, prePos int
 			}
 		}
 		firstIter = false
-		caps := m.caps[:p.ncaps]
-		for i := range caps {
-			caps[i] = -1
+		if p.clearCaps {
+			caps := m.caps[:p.ncaps]
+			for i := range caps {
+				caps[i] = -1
+			}
 		}
 		m.stack = m.stack[:0]
-		if m.run(p.insts, 0, pos, -1) {
+		var matched bool
+		if scan && p.skipInst0 {
+			matched = m.run(p.insts, 1, pos+p.skipBytes, -1)
+		} else {
+			matched = m.run(p.insts, 0, pos, -1)
+		}
+		if matched {
 			return pos
 		}
 		if !scan || m.over || pos >= len(s) {
@@ -282,6 +306,20 @@ var tnRxWord = func() (t [256]bool) {
 	return
 }()
 
+var tnRxSpaceASCII = [256]bool{
+	' ': true, '\\t': true, '\\n': true, '\\r': true, '\\f': true, '\\v': true,
+}
+
+func tnRxHasLineEnd(s string) bool {
+	if strings.IndexByte(s, '\\n') >= 0 || strings.IndexByte(s, '\\r') >= 0 {
+		return true
+	}
+	if tnStrIsASCII(s) {
+		return false
+	}
+	return strings.Contains(s, "\\u2028") || strings.Contains(s, "\\u2029")
+}
+
 // Runs from pc at pos until tnRxEnd, or tnRxLookEnd (at target, when one is
 // given). True leaves the frames it pushed on the stack; false unwinds them.
 func (m *tnRxMatcher) run(prog []tnRxInst, pc int32, pos int, target int) bool {
@@ -299,23 +337,67 @@ vm:
 				continue
 			}
 		case tnRxLit:
-			if strings.HasPrefix(s[pos:], in.lit) {
-				pos += len(in.lit)
-				pc++
-				continue
-			}
-		case tnRxSet:
-			if pos < len(s) {
-				if c := s[pos]; c < utf8.RuneSelf {
-					if in.set.ascii[c] {
+			lit := in.lit
+			n := len(lit)
+			if pos+n <= len(s) {
+				switch n {
+				case 1:
+					if s[pos] == lit[0] {
 						pos++
 						pc++
 						continue
 					}
-				} else if r, w := utf8.DecodeRuneInString(s[pos:]); in.set.match(r) {
-					pos += w
+				case 2:
+					if s[pos] == lit[0] && s[pos+1] == lit[1] {
+						pos += 2
+						pc++
+						continue
+					}
+				case 3:
+					if s[pos] == lit[0] && s[pos+1] == lit[1] && s[pos+2] == lit[2] {
+						pos += 3
+						pc++
+						continue
+					}
+				case 4:
+					if s[pos] == lit[0] && s[pos+1] == lit[1] && s[pos+2] == lit[2] && s[pos+3] == lit[3] {
+						pos += 4
+						pc++
+						continue
+					}
+				default:
+					if n <= 8 {
+						sub := s[pos : pos+n]
+						i := 0
+						for i < n && sub[i] == lit[i] {
+							i++
+						}
+						if i == n {
+							pos += n
+							pc++
+							continue
+						}
+					} else if s[pos] == lit[0] && s[pos:pos+n] == lit {
+						pos += n
+						pc++
+						continue
+					}
+				}
+			}
+		case tnRxSet:
+			if pos < len(s) {
+				c := s[pos]
+				if in.set.ascii[c] {
+					pos++
 					pc++
 					continue
+				}
+				if c >= utf8.RuneSelf && in.set.high {
+					if r, w := utf8.DecodeRuneInString(s[pos:]); in.set.match(r) {
+						pos += w
+						pc++
+						continue
+					}
 				}
 			}
 		case tnRxSplit:
@@ -527,9 +609,10 @@ vm:
 		case tnRxPeek:
 			hit := false
 			if pos < len(s) {
-				if c := s[pos]; c < utf8.RuneSelf {
-					hit = in.set.ascii[c]
-				} else {
+				c := s[pos]
+				if in.set.ascii[c] {
+					hit = true
+				} else if c >= utf8.RuneSelf && in.set.high {
 					r, _ := utf8.DecodeRuneInString(s[pos:])
 					hit = in.set.match(r)
 				}
@@ -569,27 +652,49 @@ vm:
 				break
 			}
 			if !set.high {
+				ascii := &set.ascii
+				if in.min == in.max && in.min > 0 {
+					n := int(in.min)
+					if pos+n <= len(s) {
+						ok := true
+						if n == 2 {
+							ok = ascii[s[pos]] && ascii[s[pos+1]]
+						} else if n == 4 {
+							ok = ascii[s[pos]] && ascii[s[pos+1]] && ascii[s[pos+2]] && ascii[s[pos+3]]
+						} else {
+							sub := s[pos : pos+n]
+							for k := 0; k < n; k++ {
+								if !ascii[sub[k]] {
+									ok = false
+									break
+								}
+							}
+						}
+						if ok {
+							pos += n
+							pc++
+							continue
+						}
+					}
+					break
+				}
 				lim := len(s)
 				if in.max >= 0 && pos+int(in.max) < lim {
 					lim = pos + int(in.max)
 				}
 				start := pos
-				ascii := &set.ascii
-				for pos < lim {
-					c := s[pos]
-					if c >= utf8.RuneSelf || !ascii[c] {
-						break
-					}
+				for pos < lim && ascii[s[pos]] {
 					pos++
 				}
 				count = pos - start
 			} else {
+				ascii := &set.ascii
 				for pos < len(s) && (in.max < 0 || count < int(in.max)) {
-					if c := s[pos]; c < utf8.RuneSelf {
-						if !set.ascii[c] {
-							break
-						}
+					c := s[pos]
+					if ascii[c] {
 						pos++
+					} else if c < utf8.RuneSelf {
+						break
 					} else {
 						r, w := utf8.DecodeRuneInString(s[pos:])
 						if !set.match(r) {
@@ -610,11 +715,11 @@ vm:
 		case tnRxRepLazy:
 			set, count := in.set, 0
 			for count < int(in.min) && pos < len(s) {
-				if c := s[pos]; c < utf8.RuneSelf {
-					if !set.ascii[c] {
-						break
-					}
+				c := s[pos]
+				if set.ascii[c] {
 					pos++
+				} else if c < utf8.RuneSelf || !set.high {
+					break
 				} else {
 					r, w := utf8.DecodeRuneInString(s[pos:])
 					if !set.match(r) {
@@ -630,15 +735,7 @@ vm:
 				if in.next >= 0 && in.max < 0 && pos < len(s) && s[pos] != byte(in.next) && set.high && !set.ascii['\\n'] && !set.ascii['\\r'] {
 					if j := strings.IndexByte(s[pos:], byte(in.next)); j >= 0 {
 						span := s[pos : pos+j]
-						clean := true
-						for k := 0; k < len(span); k++ {
-							b := span[k]
-							if b >= utf8.RuneSelf || b == '\\n' || b == '\\r' {
-								clean = false
-								break
-							}
-						}
-						if clean {
+						if tnStrIsASCII(span) && strings.IndexByte(span, '\\n') < 0 && strings.IndexByte(span, '\\r') < 0 {
 							pos += j
 						}
 					} else {
@@ -758,23 +855,26 @@ vm:
 				found := false
 				if next >= 0 && n < 0 && p < len(s) && inst.set.high && !inst.set.ascii['\\n'] && !inst.set.ascii['\\r'] {
 					// Fast path for .*? before an ASCII byte: jump with IndexByte
-					if c := s[p]; c < utf8.RuneSelf && inst.set.ascii[c] {
+					if inst.set.ascii[s[p]] {
 						if j := strings.IndexByte(s[p+1:], byte(next)); j >= 0 {
 							span := s[p : p+1+j]
 							if tnStrIsASCII(span) && strings.IndexByte(span, '\\n') < 0 && strings.IndexByte(span, '\\r') < 0 {
 								p = p + 1 + j
 								found = true
 							}
+						} else {
+							// Required next byte does not appear anywhere in s[p+1:]
+							n = 0
 						}
 					}
 				}
 				for !found && n != 0 && p < len(s) {
-					if c := s[p]; c < utf8.RuneSelf {
-						if !inst.set.ascii[c] {
-							n = 0
-							break
-						}
+					c := s[p]
+					if inst.set.ascii[c] {
 						p++
+					} else if c < utf8.RuneSelf || !inst.set.high {
+						n = 0
+						break
 					} else {
 						r, w := utf8.DecodeRuneInString(s[p:])
 						if !inst.set.match(r) {
@@ -900,7 +1000,75 @@ func tnRxCompile(source string, flags string) *tnRxProg {
 	if !tnBtNeedsBacktracking(bt.root) {
 		p.limit = 1 << 22
 	}
+	p.clearCaps = tnRxNeedsClearCaps(bt.root, ncaps)
+	if len(p.insts) > 1 {
+		in0 := &p.insts[0]
+		if p.prefix != "" {
+			if in0.op == tnRxChar && in0.c == p.prefix[0] {
+				p.skipInst0 = true
+				p.skipBytes = 1
+			} else if in0.op == tnRxLit && strings.HasPrefix(p.prefix, in0.lit) {
+				p.skipInst0 = true
+				p.skipBytes = len(in0.lit)
+			}
+		} else if p.wordStart && in0.op == tnRxWordB {
+			p.skipInst0 = true
+		} else if p.behindPrefix != "" && in0.op == tnRxLookBehindLit && !in0.neg && in0.lit == p.behindPrefix {
+			p.skipInst0 = true
+		}
+	}
 	return p
+}
+
+// Reports whether m.caps[:ncaps] must be cleared to -1 before each match attempt.
+// False when there are no capture groups, or when every capture group is
+// unconditional (not inside alt/rep/look) and never backreferenced before closing.
+func tnRxNeedsClearCaps(root *tnBtNode, ncaps int) bool {
+	if ncaps <= 2 {
+		return false
+	}
+	seen := make([]bool, ncaps/2)
+	var walk func(n *tnBtNode, cond bool) bool
+	walk = func(n *tnBtNode, cond bool) bool {
+		if n == nil {
+			return false
+		}
+		switch n.op {
+		case "group":
+			if cond {
+				return true
+			}
+			if walk(n.child, false) {
+				return true
+			}
+			if n.group < len(seen) {
+				seen[n.group] = true
+			}
+			return false
+		case "backref":
+			return n.group >= len(seen) || !seen[n.group]
+		case "cat":
+			for _, item := range n.seq {
+				if walk(item, cond) {
+					return true
+				}
+			}
+			return false
+		case "alt":
+			for _, br := range n.branches {
+				for _, item := range br {
+					if walk(item, true) {
+						return true
+					}
+				}
+			}
+			return false
+		case "rep", "look":
+			return walk(n.child, true)
+		}
+		return false
+	}
+	return walk(root, false)
 }
 
 func tnRxAsciiLiteral(n *tnBtNode) string {
@@ -1002,8 +1170,8 @@ func tnRxExcludedByte(set *tnRxCharSet) (byte, bool) {
 		return 0, false
 	}
 	excluded, count := 0, 0
-	for b, in := range set.ascii {
-		if !in {
+	for b := 0; b < utf8.RuneSelf; b++ {
+		if !set.ascii[b] {
 			excluded, count = b, count+1
 		}
 	}

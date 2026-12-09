@@ -1071,7 +1071,7 @@ func (e *TnZipEntry) tnDecode(compressed []byte, options interface{}, limit floa
 	verb := "inflate"
 	switch method {
 	case tnZipDeflate:
-		r := flate.NewReader(bytes.NewReader(compressed))
+		r := kflate.NewReader(bytes.NewReader(compressed))
 		out, err := io.ReadAll(io.LimitReader(r, capacity+1))
 		if err != nil {
 			panic(tnZipErr("ERR_ZIP_ENTRY_CORRUPT", "entry "+tnZipQuote(name)+" failed to inflate: "+tnZlibError(err).message))
@@ -1235,12 +1235,12 @@ func (e *TnZipEntry) tnSerialize(emit func([]byte)) {
 		}
 	}
 	var sink io.Writer
-	var fw *flate.Writer
+	var fw *kflate.Writer
 	var zbuf bytes.Buffer
 	var zstdData []byte
 	switch meta.method {
 	case tnZipDeflate:
-		fw, _ = flate.NewWriter(tnZipWriterFunc(out), -1)
+		fw, _ = kflate.NewWriter(tnZipWriterFunc(out), -1)
 		sink = fw
 	case tnZipZstd:
 		sink = &zbuf
@@ -1368,7 +1368,7 @@ func tnZipFinishEntry(meta *tnZipMeta, content []byte, method uint16) *TnZipEntr
 	switch method {
 	case tnZipDeflate:
 		var buf bytes.Buffer
-		w, _ := flate.NewWriter(&buf, -1)
+		w, _ := kflate.NewWriter(&buf, -1)
 		w.Write(content)
 		w.Close()
 		if buf.Len() < len(content) {

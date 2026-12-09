@@ -25,47 +25,71 @@ func TnNewAsyncLocalStorage(options ...interface{}) *TnAsyncLocalStorage {
 
 func (als *TnAsyncLocalStorage) Get_name() string { return als.name }
 
-// A copy of the current context with key set to store (nil removes it)
+// A copy of the current context with key set to store (remove drops it)
 func tnAsyncWith(key interface{}, store interface{}, remove bool) TnAsyncContext {
-	ctx := TnAsyncContext{}
-	for k, v := range tnAsyncCtx {
-		ctx[k] = v
-	}
-	if remove {
-		delete(ctx, key)
-	} else {
-		ctx[key] = store
-	}
-	if len(ctx) == 0 {
-		return nil
-	}
-	return ctx
+	return tnAsyncCtxWith(tnAsyncCtx, key, store, remove)
 }
 
 func (als *TnAsyncLocalStorage) getStore() interface{} {
-	if tnAsyncCtx == nil {
-		return nil
+	for n := tnAsyncCtx; n != nil; n = n.parent {
+		if n.key == als {
+			if n.removed {
+				return nil
+			}
+			return n.val
+		}
 	}
-	return tnAsyncCtx[als]
+	return nil
+}
+
+func TnAlsGetStore[T any](als *TnAsyncLocalStorage) T {
+	for n := tnAsyncCtx; n != nil; n = n.parent {
+		if n.key == als {
+			if n.removed {
+				var zero T
+				return zero
+			}
+			if v, ok := n.val.(T); ok {
+				return v
+			}
+			var zero T
+			return zero
+		}
+	}
+	var zero T
+	return zero
 }
 
 func (als *TnAsyncLocalStorage) enterWith(store interface{}) {
-	tnAsyncCtx = tnAsyncWith(als, store, false)
+	tnAsyncCtx = tnAsyncCtxWith(tnAsyncCtx, als, store, false)
 }
 
 func (als *TnAsyncLocalStorage) disable() {
-	tnAsyncCtx = tnAsyncWith(als, nil, true)
+	tnAsyncCtx = tnAsyncCtxWith(tnAsyncCtx, als, nil, true)
 }
 
 // run(store, fn): fn's result; fn (and everything it schedules) sees store
 func TnAlsRun[R any](als *TnAsyncLocalStorage, store interface{}, fn func() R) R {
+	if !tnAsyncHooksOn {
+		saved := tnAsyncCtx
+		tnAsyncCtx = &tnAsyncCtxNode{key: als, val: store, parent: saved}
+		defer func() { tnAsyncCtx = saved }()
+		return fn()
+	}
 	var out R
-	TnAsyncRun(tnAsyncWith(als, store, false), func() { out = fn() })
+	TnAsyncRun(tnAsyncCtxWith(tnAsyncCtx, als, store, false), func() { out = fn() })
 	return out
 }
 
 func TnAlsRunVoid(als *TnAsyncLocalStorage, store interface{}, fn func()) {
-	TnAsyncRun(tnAsyncWith(als, store, false), fn)
+	if !tnAsyncHooksOn {
+		saved := tnAsyncCtx
+		tnAsyncCtx = &tnAsyncCtxNode{key: als, val: store, parent: saved}
+		defer func() { tnAsyncCtx = saved }()
+		fn()
+		return
+	}
+	TnAsyncRun(tnAsyncCtxWith(tnAsyncCtx, als, store, false), fn)
 }
 
 func TnAlsRunAny(als *TnAsyncLocalStorage, store interface{}, fn interface{}, args ...interface{}) interface{} {

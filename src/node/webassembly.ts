@@ -785,11 +785,14 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 						switch ops[1].op {
 						case 0x2d:
 							var memSnap atomic.Pointer[tnWasmMemSnap]
-							memSnap.Store(tnWasmNewMemSnap(mem0))
+							sn := tnWasmNewMemSnap(mem0)
+							memSnap.Store(sn)
 							return func(a float64) float64 {
-								sn := memSnap.Load()
 								if sn.gen != tnWasmMemGen.Load() {
 									sn = tnWasmRefreshMem(mem0, &memSnap)
+								}
+								if off == 0 && a >= 0 && a < float64(len(sn.buf)) {
+									return float64(sn.buf[int(a)])
 								}
 								addr := uint64(uint32(TnInt32(a))) + off
 								if addr < uint64(len(sn.buf)) {
@@ -799,11 +802,14 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 							}
 						case 0x2c:
 							var memSnap atomic.Pointer[tnWasmMemSnap]
-							memSnap.Store(tnWasmNewMemSnap(mem0))
+							sn := tnWasmNewMemSnap(mem0)
+							memSnap.Store(sn)
 							return func(a float64) float64 {
-								sn := memSnap.Load()
 								if sn.gen != tnWasmMemGen.Load() {
 									sn = tnWasmRefreshMem(mem0, &memSnap)
+								}
+								if off == 0 && a >= 0 && a < float64(len(sn.buf)) {
+									return float64(int8(sn.buf[int(a)]))
 								}
 								addr := uint64(uint32(TnInt32(a))) + off
 								if addr < uint64(len(sn.buf)) {
@@ -813,9 +819,9 @@ func tnWasmExportFunc(fn wazeroapi.Function, body []byte, mem0 wazeroapi.Memory,
 							}
 						case 0x28:
 							var memSnap atomic.Pointer[tnWasmMemSnap]
-							memSnap.Store(tnWasmNewMemSnap(mem0))
+							sn := tnWasmNewMemSnap(mem0)
+							memSnap.Store(sn)
 							return func(a float64) float64 {
-								sn := memSnap.Load()
 								if sn.gen != tnWasmMemGen.Load() {
 									sn = tnWasmRefreshMem(mem0, &memSnap)
 								}

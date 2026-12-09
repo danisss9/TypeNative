@@ -73,7 +73,13 @@ export const goPathAliases: Record<string, string> = {
   'github.com/tetratelabs/wazero/experimental': 'wazeroexp',
   'github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1': 'wazerowasi',
   // node:crypto's secp256k1 keys (the package name would clash with crypto/ecdsa)
-  'github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa': 'decredecdsa'
+  'github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa': 'decredecdsa',
+  // node:zlib's Brotli codec (the package name `brrr` differs from `go-brrr`)
+  'github.com/molecule-man/go-brrr': 'brrr',
+  // node:zlib's faster pure-Go flate / gzip / zlib (avoid clashing with stdlib compress/*)
+  'github.com/klauspost/compress/flate': 'kflate',
+  'github.com/klauspost/compress/gzip': 'kgzip',
+  'github.com/klauspost/compress/zlib': 'kzlib'
 };
 
 export const goExcluded: Record<string, string> = {

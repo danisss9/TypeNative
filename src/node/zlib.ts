@@ -1,8 +1,7 @@
-// node:zlib — gzip / deflate (zlib format) / raw deflate, unzip (auto-detect),
-// crc32 on Go's compress/*, Brotli on the vendored
-// github.com/andybalholm/brotli and Zstd on the vendored
-// github.com/klauspost/compress (both pure Go; linked only into programs that
-// use them).
+// node:zlib — gzip / deflate (zlib format) / raw deflate and Zstd on the
+// vendored github.com/klauspost/compress, crc32 on Go's hash/crc32, and Brotli
+// on the vendored github.com/molecule-man/go-brrr (all pure Go; linked only
+// into programs that use them).
 
 import { NodeRegistry, NodeCall, defineClass, defineHelper, defineModule, setResults } from './registry.js';
 import { zipHelper, zipContainersHelper, zipStreamHelper } from './zlib_zip.js';
@@ -63,6 +62,15 @@ var tnZstdDecode func(data []byte) []byte
 var tnZstdIterNewWriter func(w io.Writer, options []interface{}) (io.WriteCloser, error)
 var tnZstdIterNewReader func(r io.Reader) (io.ReadCloser, func(error) *TnError)
 
+// Pooled pure-Go klauspost/compress writers (indexed by level+2 for [-2..9])
+// and readers so sync/async calls avoid reallocating hash tables and windows
+var tnGzipWriterPools [12]sync.Pool
+var tnZlibWriterPools [12]sync.Pool
+var tnFlateWriterPools [12]sync.Pool
+var tnGzipReaderPool sync.Pool
+var tnZlibReaderPool sync.Pool
+var tnFlateReaderPool sync.Pool
+
 func tnCompress(format string, data []byte, options []interface{}) []byte {
 	if format == "brotli" {
 		return tnBrotliEncode(data, options)
@@ -71,22 +79,68 @@ func tnCompress(format string, data []byte, options []interface{}) []byte {
 		return tnZstdEncode(data, options)
 	}
 	level := tnZlibLevel(options)
-	var buf bytes.Buffer
-	var w io.WriteCloser
-	var err error
-	switch format {
-	case "gzip":
-		w, err = gzip.NewWriterLevel(&buf, level)
-	case "deflate":
-		w, err = zlib.NewWriterLevel(&buf, level)
-	default:
-		w, err = flate.NewWriter(&buf, level)
-	}
-	if err != nil {
+	if level < -2 || level > 9 {
 		panic(TnNodeError("RangeError", "ERR_OUT_OF_RANGE", "The value of \\"options.level\\" is out of range"))
 	}
-	w.Write(data)
-	w.Close()
+	idx := level + 2
+	var buf bytes.Buffer
+	if len(data) > 0 {
+		grow := len(data)/4 + 64
+		if grow > 32768 {
+			grow = 32768
+		}
+		buf.Grow(grow)
+	}
+	switch format {
+	case "gzip":
+		var w *kgzip.Writer
+		if v := tnGzipWriterPools[idx].Get(); v != nil {
+			w = v.(*kgzip.Writer)
+			w.Reset(&buf)
+		} else {
+			var err error
+			w, err = kgzip.NewWriterLevel(&buf, level)
+			if err != nil {
+				panic(TnNodeError("RangeError", "ERR_OUT_OF_RANGE", "The value of \\"options.level\\" is out of range"))
+			}
+		}
+		w.Write(data)
+		w.Close()
+		w.Reset(io.Discard)
+		tnGzipWriterPools[idx].Put(w)
+	case "deflate":
+		var w *kzlib.Writer
+		if v := tnZlibWriterPools[idx].Get(); v != nil {
+			w = v.(*kzlib.Writer)
+			w.Reset(&buf)
+		} else {
+			var err error
+			w, err = kzlib.NewWriterLevel(&buf, level)
+			if err != nil {
+				panic(TnNodeError("RangeError", "ERR_OUT_OF_RANGE", "The value of \\"options.level\\" is out of range"))
+			}
+		}
+		w.Write(data)
+		w.Close()
+		w.Reset(io.Discard)
+		tnZlibWriterPools[idx].Put(w)
+	default:
+		var w *kflate.Writer
+		if v := tnFlateWriterPools[idx].Get(); v != nil {
+			w = v.(*kflate.Writer)
+			w.Reset(&buf)
+		} else {
+			var err error
+			w, err = kflate.NewWriter(&buf, level)
+			if err != nil {
+				panic(TnNodeError("RangeError", "ERR_OUT_OF_RANGE", "The value of \\"options.level\\" is out of range"))
+			}
+		}
+		w.Write(data)
+		w.Close()
+		w.Reset(io.Discard)
+		tnFlateWriterPools[idx].Put(w)
+	}
 	return buf.Bytes()
 }
 
@@ -97,37 +151,104 @@ func tnDecompress(format string, data []byte) []byte {
 	if format == "zstd" {
 		return tnZstdDecode(data)
 	}
-	var r io.Reader
-	var err error
 	if format == "unzip" {
 		format = "inflate"
 		if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
 			format = "gunzip"
 		}
 	}
+	var outBuf bytes.Buffer
 	switch format {
 	case "gunzip":
 		if len(data) >= 2 && (data[0] != 0x1f || data[1] != 0x8b) {
-			panic(tnZlibError(gzip.ErrHeader))
+			panic(tnZlibError(kgzip.ErrHeader))
 		}
-		var zr *gzip.Reader
-		zr, err = gzip.NewReader(bytes.NewReader(data))
-		if err == nil {
-			r = zr
+		var zr *kgzip.Reader
+		var err error
+		if v := tnGzipReaderPool.Get(); v != nil {
+			zr = v.(*kgzip.Reader)
+			err = zr.Reset(bytes.NewReader(data))
+		} else {
+			zr, err = kgzip.NewReader(bytes.NewReader(data))
+		}
+		if err != nil {
+			if zr != nil {
+				tnGzipReaderPool.Put(zr)
+			}
+			panic(tnZlibError(err))
+		}
+		if len(data) >= 18 {
+			isize := int(binary.LittleEndian.Uint32(data[len(data)-4:]))
+			if isize > 0 && isize <= len(data)*64 && isize <= 16<<20 {
+				outBuf.Grow(isize)
+			}
+		}
+		_, err = outBuf.ReadFrom(zr)
+		if cerr := zr.Close(); err == nil {
+			err = cerr
+		}
+		tnGzipReaderPool.Put(zr)
+		if err != nil {
+			panic(tnZlibError(err))
 		}
 	case "inflate":
-		r, err = zlib.NewReader(bytes.NewReader(data))
+		var zr io.ReadCloser
+		var err error
+		if v := tnZlibReaderPool.Get(); v != nil {
+			zr = v.(io.ReadCloser)
+			err = zr.(kzlib.Resetter).Reset(bytes.NewReader(data), nil)
+		} else {
+			zr, err = kzlib.NewReader(bytes.NewReader(data))
+		}
+		if err != nil {
+			if zr != nil {
+				tnZlibReaderPool.Put(zr)
+			}
+			panic(tnZlibError(err))
+		}
+		if len(data) > 0 {
+			grow := len(data)*4 + 64
+			if grow > 1<<20 {
+				grow = 1 << 20
+			}
+			outBuf.Grow(grow)
+		}
+		_, err = outBuf.ReadFrom(zr)
+		if cerr := zr.Close(); err == nil {
+			err = cerr
+		}
+		tnZlibReaderPool.Put(zr)
+		if err != nil {
+			panic(tnZlibError(err))
+		}
 	default:
-		r = flate.NewReader(bytes.NewReader(data))
+		var fr io.ReadCloser
+		if v := tnFlateReaderPool.Get(); v != nil {
+			fr = v.(io.ReadCloser)
+			fr.(kflate.Resetter).Reset(bytes.NewReader(data), nil)
+		} else {
+			fr = kflate.NewReader(bytes.NewReader(data))
+		}
+		if len(data) > 0 {
+			grow := len(data)*4 + 64
+			if grow > 1<<20 {
+				grow = 1 << 20
+			}
+			outBuf.Grow(grow)
+		}
+		_, err := outBuf.ReadFrom(fr)
+		if cerr := fr.Close(); err == nil {
+			err = cerr
+		}
+		tnFlateReaderPool.Put(fr)
+		if err != nil {
+			panic(tnZlibError(err))
+		}
 	}
-	if err != nil {
-		panic(tnZlibError(err))
+	if outBuf.Len() == 0 {
+		return []byte{}
 	}
-	out, err := io.ReadAll(r)
-	if err != nil {
-		panic(tnZlibError(err))
-	}
-	return out
+	return outBuf.Bytes()
 }
 
 func TnZlibCompress(format string, data interface{}, options ...interface{}) []byte {
@@ -213,7 +334,7 @@ func TnCrc32(data interface{}, value ...float64) float64 {
 	return float64(crc32.Update(crc, crc32.IEEETable, tnZlibInput(data)))
 }`;
 
-const brotliHelper = `// node:zlib Brotli (github.com/andybalholm/brotli)
+const brotliHelper = `// node:zlib Brotli (github.com/molecule-man/go-brrr, pure Go)
 func init() {
 	tnBrotliEncode = tnBrotliCompress
 	tnBrotliDecode = tnBrotliDecompress
@@ -221,28 +342,46 @@ func init() {
 	tnBrotliIterNewReader = tnBrotliNewIterReader
 }
 
-func tnBrotliOptions(options []interface{}, defaultQuality int) brotli.WriterOptions {
-	opts := brotli.WriterOptions{Quality: defaultQuality}
+func tnBrotliOptions(options []interface{}, defaultQuality int) (int, int) {
+	quality := defaultQuality
+	lgwin := 0
 	if len(options) > 0 && options[0] != nil {
 		if params := TnGet(options[0], "params"); params != nil {
 			if q, ok := TnGetValue(params, "1").(float64); ok {
-				opts.Quality = min(max(int(q), 0), 11)
+				quality = min(max(int(q), 0), 11)
 			}
 			if w, ok := TnGetValue(params, "2").(float64); ok {
-				opts.LGWin = min(max(int(w), 10), 24)
+				lgwin = min(max(int(w), 10), 24)
 			}
 		}
 	}
-	return opts
+	return quality, lgwin
 }
 
+// Pooled parallel Zopfli writers for quality 10–11 on payloads >= 16 KB
+type tnBrotliPoolEntry struct {
+	w   *brrr.Writer
+	buf *bytes.Buffer
+}
+
+func (e *tnBrotliPoolEntry) Write(p []byte) (int, error) {
+	return e.buf.Write(p)
+}
+
+var tnBrotliParallelPools [2]sync.Pool
+
 func tnBrotliNewIterWriter(w io.Writer, options []interface{}) io.WriteCloser {
-	return brotli.NewWriterOptions(w, tnBrotliOptions(options, 6))
+	quality, lgwin := tnBrotliOptions(options, 6)
+	bw, err := brrr.NewWriterOptions(w, quality, brrr.WriterOptions{LGWin: lgwin})
+	if err != nil {
+		panic(tnBrotliError(err))
+	}
+	return bw
 }
 
 func tnBrotliNewIterReader(r io.Reader) (io.Reader, func(error) *TnError) {
-	return brotli.NewReader(r), func(err error) *TnError {
-		if err == nil || err == io.EOF || err.Error() == "brotli: excessive input" {
+	return brrr.NewReader(r), func(err error) *TnError {
+		if err == nil || err == io.EOF || err == brrr.ErrExcessiveInput {
 			return nil
 		}
 		return tnBrotliError(err)
@@ -252,35 +391,90 @@ func tnBrotliNewIterReader(r io.Reader) (io.Reader, func(error) *TnError) {
 // Options: { params: { [BROTLI_PARAM_QUALITY]: q, [BROTLI_PARAM_LGWIN]: w } };
 // out-of-range values are clamped, as in Node
 func tnBrotliCompress(data []byte, options []interface{}) []byte {
+	quality, lgwin := tnBrotliOptions(options, 11)
+	if (lgwin == 0 || lgwin == 22) && quality >= 10 && len(data) >= 16384 {
+		pool := &tnBrotliParallelPools[quality-10]
+		var buf bytes.Buffer
+		var entry *tnBrotliPoolEntry
+		if v := pool.Get(); v != nil {
+			entry = v.(*tnBrotliPoolEntry)
+			entry.buf = &buf
+			entry.w.ResetWithSizeHint(entry, uint(len(data)))
+		} else {
+			entry = &tnBrotliPoolEntry{buf: &buf}
+			w, err := brrr.NewWriterOptions(entry, quality, brrr.WriterOptions{SizeHint: uint(len(data))})
+			if err != nil {
+				panic(tnBrotliError(err))
+			}
+			// Mark reused immediately so Close keeps the compressor and worker goroutines ready
+			w.ResetWithSizeHint(entry, uint(len(data)))
+			entry.w = w
+		}
+		_, err := entry.w.Write(data)
+		if cerr := entry.w.Close(); err == nil {
+			err = cerr
+		}
+		entry.buf = nil
+		pool.Put(entry)
+		if err != nil {
+			panic(tnBrotliError(err))
+		}
+		return buf.Bytes()
+	}
+	if lgwin == 0 || lgwin == 22 {
+		out, err := brrr.Compress(data, quality)
+		if err != nil {
+			panic(tnBrotliError(err))
+		}
+		return out
+	}
 	var buf bytes.Buffer
-	w := brotli.NewWriterOptions(&buf, tnBrotliOptions(options, 11))
+	w, err := brrr.NewWriterOptions(&buf, quality, brrr.WriterOptions{LGWin: lgwin, SizeHint: uint(len(data))})
+	if err != nil {
+		panic(tnBrotliError(err))
+	}
 	w.Write(data)
 	w.Close()
 	return buf.Bytes()
 }
 
-// Decoder error names (the library's) → Node's code suffix and errno
-var tnBrotliErrors = map[string]int{
-	"EXUBERANT_NIBBLE": -1, "RESERVED": -2, "EXUBERANT_META_NIBBLE": -3, "SIMPLE_HUFFMAN_ALPHABET": -4,
-	"SIMPLE_HUFFMAN_SAME": -5, "CL_SPACE": -6, "HUFFMAN_SPACE": -7, "CONTEXT_MAP_REPEAT": -8,
-	"BLOCK_LENGTH_1": -9, "BLOCK_LENGTH_2": -10, "TRANSFORM": -11, "DICTIONARY": -12,
-	"WINDOW_BITS": -13, "PADDING_1": -14, "PADDING_2": -15, "DISTANCE": -16,
-	"DICTIONARY_NOT_SET": -19, "INVALID_ARGUMENTS": -20, "CONTEXT_MODES": -21, "TREE_GROUPS": -22,
-	"CONTEXT_MAP": -25, "RING_BUFFER_1": -26, "RING_BUFFER_2": -27, "BLOCK_TYPE_TREES": -30,
-	"UNREACHABLE": -31,
+// Decoder error messages (go-brrr) → Node's code suffix and errno
+type tnBrotliErrInfo struct {
+	name  string
+	errno int
+}
+
+var tnBrotliErrors = map[string]tnBrotliErrInfo{
+	"exuberant nibble":                     {"EXUBERANT_NIBBLE", -1},
+	"reserved bit set in metadata header":  {"RESERVED", -2},
+	"exuberant metadata nibble":            {"EXUBERANT_META_NIBBLE", -3},
+	"simple huffman alphabet overflow":     {"SIMPLE_HUFFMAN_ALPHABET", -4},
+	"duplicate simple huffman symbols":     {"SIMPLE_HUFFMAN_SAME", -5},
+	"invalid code length code space":       {"CL_SPACE", -6},
+	"huffman space not zero":               {"HUFFMAN_SPACE", -7},
+	"context map repeat overflow":          {"CONTEXT_MAP_REPEAT", -8},
+	"invalid dictionary transform":         {"TRANSFORM", -11},
+	"invalid static dictionary reference":  {"DICTIONARY", -12},
+	"invalid compound dictionary reference": {"DICTIONARY", -12},
+	"invalid dictionary word length":       {"DICTIONARY", -12},
+	"invalid window bits":                  {"WINDOW_BITS", -13},
+	"non-zero padding bits":                {"PADDING_2", -15},
+	"invalid backward reference distance":  {"DISTANCE", -16},
 }
 
 func tnBrotliError(err error) *TnError {
-	if err == io.ErrUnexpectedEOF || err == io.EOF {
+	msg := err.Error()
+	if err == io.ErrUnexpectedEOF || err == io.EOF || msg == "brotli: truncated input" {
 		e := TnNodeError("Error", "Z_BUF_ERROR", "unexpected end of file")
 		e.props["errno"] = float64(-5)
 		return e
 	}
-	name := strings.TrimPrefix(err.Error(), "brotli: ")
-	errno, known := tnBrotliErrors[name]
+	raw := strings.TrimPrefix(msg, "brotli: ")
+	info, known := tnBrotliErrors[raw]
 	if !known {
-		name, errno = "UNREACHABLE", -31
+		info = tnBrotliErrInfo{"UNREACHABLE", -31}
 	}
+	name, errno := info.name, info.errno
 	switch {
 	case errno >= -16:
 		name = "ERROR_FORMAT_" + name
@@ -295,10 +489,19 @@ func tnBrotliError(err error) *TnError {
 }
 
 func tnBrotliDecompress(data []byte) []byte {
-	out, err := io.ReadAll(brotli.NewReader(bytes.NewReader(data)))
-	if err == nil || err.Error() == "brotli: excessive input" {
-		// Node ignores bytes after the end of the stream
+	out, err := brrr.Decompress(data)
+	if err == nil {
 		return out
+	}
+	if err == brrr.ErrExcessiveInput {
+		// Node ignores bytes after the end of the stream
+		r := brrr.NewReader(bytes.NewReader(data))
+		out, rerr := io.ReadAll(r)
+		r.Close()
+		if rerr == nil || rerr == brrr.ErrExcessiveInput {
+			return out
+		}
+		panic(tnBrotliError(rerr))
 	}
 	panic(tnBrotliError(err))
 }`;
@@ -380,28 +583,63 @@ func tnZstdLevel(options []interface{}) int {
 	return level
 }
 
+type tnZstdEncKey struct {
+	level zstd.EncoderLevel
+	win   int
+}
+
+var tnZstdDefaultEncOnce sync.Once
+var tnZstdDefaultEnc *zstd.Encoder
+var tnZstdDefaultDecOnce sync.Once
+var tnZstdDefaultDec *zstd.Decoder
+var tnZstdEncCache sync.Map
+
+func tnZstdGetEncoder(encLevel zstd.EncoderLevel, win int) *zstd.Encoder {
+	if encLevel == zstd.SpeedDefault && win == 0 {
+		tnZstdDefaultEncOnce.Do(func() {
+			tnZstdDefaultEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		})
+		return tnZstdDefaultEnc
+	}
+	key := tnZstdEncKey{level: encLevel, win: win}
+	if v, ok := tnZstdEncCache.Load(key); ok {
+		return v.(*zstd.Encoder)
+	}
+	opts := []zstd.EOption{zstd.WithEncoderLevel(encLevel)}
+	if win > 0 {
+		opts = append(opts, zstd.WithWindowSize(win))
+	}
+	enc, err := zstd.NewWriter(nil, opts...)
+	if err != nil {
+		panic(TnNodeError("Error", "ZSTD_error_GENERIC", "zstd compression failed"))
+	}
+	actual, _ := tnZstdEncCache.LoadOrStore(key, enc)
+	return actual.(*zstd.Encoder)
+}
+
+func tnZstdGetDecoder() *zstd.Decoder {
+	tnZstdDefaultDecOnce.Do(func() {
+		tnZstdDefaultDec, _ = zstd.NewReader(nil)
+	})
+	return tnZstdDefaultDec
+}
+
 func tnZstdCompress(data []byte, options []interface{}) []byte {
 	if len(data) == 0 {
 		// libzstd's frame for empty input: magic, single-segment header with a
 		// zero content size, one empty last block
 		return []byte{0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00}
 	}
-	opts := []zstd.EOption{zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(tnZstdLevel(options)))}
+	encLevel := zstd.EncoderLevelFromZstd(tnZstdLevel(options))
+	win := 0
 	if len(options) > 0 && options[0] != nil {
 		if params := TnGet(options[0], "params"); params != nil {
 			if w, ok := TnGetValue(params, "101").(float64); ok && w >= 10 && w <= 31 {
-				opts = append(opts, zstd.WithWindowSize(1<<uint(w)))
+				win = 1 << uint(w)
 			}
 		}
 	}
-	var buf bytes.Buffer
-	w, err := zstd.NewWriter(&buf, opts...)
-	if err != nil {
-		panic(TnNodeError("Error", "ZSTD_error_GENERIC", "zstd compression failed"))
-	}
-	w.Write(data)
-	w.Close()
-	return buf.Bytes()
+	return tnZstdGetEncoder(encLevel, win).EncodeAll(data, nil)
 }
 
 // End offset of the zstd frame starting at start (at least 4 bytes are left):
@@ -525,11 +763,7 @@ func tnZstdDecompress(data []byte) []byte {
 		e.props["errno"] = float64(10)
 		panic(e)
 	}
-	d, err := zstd.NewReader(bytes.NewReader(nil))
-	if err != nil {
-		panic(TnNodeError("Error", "ZSTD_error_GENERIC", "zstd decompression failed"))
-	}
-	out, err := d.DecodeAll(data[:valid], nil)
+	out, err := tnZstdGetDecoder().DecodeAll(data[:valid], nil)
 	if err != nil {
 		if strings.Contains(err.Error(), "checksum") || strings.Contains(err.Error(), "CRC") {
 			e := TnNodeError("Error", "ZSTD_error_checksum_wrong", "Restored data doesn't match checksum")
@@ -656,10 +890,10 @@ const ZSTD_CONSTANTS: Record<string, number> = {
 export function registerZlib(r: NodeRegistry): void {
   defineModule(r, 'zlib');
   defineModule(r, 'zlib/iter');
-  defineHelper(r, 'nodeZlib', ['bytes', 'compress/flate', 'compress/gzip', 'compress/zlib', 'hash/crc32', 'io', 'strings'], ['error', 'buffer', 'dynamic', 'eventLoop', 'promise', 'nodeInvoke'], zlibHelper);
-  defineHelper(r, 'nodeBrotli', ['bytes', 'github.com/andybalholm/brotli', 'io', 'strings'], ['nodeZlib'], brotliHelper);
-  defineHelper(r, 'nodeZstd', ['bytes', 'github.com/klauspost/compress/zstd', 'io', 'strings'], ['nodeZlib'], zstdHelper);
-  defineHelper(r, 'nodeZlibIter', ['bytes', 'compress/gzip', 'compress/zlib', 'io', 'iter', 'reflect'], ['nodeZlib', 'generatorStep', 'dynamic', 'error', 'buffer'], zlibIterHelper);
+  defineHelper(r, 'nodeZlib', ['bytes', 'encoding/binary', 'github.com/klauspost/compress/flate', 'github.com/klauspost/compress/gzip', 'github.com/klauspost/compress/zlib', 'hash/crc32', 'io', 'strings', 'sync'], ['error', 'buffer', 'dynamic', 'eventLoop', 'promise', 'nodeInvoke'], zlibHelper);
+  defineHelper(r, 'nodeBrotli', ['bytes', 'github.com/molecule-man/go-brrr', 'io', 'strings', 'sync'], ['nodeZlib'], brotliHelper);
+  defineHelper(r, 'nodeZstd', ['github.com/klauspost/compress/zstd', 'io', 'strings', 'sync'], ['nodeZlib'], zstdHelper);
+  defineHelper(r, 'nodeZlibIter', ['bytes', 'github.com/klauspost/compress/gzip', 'github.com/klauspost/compress/zlib', 'io', 'iter', 'reflect'], ['nodeZlib', 'generatorStep', 'dynamic', 'error', 'buffer'], zlibIterHelper);
   defineClass(r, 'zlib/iter.Transform', '*TnZlibIterTransform', 'class', 'transform=iter.Seq[[][]byte]', '', '', '');
   // Codec entries pull in the codec's helper too
   const use = (format: string) => r.helper(format === 'brotli' ? 'nodeBrotli' : format === 'zstd' ? 'nodeZstd' : 'nodeZlib');
@@ -764,7 +998,7 @@ export function registerZlib(r: NodeRegistry): void {
   defineHelper(
     r,
     'nodeZip',
-    ['bytes', 'compress/flate', 'encoding/binary', 'encoding/json', 'hash/crc32', 'io', 'math', 'os', 'reflect', 'sort', 'strconv', 'strings', 'time', 'unicode/utf8'],
+    ['bytes', 'encoding/binary', 'encoding/json', 'github.com/klauspost/compress/flate', 'hash/crc32', 'io', 'math', 'os', 'reflect', 'sort', 'strconv', 'strings', 'time', 'unicode/utf8'],
     ['error', 'buffer', 'date', 'dynamic', 'eventLoop', 'promise', 'nodeZlib', 'nodeStream'],
     zipHelper
   );

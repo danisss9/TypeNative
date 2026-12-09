@@ -60,6 +60,42 @@ func tnWebCall(fn func() interface{}) (result interface{}, thrown interface{}, f
 // Runs then(value, reason, failed) on the loop once v settles: right after the
 // current code (a microtask) when v is not a promise
 func tnWebWhen(v interface{}, then func(value interface{}, reason interface{}, failed bool)) {
+	if v == nil {
+		TnQueueMicrotask(func() { then(nil, nil, false) })
+		return
+	}
+	if ch, ok := v.(chan struct{}); ok {
+		if ch == nil {
+			TnQueueMicrotask(func() { then(nil, nil, false) })
+			return
+		}
+		select {
+		case _, open := <-ch:
+			var reason interface{}
+			failed := false
+			if !open && tnHasRejections.Load() {
+				reason, failed = tnRejections.Load(v)
+			}
+			TnQueueMicrotask(func() { then(nil, reason, failed) })
+			return
+		default:
+		}
+		ctx := TnAsyncSnapshot()
+		TnLoopRef()
+		go func() {
+			_, open := <-ch
+			var reason interface{}
+			failed := false
+			if !open && tnHasRejections.Load() {
+				reason, failed = tnRejections.Load(v)
+			}
+			TnLoopPost(func() {
+				defer TnLoopUnref()
+				TnAsyncRun(ctx, func() { then(nil, reason, failed) })
+			})
+		}()
+		return
+	}
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || rv.Kind() != reflect.Chan || rv.IsNil() {
 		TnQueueMicrotask(func() { then(v, nil, false) })
@@ -1110,7 +1146,7 @@ func (s *TnReadableStream) pipeTo(dest *TnWritableStream, options ...interface{}
 		if done {
 			return
 		}
-		tnWebWhen(writer.ready, func(_ interface{}, reason interface{}, failed bool) {
+		writer.whenReady(func(reason interface{}, failed bool) {
 			if done {
 				return
 			}
@@ -1143,7 +1179,7 @@ func (s *TnReadableStream) pipeTo(dest *TnWritableStream, options ...interface{}
 					tnWebWhen(writer.close(), func(_ interface{}, reason interface{}, failed bool) { finish(reason, failed) })
 					return
 				}
-				tnWebWhen(writer.write(res.value), func(_ interface{}, reason interface{}, failed bool) {
+				writer.writeCb(res.value, func(reason interface{}, failed bool) {
 					if failed && !done {
 						if !preventCancel {
 							s.cancelWith(reason)
@@ -1190,6 +1226,22 @@ type tnWebWrite struct {
 	chunk interface{}
 	size  float64
 	ch    chan struct{}
+	cb    func(reason interface{}, failed bool)
+}
+
+func (w tnWebWrite) settle(reason interface{}, failed bool) {
+	if w.cb != nil {
+		cb := w.cb
+		TnQueueMicrotask(func() { cb(reason, failed) })
+		return
+	}
+	if w.ch != nil {
+		if failed {
+			TnReject(w.ch, reason)
+		} else {
+			close(w.ch)
+		}
+	}
 }
 
 type TnWritableStream struct {
@@ -1219,6 +1271,9 @@ type TnWritableStreamDefaultWriter struct {
 	stream        *TnWritableStream
 	ready         chan struct{}
 	readySettled  bool
+	readyFailed   bool
+	readyReason   interface{}
+	readyCbs      []func(reason interface{}, failed bool)
 	closed        chan struct{}
 	closedSettled bool
 }
@@ -1284,12 +1339,36 @@ func (s *TnWritableStream) updateBackpressure() {
 	s.backpressure = bp
 	if w := s.writer; w != nil {
 		if bp {
-			w.ready = make(chan struct{})
+			w.ready = nil
 			w.readySettled = false
+			w.readyFailed = false
+			w.readyReason = nil
 		} else {
 			w.settleReady(nil, false)
 		}
 	}
+}
+
+func (s *TnWritableStream) enqueueWriteCb(chunk interface{}, cb func(reason interface{}, failed bool)) {
+	switch {
+	case s.state == "errored":
+		r := s.storedError
+		TnQueueMicrotask(func() { cb(r, true) })
+		return
+	case s.state == "closed":
+		err := tnWebTypeError("ERR_INVALID_STATE", "Invalid state: WritableStream is closed")
+		TnQueueMicrotask(func() { cb(err, true) })
+		return
+	case s.closeRequested:
+		err := tnWebTypeError("ERR_INVALID_STATE", "Invalid state: WritableStream is closing")
+		TnQueueMicrotask(func() { cb(err, true) })
+		return
+	}
+	size := s.strategy.sizeOf(chunk)
+	s.queue = append(s.queue, tnWebWrite{chunk: chunk, size: size, cb: cb})
+	s.queueTotal += size
+	s.updateBackpressure()
+	s.advance()
 }
 
 func (s *TnWritableStream) enqueueWrite(chunk interface{}) chan struct{} {
@@ -1343,11 +1422,11 @@ func (s *TnWritableStream) advance() {
 			s.queueTotal = 0
 		}
 		if failed {
-			TnReject(w.ch, reason)
+			w.settle(reason, true)
 			s.fail(reason)
 			return
 		}
-		close(w.ch)
+		w.settle(nil, false)
 		s.updateBackpressure()
 		s.advance()
 	})
@@ -1402,7 +1481,7 @@ func (s *TnWritableStream) fail(reason interface{}) {
 	s.state = "errored"
 	s.storedError = reason
 	for _, w := range s.queue {
-		TnReject(w.ch, reason)
+		w.settle(reason, true)
 	}
 	s.queue = nil
 	s.queueTotal = 0
@@ -1445,7 +1524,7 @@ func (s *TnWritableStream) getWriter() *TnWritableStreamDefaultWriter {
 	if s.writer != nil {
 		panic(tnWebTypeError("ERR_INVALID_STATE", "Invalid state: WritableStream is locked"))
 	}
-	w := &TnWritableStreamDefaultWriter{stream: s, ready: make(chan struct{}), closed: make(chan struct{})}
+	w := &TnWritableStreamDefaultWriter{stream: s, closed: make(chan struct{})}
 	s.writer = w
 	switch s.state {
 	case "writable":
@@ -1479,16 +1558,39 @@ func (s *TnWritableStream) abort(reason ...interface{}) chan struct{} {
 func (w *TnWritableStreamDefaultWriter) settleReady(reason interface{}, failed bool) {
 	if w.readySettled {
 		if failed {
+			w.readyFailed = true
+			w.readyReason = reason
 			w.ready = tnWebRejected(reason)
 		}
 		return
 	}
 	w.readySettled = true
-	if failed {
-		TnReject(w.ready, reason)
+	w.readyFailed = failed
+	w.readyReason = reason
+	if w.ready != nil {
+		if failed {
+			TnReject(w.ready, reason)
+		} else {
+			close(w.ready)
+		}
+	}
+	if len(w.readyCbs) > 0 {
+		cbs := w.readyCbs
+		w.readyCbs = nil
+		for _, cb := range cbs {
+			fn := cb
+			TnQueueMicrotask(func() { fn(reason, failed) })
+		}
+	}
+}
+
+func (w *TnWritableStreamDefaultWriter) whenReady(cb func(reason interface{}, failed bool)) {
+	if w.readySettled {
+		r, f := w.readyReason, w.readyFailed
+		TnQueueMicrotask(func() { cb(r, f) })
 		return
 	}
-	close(w.ready)
+	w.readyCbs = append(w.readyCbs, cb)
 }
 
 func (w *TnWritableStreamDefaultWriter) settleClosed(reason interface{}, failed bool) {
@@ -1510,7 +1612,20 @@ func tnWebDetached() chan struct{} {
 	return tnWebRejected(tnWebTypeError("ERR_INVALID_STATE", "Invalid state: Writer is not bound to a WritableStream"))
 }
 
-func (w *TnWritableStreamDefaultWriter) Get_ready() chan struct{}  { return w.ready }
+func (w *TnWritableStreamDefaultWriter) Get_ready() chan struct{} {
+	if w.ready == nil {
+		if w.readySettled {
+			if w.readyFailed {
+				w.ready = tnWebRejected(w.readyReason)
+			} else {
+				w.ready = tnWebResolved()
+			}
+		} else {
+			w.ready = make(chan struct{})
+		}
+	}
+	return w.ready
+}
 func (w *TnWritableStreamDefaultWriter) Get_closed() chan struct{} { return w.closed }
 func (w *TnWritableStreamDefaultWriter) Get_desiredSize() float64 {
 	if w.stream == nil || w.stream.state != "writable" {
@@ -1524,6 +1639,15 @@ func (w *TnWritableStreamDefaultWriter) write(chunk ...interface{}) chan struct{
 		return tnWebDetached()
 	}
 	return w.stream.enqueueWrite(tnWebArg(chunk))
+}
+
+func (w *TnWritableStreamDefaultWriter) writeCb(chunk interface{}, cb func(reason interface{}, failed bool)) {
+	if w.stream == nil {
+		err := tnWebTypeError("ERR_INVALID_STATE", "Invalid state: Writer is not bound to a WritableStream")
+		TnQueueMicrotask(func() { cb(err, true) })
+		return
+	}
+	w.stream.enqueueWriteCb(chunk, cb)
 }
 
 func (w *TnWritableStreamDefaultWriter) close() chan struct{} {

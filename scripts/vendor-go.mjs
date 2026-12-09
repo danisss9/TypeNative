@@ -2,7 +2,8 @@
 // govendor/, so `typenative` builds stay offline (the npm package ships them).
 // Today that is node:sqlite's driver, github.com/ncruces/go-sqlite3 (SQLite
 // compiled to Wasm and translated to Go: no cgo), zlib's Brotli codec
-// (github.com/andybalholm/brotli, pure Go), fs.watch's file-system
+// (github.com/molecule-man/go-brrr, pure Go), zlib's gzip / deflate / Zstd
+// codecs (github.com/klauspost/compress, pure Go), fs.watch's file-system
 // notifications (github.com/fsnotify/fsnotify), the WebAssembly runtime
 // (github.com/tetratelabs/wazero), node:ffi's dlopen without cgo
 // (github.com/ebitengine/purego), node:http2's frame APIs and node:dns's
@@ -16,10 +17,11 @@ import path from 'node:path';
 
 const MODULES = [
   ['github.com/ncruces/go-sqlite3', 'v0.35.6'],
-  ['github.com/andybalholm/brotli', 'v1.2.6'],
-  // node:zlib's Zstd codecs (pure Go; decodes libzstd's frames). `go mod
-  // vendor` only copies imported packages, so the zstd subpackage is listed too
-  ['github.com/klauspost/compress', 'v1.20.4', ['zstd'].map((p) => `github.com/klauspost/compress/${p}`)],
+  ['github.com/molecule-man/go-brrr', 'v1.3.1'],
+  // node:zlib's flate / gzip / zlib / Zstd codecs (pure Go; decodes libzstd's
+  // frames). `go mod vendor` only copies imported packages, so the subpackages
+  // are listed too
+  ['github.com/klauspost/compress', 'v1.20.5', ['flate', 'gzip', 'zlib', 'zstd'].map((p) => `github.com/klauspost/compress/${p}`)],
   ['github.com/fsnotify/fsnotify', 'v1.10.1'],
   ['github.com/jchv/go-webview2', 'v0.0.0-20260205173254-56598839c808'],
   // node:ffi's dlopen / dlsym and native callbacks on Unix without cgo

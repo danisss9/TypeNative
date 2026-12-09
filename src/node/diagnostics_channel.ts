@@ -79,16 +79,13 @@ func (c *TnChannel) unsubscribe(fn interface{}) bool {
 const tracingHelper = `// node:diagnostics_channel tracing
 // runStores(data, fn): enters each bound store (transform(data) or data), publishes, runs fn
 func tnRunStoresCtx(c *TnChannel, data interface{}) TnAsyncContext {
-	ctx := TnAsyncContext{}
-	for k, v := range tnAsyncCtx {
-		ctx[k] = v
-	}
+	ctx := tnAsyncCtx
 	for _, b := range c.stores {
 		value := data
 		if b.transform != nil {
 			value = TnInvoke(b.transform, data)
 		}
-		ctx[b.store] = value
+		ctx = tnAsyncCtxWith(ctx, b.store, value, false)
 	}
 	return ctx
 }

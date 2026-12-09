@@ -266,12 +266,12 @@ func tnZlibIterCompress(format string, options []interface{}, seq iter.Seq[[][]b
 		var err error
 		switch format {
 		case "gzip":
-			w, err = gzip.NewWriterLevel(&outBuf, tnZlibIterLevel(options))
+			w, err = kgzip.NewWriterLevel(&outBuf, tnZlibIterLevel(options))
 			if err != nil {
 				panic(TnNodeError("RangeError", "ERR_OUT_OF_RANGE", "The value of \\"options.level\\" is out of range"))
 			}
 		case "deflate":
-			w, err = zlib.NewWriterLevel(&outBuf, tnZlibIterLevel(options))
+			w, err = kzlib.NewWriterLevel(&outBuf, tnZlibIterLevel(options))
 			if err != nil {
 				panic(TnNodeError("RangeError", "ERR_OUT_OF_RANGE", "The value of \\"options.level\\" is out of range"))
 			}
@@ -398,7 +398,7 @@ func tnZlibIterDecompress(format string, options []interface{}, seq iter.Seq[[][
 
 				switch format {
 				case "gzip":
-					zr, err := gzip.NewReader(pr)
+					zr, err := kgzip.NewReader(pr)
 					if err != nil {
 						if err == io.EOF || err == io.ErrUnexpectedEOF {
 							e := TnNodeError("Error", "Z_BUF_ERROR", "unexpected end of file")
@@ -418,7 +418,7 @@ func tnZlibIterDecompress(format string, options []interface{}, seq iter.Seq[[][
 						return tnZlibError(err)
 					}
 				case "deflate":
-					zr, err := zlib.NewReader(pr)
+					zr, err := kzlib.NewReader(pr)
 					if err != nil {
 						if err == io.EOF || err == io.ErrUnexpectedEOF {
 							e := TnNodeError("Error", "Z_BUF_ERROR", "unexpected end of file")
