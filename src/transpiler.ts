@@ -20791,8 +20791,8 @@ function visitSpreadArrayLiteral(node: AstNode, elemType: string): string {
       }
       spreadParts.push(spreadSource);
     }
-    importedPackages.add('slices');
-    return `slices.Concat(${spreadParts.join(', ')})`;
+    useHelper('sliceConcat');
+    return `TnSliceConcat(${spreadParts.join(', ')})`;
   }
   let result = `[]${baseType}{}`;
   for (const chunk of chunks) {
@@ -28871,8 +28871,8 @@ const arrayMethodHandlers: Record<string, MethodHandler> = {
   concat: (obj: string, args: string[]) => {
     const elemType = receiverElementType();
     if (args.length > 0 && args.every((_, i) => currentCallArgTypes[i] === `[]${elemType}`)) {
-      importedPackages.add('slices');
-      return `slices.Concat(${obj}, ${args.join(', ')})`;
+      useHelper('sliceConcat');
+      return `TnSliceConcat(${obj}, ${args.join(', ')})`;
     }
     const parts = args.map((arg, i) => {
       // (typed elements into an any array — [].concat(Object.keys(o)) —: one by one)
@@ -28899,10 +28899,10 @@ const arrayMethodHandlers: Record<string, MethodHandler> = {
   },
   // toSpliced(start, deleteCount?, ...items): a spliced copy
   toSpliced: (obj: string, args: string[]) => {
-    importedPackages.add('slices');
+    useHelper('sliceConcat');
     const elementType = receiverElementType();
     const end = args.length >= 2 ? `min(__start+max(int(${args[1]}), 0), len(__s))` : 'len(__s)';
-    return `func() []${elementType} { __s := ${obj}; __start := ${sliceIndex('__s', args[0] ?? '0')}; return slices.Concat(__s[:__start:__start], []${elementType}{${args.slice(2).join(', ')}}, __s[${end}:]) }()`;
+    return `func() []${elementType} { __s := ${obj}; __start := ${sliceIndex('__s', args[0] ?? '0')}; return TnSliceConcat(__s[:__start:__start], []${elementType}{${args.slice(2).join(', ')}}, __s[${end}:]) }()`;
   },
   toReversed: (obj: string) => {
     importedPackages.add('slices');
@@ -37527,6 +37527,22 @@ func TnSlicePtr[T any](v []T) *[]T {
 	p := new([]T)
 	*p = v
 	return p
+}`,
+  sliceConcat: `// Concatenates slices into a fresh non-nil slice (slices.Concat returns nil when
+// all inputs are empty, which TypeNative treats as null/undefined in *[]T slots).
+func TnSliceConcat[T any](parts ...[]T) []T {
+	n := 0
+	for _, p := range parts {
+		n += len(p)
+	}
+	if n == 0 {
+		return []T{}
+	}
+	out := make([]T, 0, n)
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
 }`,
   generatorSeq: `// A generator's push form (a range function) yielding T: the same function
 // when it yields T already, else each value converted
