@@ -84,20 +84,20 @@ the window can paint. It then lists the notes, opens 20 of them, saves one, and
 reads the app's own **resident memory** from `/api/info`.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.8.0, default (non-`--release`) build.
+TypeNative 0.8.1, default (non-`--release`) build.
 
 | Spawn → first page | min       | median    | mean      | max       |
 |--------------------|-----------|-----------|-----------|-----------|
-| Node.js            | 84.56 ms  | 99.77 ms  | 98.13 ms  | 119.43 ms |
-| TypeNative         | 38.75 ms  | 53.22 ms  | 51.31 ms  | 87.47 ms  |
+| Node.js            | 83.48 ms  | 87.14 ms  | 92.94 ms  | 122.16 ms |
+| TypeNative         | 23.80 ms  | 26.33 ms  | 30.09 ms  | 62.74 ms  |
 
 | Resident memory | min      | median   | mean     | max      |
 |-----------------|----------|----------|----------|----------|
-| Node.js         | 70.0 MiB | 71.7 MiB | 71.5 MiB | 71.9 MiB |
-| TypeNative      | 6.8 MiB  | 10.8 MiB | 8.8 MiB  | 10.8 MiB |
+| Node.js         | 70.0 MiB | 71.6 MiB | 71.4 MiB | 72.0 MiB |
+| TypeNative      | 6.8 MiB  | 10.8 MiB | 10.4 MiB | 10.8 MiB |
 
-**TypeNative serves the first page 1.9x sooner and uses 6.7x less memory**
-(median). The app is a single 15.2 MiB binary with the UI included. An Electron
+**TypeNative serves the first page 3.3x sooner and uses 6.6x less memory**
+(median). The app is a single 15.3 MiB binary with the UI included. An Electron
 build of the same app would ship about 100 MiB of Chromium and Node. This app uses
 the webview the OS already has, and its backend idles at about 11 MiB.
 

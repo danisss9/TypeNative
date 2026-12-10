@@ -112,18 +112,18 @@ client, which covers startup, the HTTP round trip, and parsing the stream as
 it arrives.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.8.0, default (non-`--release`) build.
+TypeNative 0.8.1, default (non-`--release`) build.
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 762.90 ms | 779.27 ms | 806.82 ms | 1744.73 ms |
-| TypeNative | 683.24 ms | 701.18 ms | 700.72 ms | 704.70 ms |
+| Node.js    | 763.12 ms | 774.42 ms | 772.90 ms | 783.08 ms |
+| TypeNative | 698.26 ms | 702.57 ms | 702.45 ms | 708.47 ms |
 
 **TypeNative is 1.1x faster per answer** (median). The ratio looks small
 because both runtimes spend most of each run waiting for the mock's paced
 chunks — that part is identical by construction. The client-side share
-(startup, connect, first byte) is where they differ: about 78 ms of the
-median run, mostly Node's ~57 ms startup. For an interactive chat session
+(startup, connect, first byte) is where they differ: about 72 ms of the
+median run, mostly Node's ~46 ms startup. For an interactive chat session
 the numbers that matter are the first token and memory, and the binary starts
 about 10x faster and holds a fraction of Node's idle memory.
 

@@ -4,7 +4,7 @@ Renders the Mandelbrot set and writes it as a PNG. The PNG encoder is about
 40 lines of TypeScript on top of `node:zlib` (`deflateSync` for the pixel
 data, `crc32` for the chunk checksums). The program needs no image library,
 no native addon such as `sharp` or `canvas`, and no `node_modules`: the
-compiled binary is a single 6.1 MB file.
+compiled binary is a single 6.2 MB file.
 
 Demonstrates: a tight floating-point loop, a function returning a tuple that
 the caller destructures, `Uint8Array` / `DataView` big-endian writes,
@@ -47,12 +47,12 @@ both runtimes rendering the same image, then decodes both PNGs (checking every
 chunk CRC) and compares the pixels.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.8.0, default (non-`--release`) build.
+TypeNative 0.8.1, default (non-`--release`) build.
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 489.12 ms | 501.12 ms | 503.87 ms | 531.88 ms |
-| TypeNative | 445.51 ms | 455.33 ms | 469.59 ms | 608.18 ms |
+| Node.js    | 453.42 ms | 462.29 ms | 461.27 ms | 466.98 ms |
+| TypeNative | 407.04 ms | 409.60 ms | 423.73 ms | 552.51 ms |
 
 **TypeNative is 1.1x faster end to end** (median). There's no JIT warm-up.
 The render loop itself takes about the same time in both runtimes. V8 compiles a tight float loop like the escape-time

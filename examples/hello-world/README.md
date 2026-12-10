@@ -48,15 +48,15 @@ the same program under both runtimes. Since the program does no work, the
 numbers are almost entirely startup time.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.8.0, default (non-`--release`) build.
+TypeNative 0.8.1, default (non-`--release`) build.
 
 | Runtime    | min        | median     | mean       | max        |
 |------------|------------|------------|------------|------------|
-| Node.js    | 46.38 ms   | 57.57 ms   | 56.06 ms   | 65.95 ms   |
-| TypeNative | 4.89 ms    | 5.47 ms    | 9.02 ms    | 110.69 ms  |
+| Node.js    | 43.82 ms   | 45.96 ms   | 47.20 ms   | 61.40 ms   |
+| TypeNative | 4.42 ms    | 4.82 ms    | 7.76 ms    | 93.79 ms   |
 
-**TypeNative starts 10.5x faster** (median). The compiled binary is a
-self-contained 3.1 MB executable: there is no runtime to boot, no module
+**TypeNative starts 9.5x faster** (median). The compiled binary is a
+self-contained 3.2 MB executable: there is no runtime to boot, no module
 system to initialize, and no JIT to warm up, so process-to-output latency is
 an order of magnitude lower. For CLI tools that are invoked frequently, this
 is the difference users notice.

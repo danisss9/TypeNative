@@ -62,23 +62,23 @@ reports two numbers per run: the program's own in-process compute time
 (parsed from its output) and the total wall time including process startup.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.8.0, default (non-`--release`) build.
+TypeNative 0.8.1, default (non-`--release`) build.
 
 Compute time, `fib(35)` over 15 runs (measured in-program):
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 66.79 ms  | 68.15 ms  | 68.41 ms  | 73.91 ms  |
-| TypeNative | 31.98 ms  | 34.09 ms  | 33.74 ms  | 35.70 ms  |
+| Node.js    | 64.64 ms  | 65.16 ms  | 65.21 ms  | 65.94 ms  |
+| TypeNative | 31.10 ms  | 32.08 ms  | 31.85 ms  | 33.08 ms  |
 
 Total wall time per run, including startup (spawn to exit):
 
 | Runtime    | min       | median    | mean      | max       |
 |------------|-----------|-----------|-----------|-----------|
-| Node.js    | 119.09 ms | 121.72 ms | 122.85 ms | 131.75 ms |
-| TypeNative | 38.51 ms  | 40.42 ms  | 47.25 ms  | 140.39 ms |
+| Node.js    | 111.36 ms | 113.59 ms | 115.96 ms | 125.48 ms |
+| TypeNative | 36.12 ms  | 37.02 ms  | 43.02 ms  | 126.71 ms |
 
-**TypeNative computes 2.0x faster** and finishes the whole run **3.0x
+**TypeNative computes 2.0x faster** and finishes the whole run **3.1x
 faster**. The recursive calls, arithmetic, and number boxing all compile
 ahead of time to native machine code via Go, while V8 must tier up through
 its JIT before it reaches comparable speed — and never reaches it here, since

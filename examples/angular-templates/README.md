@@ -94,8 +94,8 @@ and checks that the two outputs are identical:
   are.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
-Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default
-(non-`--release`) build. The binary is 19.5 MB. Node runs the compiler as
+Node v26.13.0, Go 1.27.4, TypeNative 0.8.1, default
+(non-`--release`) build. The binary is 20.4 MB. Node runs the compiler as
 precompiled JavaScript (see [Run it](#run-it)); that build is done once,
 before timing.
 
@@ -103,22 +103,22 @@ before timing.
 
 | Runtime    | min       | median      | mean        | max         |
 | ---------- | --------- | ----------- | ----------- | ----------- |
-| Node.js    | 219.57 ms | 222.83 ms   | 223.21 ms   | 231.80 ms   |
-| TypeNative | 38.87 ms  | 41.26 ms    | 42.51 ms    | 80.95 ms    |
+| Node.js    | 206.05 ms | 211.60 ms   | 212.95 ms   | 233.83 ms   |
+| TypeNative | 36.39 ms  | 37.86 ms    | 39.36 ms    | 75.19 ms    |
 
 (b) `ng-compile generated.component.html`, 5 runs per size (medians):
 
 | Template           | Node.js  | TypeNative | TypeNative vs Node |
 | ------------------ | -------- | ---------- | ------------------ |
-| 9 KB, 186 lines    | 254 ms   | 64 ms      | 4.0x faster        |
-| 16 KB, 362 lines   | 275 ms   | 86 ms      | 3.2x faster        |
-| 32 KB, 706 lines   | 317 ms   | 130 ms     | 2.4x faster        |
-| 65 KB, 1,388 lines | 389 ms   | 227 ms     | 1.7x faster        |
+| 9 KB, 186 lines    | 243 ms   | 60 ms      | 4.0x faster        |
+| 16 KB, 362 lines   | 264 ms   | 78 ms      | 3.4x faster        |
+| 32 KB, 706 lines   | 301 ms   | 124 ms     | 2.4x faster        |
+| 65 KB, 1,388 lines | 373 ms   | 217 ms     | 1.7x faster        |
 
-**Per call, TypeNative is 5.4x faster** (41 ms vs 223 ms, median). Almost
+**Per call, TypeNative is 5.6x faster** (38 ms vs 212 ms, median). Almost
 all of both times is fixed: a one-line template takes about as long. Node
 spends it loading and evaluating the compiler's 233 modules before it
-compiles anything. The native binary's 41 ms is mostly the compiler's own
+compiles anything. The native binary's 38 ms is mostly the compiler's own
 module setup, such as the DOM schema and entity tables.
 
 **The native binary is faster at every size measured, including 65 KB

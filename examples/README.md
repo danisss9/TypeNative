@@ -6,23 +6,23 @@ Node vs TypeNative on the same workload and a README documenting the results.
 
 | Example                           | Demonstrates                                                               | Headline result (this machine*)                              |
 |-----------------------------------|----------------------------------------------------------------------------|--------------------------------------------------------------|
-| [hello-world](hello-world/)       | `console.log`, `process.argv`, template literals                           | **10.5x faster startup** (5.5 ms vs 57.6 ms)                 |
-| [fibonacci](fibonacci/)           | Recursion, `perf_hooks` timing, CPU-bound number crunching                 | **2.0x faster compute** (34.1 ms vs 68.2 ms)                 |
-| [json-server](json-server/)       | `node:http` web server with GET + POST JSON routes, zero dependencies      | **1.7x Node's HTTP throughput** (85k vs 51k GET req/s)       |
-| [todo-cli](todo-cli/)             | A to-do CLI persisting to a JSON file, run many times a day                | **9.7x faster per command** (6.0 ms vs 58.7 ms)              |
-| [dupe-finder](dupe-finder/)       | Recursive directory walk, SHA-256 hashing, JSON report written to disk     | **2.9x faster scan** (219 ms vs 647 ms, 2,000 files)         |
-| [mandelbrot-png](mandelbrot-png/) | Fractal render + hand-written PNG encoder on `node:zlib`, no image library | **1.1x faster** (455 ms vs 501 ms)                           |
-| [desktop-notes](desktop-notes/)   | Notes app in a native webview window, UI compiled into one binary          | **1.9x faster launch, 6.7x less memory** (10.8 vs 71.7 MiB)  |
-| [yaml-cli](yaml-cli/)             | The `yaml` package's own CLI from its unmodified source, 100% Node parity  | **11.5x faster per call** (9.3 vs 106.5 ms); 1.1x faster on 10 MB† |
-| [marked-cli](marked-cli/)         | The `marked` markdown CLI from its unmodified source, 100% Node parity     | **8.0x faster per call** (13.4 vs 106.9 ms); 1.1x faster on 10 MB‡ |
-| [openai-chat](openai-chat/)       | Chat client for any OpenAI-compatible API: streaming `fetch` + SSE parsing, readline REPL | **1.1x faster per answer** (701 vs 779 ms streamed)          |
-| [angular-templates](angular-templates/) | Angular's template compiler (`@angular/compiler`, 233 files) to Ivy instructions, 100% Node parity | **5.4x faster per template** (41 vs 223 ms); 1.7x faster at 65 KB§ |
-| [react-compiler](react-compiler/) | The React Compiler (`babel-plugin-react-compiler` + Babel 7.29 + zod 4, ~470 files) compiling components to their auto-memoized form, 100% Node parity | **3.6x faster per file** (100 vs 355 ms); **1.6x faster at 64 KB** (644 vs 1,059 ms)¶ |
-| [mongodb-driver](mongodb-driver/) | Official `mongodb` 7.9.1 driver + `bson` 7.3.4 (164 files), live TCP OP_MSG wire protocol & EJSON CLI, 100% Node parity | **5.1x faster `ping`** (30.2 vs 153.9 ms); **4.3x faster CRUD** (37.1 vs 159.1 ms); **1.1x faster BSON**‖ |
-| [tsc](tsc/)                       | Full upstream TypeScript compiler (`tsc` v6.0.3, 81 files, ~178K lines): emit, JSX, decorators, `.d.ts`, incremental, `--build`, `--watch`, 100% Node parity | **10.3x faster startup** (14.4 vs 148.5 ms); warm incremental **about Node's speed** (374–390 vs 357–397 ms)# |
+| [hello-world](hello-world/)       | `console.log`, `process.argv`, template literals                           | **9.5x faster startup** (4.8 ms vs 46.0 ms)                  |
+| [fibonacci](fibonacci/)           | Recursion, `perf_hooks` timing, CPU-bound number crunching                 | **2.0x faster compute** (32.1 ms vs 65.2 ms)                 |
+| [json-server](json-server/)       | `node:http` web server with GET + POST JSON routes, zero dependencies      | **1.7x Node's HTTP throughput** (94k vs 57k GET req/s)       |
+| [todo-cli](todo-cli/)             | A to-do CLI persisting to a JSON file, run many times a day                | **9.7x faster per command** (5.5 ms vs 52.7 ms)              |
+| [dupe-finder](dupe-finder/)       | Recursive directory walk, SHA-256 hashing, JSON report written to disk     | **3.1x faster scan** (197 ms vs 604 ms, 2,000 files)         |
+| [mandelbrot-png](mandelbrot-png/) | Fractal render + hand-written PNG encoder on `node:zlib`, no image library | **1.1x faster** (410 ms vs 462 ms)                           |
+| [desktop-notes](desktop-notes/)   | Notes app in a native webview window, UI compiled into one binary          | **3.3x faster launch, 6.6x less memory** (10.8 vs 71.6 MiB)  |
+| [yaml-cli](yaml-cli/)             | The `yaml` package's own CLI from its unmodified source, 100% Node parity  | **13.6x faster per call** (9.1 vs 123.5 ms); 1.0x faster on 10 MB† |
+| [marked-cli](marked-cli/)         | The `marked` markdown CLI from its unmodified source, 100% Node parity     | **8.0x faster per call** (13.5 vs 108.2 ms); 1.0x faster on 10 MB‡ |
+| [openai-chat](openai-chat/)       | Chat client for any OpenAI-compatible API: streaming `fetch` + SSE parsing, readline REPL | **1.1x faster per answer** (703 vs 774 ms streamed)          |
+| [angular-templates](angular-templates/) | Angular's template compiler (`@angular/compiler`, 233 files) to Ivy instructions, 100% Node parity | **5.6x faster per template** (38 vs 212 ms); 1.7x faster at 65 KB§ |
+| [react-compiler](react-compiler/) | The React Compiler (`babel-plugin-react-compiler` + Babel 7.29 + zod 4, ~470 files) compiling components to their auto-memoized form, 100% Node parity | **3.5x faster per file** (99 vs 345 ms); **1.6x faster at 64 KB** (649 vs 1,022 ms)¶ |
+| [mongodb-driver](mongodb-driver/) | Official `mongodb` 7.9.1 driver + `bson` 7.3.4 (164 files), live TCP OP_MSG wire protocol & EJSON CLI, 100% Node parity | **5.2x faster `ping`** (28.8 vs 149.7 ms); **4.5x faster CRUD** (34.5 vs 154.4 ms); **1.2x faster BSON**‖ |
+| [tsc](tsc/)                       | Full upstream TypeScript compiler (`tsc` v6.0.3, 81 files, ~178K lines): emit, JSX, decorators, `.d.ts`, incremental, `--build`, `--watch`, 100% Node parity | **12.1x faster startup** (13.3 vs 161.7 ms); warm incremental **about Node's speed** (362–385 vs 365–404 ms)# |
 
 \* Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4, TypeNative
-0.8.0, all examples. See each example's README for full
+0.8.1, all examples. See each example's README for full
 methodology and numbers.
 
 † Large inputs are converted in up to six worker processes, one contiguous
@@ -43,7 +43,7 @@ byte for byte on the templates of Angular's compiler compliance suite (612
 templates).
 
 ¶ The largest codebase TypeNative compiles. The native binary is faster at
-every size measured (2.5x at 9 KB, 1.6x at 64 KB); most component files are
+every size measured (2.4x at 9 KB, 1.6x at 64 KB); most component files are
 a few KB.
 react-compiler's [parity.mjs](react-compiler/parity.mjs) checks every output
 against Node byte for byte (memoized code, `// CompileSuccess` memo slot and
@@ -51,20 +51,20 @@ block counts, and compile errors with their code frames) on 15 fixtures
 covering components, hooks, the compiler's pragmas, JSX outlining, TypeScript
 syntax and the error paths.
 
-‖ Measured on the same machine with TypeNative 0.8.0 against a bundled local
+‖ Measured on the same machine with TypeNative 0.8.1 against a bundled local
 TCP OP_MSG/OP_QUERY mock server (no external `mongod` required). Cold CLI
-commands are 4.3x–5.1x faster and pure BSON serialize+deserialize is 1.12x
-faster (32,219 vs 28,843 docs/s); a warm 2,000-command sequential OP_MSG loop
-runs at 0.45x Node's throughput (2,537 vs 5,577 cmds/s). mongodb-driver's
+commands are 4.5x–5.2x faster and pure BSON serialize+deserialize is 1.18x
+faster (34,962 vs 29,564 docs/s); a warm 2,000-command sequential OP_MSG loop
+runs at 0.52x Node's throughput (2,953 vs 5,674 cmds/s). mongodb-driver's
 [parity.mjs](mongodb-driver/parity.mjs) verifies all 13 BSON/EJSON and live
 wire-protocol cases byte for byte against Node.
 
-\# Measured on the same machine with TypeNative 0.8.0. Cold `tsc --version`
-startup is 10.3x faster (14.4 vs 148.5 ms); incremental warm no-op and 1-file
-edit rebuilds run at about Node's speed (374–390 ms vs 357–397 ms, within a few
+\# Measured on the same machine with TypeNative 0.8.1. Cold `tsc --version`
+startup is 12.1x faster (13.3 vs 161.7 ms); incremental warm no-op and 1-file
+edit rebuilds run at about Node's speed (362–385 ms vs 365–404 ms, within a few
 percent either way between runs); full cold type-checking of `checker.ts`'s
 heavily dynamic AST/Type graph is still slower than V8 (2.0x on a 22-file
-project, 2.6x on TypeNative's own `src/`). tsc's
+project, 2.5x on TypeNative's own `src/`). tsc's
 [parity.mjs](tsc/parity.mjs) verifies all 23 end-to-end workloads (emit,
 downlevel, JSX, decorators, declarations, sourcemaps, diagnostics, module
 resolution, incremental `.tsbuildinfo`, `--build` references, `--watch`, and

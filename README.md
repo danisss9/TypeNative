@@ -34,7 +34,7 @@ npx typenative --source hello.ts --script
 ## Why use TypeNative
 
 - **Ship one file.** The output is a single self-contained executable: no Node.js install, no `node_modules`, no bundler. Copy it to a server and run it, or cross-compile for Linux, macOS and Windows from any OS with `--target`.
-- **Start instantly.** There is no runtime to boot and no JIT to warm up: a hello world starts in ~5 ms vs ~58 ms under Node, which matters for CLI tools that run often.
+- **Start instantly.** There is no runtime to boot and no JIT to warm up: a hello world starts in ~5 ms vs ~46 ms under Node, which matters for CLI tools that run often.
 - **Run faster.** Code is compiled ahead of time to machine code through Go. CPU-bound work like recursive `fib(35)` runs ~2x faster than Node, and hashing a directory tree of files runs ~3x faster.
 - **Keep your TypeScript.** Same syntax, same types, and Node's own APIs (`node:fs`, `node:http`, `node:crypto`, …) with Node's signatures. The [examples](examples/) run unchanged under both `node` and TypeNative.
 - **Build GUI apps for desktop, Android and iOS.** One `@webviewjs/webview` source compiles to a windowed desktop app (`--gui`), an Android app (a Gradle project with `--emit-android`, or a signed `.apk` with `--output app.apk`) or an iOS app (an Xcode project with `--emit-ios`, or a `.app` / `.ipa` with `--output`). No Android NDK, and the Xcode project can be generated from Windows or Linux.
@@ -312,12 +312,12 @@ also from unmodified source, matching Node on all 2,859 cases of marked's spec
 suites (CommonMark, GFM, its own tests and ReDoS inputs). The newest,
 [react-compiler](examples/react-compiler/), compiles the React Compiler
 itself (`babel-plugin-react-compiler` on Babel 7.29 and zod 4 — the largest
-codebase yet), matching Node on every parity fixture, 3.6x faster per file and
+codebase yet), matching Node on every parity fixture, 3.5x faster per file and
 1.6x faster on a 64 KB component file. [tsc](examples/tsc/) compiles the full
 upstream TypeScript compiler (`tsc` v6.0.3, 81 files, ~178K lines) to a single
 native binary with 100% byte-for-byte parity across all 23 workloads (including
 incremental `.tsbuildinfo`, `--build` project references, `--watch`, and
-type-checking TypeNative's own `src/`), starting 10.3x faster than Node.
+type-checking TypeNative's own `src/`), starting 12.1x faster than Node.
 
 ## Desktop, Android and iOS GUI apps
 

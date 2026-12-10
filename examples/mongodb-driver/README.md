@@ -106,60 +106,58 @@ runs, and fails immediately if any output ever differs:
   + `BSON.deserialize` of 5,000 nested documents (1.73 MB of BSON per run).
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
-Node.js v26.13.0, Go 1.27.4, TypeNative 0.8.0, default (non-`--release`) build.
-Binary size: **27.72 MB** (compiled in 9.0 s).
+Node.js v26.13.0, Go 1.27.4, TypeNative 0.8.1, default (non-`--release`) build.
+Binary size: **28.39 MB** (compiled in 15.3 s).
 
 ### (a) Cold-start CLI: `ping` (20 runs, live TCP OP_MSG)
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 165.65 ms | 168.21 ms | 168.26 ms | 171.04 ms |
-| TypeNative |  32.45 ms |  34.02 ms |  34.15 ms |  37.26 ms |
+| Node.js    | 144.55 ms | 149.73 ms | 149.60 ms | 157.67 ms |
+| TypeNative |  27.72 ms |  28.80 ms |  28.82 ms |  29.95 ms |
 
-**TypeNative is 4.94x faster** (34.02 ms vs 168.21 ms median).
+**TypeNative is 5.20x faster** (28.80 ms vs 149.73 ms median).
 
 ### (b) End-to-end CLI: `crud` (20 runs, 10 OP_MSG ops/run)
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 171.05 ms | 173.26 ms | 173.78 ms | 177.68 ms |
-| TypeNative |  38.74 ms |  39.92 ms |  39.76 ms |  40.97 ms |
+| Node.js    | 152.54 ms | 154.36 ms | 154.10 ms | 157.03 ms |
+| TypeNative |  33.90 ms |  34.51 ms |  34.70 ms |  35.83 ms |
 
-**TypeNative is 4.34x faster** (39.92 ms vs 173.26 ms median).
+**TypeNative is 4.47x faster** (34.51 ms vs 154.36 ms median).
 
 ### (c) BSON serialize + deserialize: `bson-bench 5000` (1.73 MB/run, 5 runs)
 
 | Runtime    | min       | median    | mean      | max       | Throughput   |
 | ---------- | --------- | --------- | --------- | --------- | ------------ |
-| Node.js    | 185.72 ms | 190.44 ms | 190.76 ms | 193.71 ms | 26,255 doc/s |
-| TypeNative | 156.57 ms | 159.26 ms | 159.62 ms | 163.11 ms | 31,395 doc/s |
+| Node.js    | 167.43 ms | 169.12 ms | 168.91 ms | 170.11 ms | 29,564 doc/s |
+| TypeNative | 141.34 ms | 143.01 ms | 143.26 ms | 145.63 ms | 34,962 doc/s |
 
-**TypeNative is 1.20x faster** (31,395 vs 26,255 docs/s median).
+**TypeNative is 1.18x faster** (34,962 vs 29,564 docs/s median).
 
 ### (d) Warm OP_MSG throughput: `bench-wire 500` (2,000 commands/run, 5 runs)
 
 | Runtime    | min       | median    | mean      | max       | Throughput  |
 | ---------- | --------- | --------- | --------- | --------- | ----------- |
-| Node.js    | 401.29 ms | 406.86 ms | 405.79 ms | 409.33 ms | 4,916 cmd/s |
-| TypeNative | 746.24 ms | 755.85 ms | 754.00 ms | 761.79 ms | 2,646 cmd/s |
+| Node.js    | 350.28 ms | 352.47 ms | 354.53 ms | 362.19 ms | 5,674 cmd/s |
+| TypeNative | 673.71 ms | 677.23 ms | 676.31 ms | 678.58 ms | 2,953 cmd/s |
 
-**TypeNative runs at 0.54x Node's warm throughput** (2,646 vs 4,916 cmds/s),
-up from 0.45x: built from the previous commit in the same session, the native
-binary took 900 ms on this loop, and it now takes 773 ms (14% less).
+**TypeNative runs at 0.52x Node's warm throughput** (2,953 vs 5,674 cmds/s).
 
 ### Interpreting the numbers
 
-- **CLI startup & short-lived jobs (4.3x–4.9x faster):** Node.js spends ~150 ms
+- **CLI startup & short-lived jobs (4.5x–5.2x faster):** Node.js spends ~150 ms
   loading, parsing, and JIT-initializing the 164-module driver graph on every
   invocation, whereas the native binary has the entire driver compiled ahead of
-  time. On Windows, ~20–25 ms of TypeNative's 34.0 ms cold `ping` is spent
+  time. On Windows, ~20 ms of TypeNative's 28.8 ms cold `ping` is spent
   inside `os.release()` (which spawns `cmd /c ver` once during handshake client
   metadata construction), leaving under ~10 ms for startup and the TCP
   handshake + `ping` itself.
-- **CPU-bound BSON (1.20x faster):** Pure BSON serialization and
+- **CPU-bound BSON (1.18x faster):** Pure BSON serialization and
   deserialization across 5,000 nested documents runs slightly faster natively
   than V8 even on a sustained 1.73 MB batch.
-- **Long-lived warm OP_MSG loop (0.54x):** Inside a hot sequential loop of
+- **Long-lived warm OP_MSG loop (0.52x):** Inside a hot sequential loop of
   2,000 wire commands, the driver allocates a fresh `onData` async generator,
   `readMany` async generator, `TimeoutContext`, and dynamic `Document` option
   bags on every command. V8's inline caches and single-threaded microtask queue

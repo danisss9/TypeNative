@@ -54,16 +54,16 @@ a temp file with 50 items for each runtime, and then times **complete process
 runs** (spawn to exit) of `todo list` and `todo add`.
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600, Node v26.13.0, Go 1.27.4,
-TypeNative 0.8.0, default (non-`--release`) build.
+TypeNative 0.8.1, default (non-`--release`) build.
 
 | Command     | Runtime    | min       | median    | mean      | max       |
 |-------------|------------|-----------|-----------|-----------|-----------|
-| `todo list` | Node.js    | 53.53 ms  | 58.74 ms  | 60.80 ms  | 77.90 ms  |
-| `todo list` | TypeNative | 5.34 ms   | 6.04 ms   | 11.53 ms  | 167.65 ms |
-| `todo add`  | Node.js    | 53.92 ms  | 56.47 ms  | 59.34 ms  | 74.82 ms  |
-| `todo add`  | TypeNative | 5.77 ms   | 7.14 ms   | 7.18 ms   | 9.45 ms   |
+| `todo list` | Node.js    | 50.40 ms  | 52.70 ms  | 54.51 ms  | 68.97 ms  |
+| `todo list` | TypeNative | 4.87 ms   | 5.46 ms   | 10.65 ms  | 154.27 ms |
+| `todo add`  | Node.js    | 50.25 ms  | 57.23 ms  | 57.22 ms  | 65.02 ms  |
+| `todo add`  | TypeNative | 5.69 ms   | 6.29 ms   | 6.46 ms   | 8.57 ms   |
 
-**TypeNative answers each command 7.9–9.7x faster** (median). At about 6–7 ms,
-a call feels instant. At about 56–59 ms, there's a noticeable delay, and it adds
+**TypeNative answers each command 9.1–9.7x faster** (median). At about 5–6 ms,
+a call feels instant. At about 53–57 ms, there's a noticeable delay, and it adds
 up when the tool runs from a prompt or a hook on every keystroke or commit. The
-binary is a single 5.9 MB file, with no Node install and no `node_modules`.
+binary is a single 6.0 MB file, with no Node install and no `node_modules`.

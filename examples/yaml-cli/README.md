@@ -87,30 +87,30 @@ and checks that the two JSON outputs are identical:
   generator, so every machine gets the same input).
 
 **Environment:** Windows 11 Pro, AMD Ryzen 5 7600 (6 cores, 12 threads),
-Node v26.13.0, Go 1.27.4, TypeNative 0.8.0, default
+Node v26.13.0, Go 1.27.4, TypeNative 0.8.1, default
 (non-`--release`) build.
 
 (a) `yaml --json < docker-compose.yml`, 30 runs each:
 
 | Runtime    | min       | median    | mean      | max       |
 | ---------- | --------- | --------- | --------- | --------- |
-| Node.js    | 104.01 ms | 106.54 ms | 107.66 ms | 116.66 ms |
-| TypeNative | 8.55 ms   | 9.29 ms   | 10.60 ms  | 48.59 ms  |
+| Node.js    | 120.96 ms | 123.47 ms | 125.84 ms | 147.56 ms |
+| TypeNative | 8.38 ms   | 9.09 ms   | 10.08 ms  | 40.22 ms  |
 
 (b) `yaml --json < manifests.yaml` (10.0 MB), 5 runs each:
 
 | Runtime    | min       | median    | mean      | max       | MB/s (median) |
 | ---------- | --------- | --------- | --------- | --------- | ------------- |
-| Node.js    | 850.66 ms | 869.76 ms | 868.45 ms | 883.22 ms | 11.50         |
-| TypeNative | 805.15 ms | 807.71 ms | 811.90 ms | 823.98 ms | 12.38         |
+| Node.js    | 843.31 ms | 890.78 ms | 887.91 ms | 916.74 ms | 11.23         |
+| TypeNative | 847.25 ms | 855.09 ms | 857.76 ms | 879.86 ms | 11.70         |
 
-**Per call, TypeNative is 11.5x faster** (9.3 ms vs 106.5 ms, median). Node's
+**Per call, TypeNative is 13.6x faster** (9.1 ms vs 123.5 ms, median). Node's
 cost here is mostly startup. It loads and type-strips the 78 TypeScript
 files on every run before it reads a byte of input. That's what you feel
 when a tool calls the converter once per file.
 
-**On bulk throughput, TypeNative is 1.1x faster** (808 ms vs 870 ms, median;
-12.4 vs 11.5 MB/s). Both runtimes take the split-and-workers path for this input, so
+**On bulk throughput, TypeNative is 1.0x faster** (855 ms vs 891 ms, median;
+11.7 vs 11.2 MB/s). Both runtimes take the split-and-workers path for this input, so
 Node pays six worker startups while the native binary pays almost none; that
 largely cancels the native single-process deficit in this benchmark. Without
 the workers, the native process takes about 3.1 s for the same 10 MB against
