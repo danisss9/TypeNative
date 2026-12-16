@@ -763,7 +763,7 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
         if fitSafeArea {
             // The host pins the frame in viewDidLayoutSubviews, so the scroll
             // view must not add its own safe-area inset on top.
-            wv.contentInsetAdjustmentBehavior = .never
+            wv.scrollView.contentInsetAdjustmentBehavior = .never
         }
         wv.navigationDelegate = self
         wv.allowsBackForwardNavigationGestures = true

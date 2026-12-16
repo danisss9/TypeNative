@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event.
 - **iOS metrics:** `metrics` and resize events now report the `WKWebView`'s own
   bounds instead of `view.bounds`, which diverge when `fitSafeArea` is enabled.
+- **iOS `fitSafeArea` build break:** the generated `ViewController.swift` set
+  `contentInsetAdjustmentBehavior` on the `WKWebView` itself, which has no such
+  member, so `--output app.ipa` failed to compile in Xcode. It is now set on the
+  WebView's `scrollView`, where the property lives.
 
 ## [0.8.1] - 2026-12-09
 

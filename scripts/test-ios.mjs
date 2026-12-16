@@ -142,6 +142,13 @@ step('2. --emit-ios Xcode project emission (examples/ios-hello)');
   assert.match(pbx, /"-ltnapp"/);
   assert.match(pbx, /"WebKit"/);
 
+  // The safe-area inset must be cleared on the WebView's scroll view: WKWebView
+  // itself has no contentInsetAdjustmentBehavior property, so using it there is
+  // a Swift compile error that only a real Xcode build would catch.
+  const viewController = fs.readFileSync(path.join(outDir, 'Sources/ViewController.swift'), 'utf-8');
+  assert.match(viewController, /wv\.scrollView\.contentInsetAdjustmentBehavior = \.never/);
+  assert.doesNotMatch(viewController, /wv\.contentInsetAdjustmentBehavior/);
+
   const iosEntry = fs.readFileSync(path.join(outDir, 'GoRuntime/ios_entry.go'), 'utf-8');
   assert.match(iosEntry, /\/\/go:build ios/);
   assert.match(iosEntry, /\/\/export TnIosStart/);
