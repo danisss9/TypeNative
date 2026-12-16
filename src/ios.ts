@@ -14,6 +14,13 @@ import {
   generateCapacitorConfigJson,
   toPosixPath
 } from './capacitor.js';
+import {
+  applyProjectCustomizations,
+  extraSwiftSourceNames,
+  parseProjectFileList,
+  ProjectFileEntry,
+  registerExtraSwiftSources
+} from './project-files.js';
 
 export interface IosSigningConfig {
   teamId: string;
@@ -34,6 +41,12 @@ export interface IosConfig {
   icon: string | null;
   orientations: string[];
   allowsArbitraryLoads: boolean;
+  // Pin the WKWebView inside the safe area instead of the default edge-to-edge
+  // layout (see generateViewControllerSwift).
+  fitSafeArea: boolean;
+  // Emitted-project customization hooks (paths resolved against the config file).
+  templateOverrides: ProjectFileEntry[];
+  extraSources: ProjectFileEntry[];
   usageDescriptions: Record<string, string>;
   signing: IosSigningConfig | null;
   capacitor: boolean | 'auto';
@@ -216,6 +229,9 @@ export function resolveIosConfig(overrides: IosCliOverrides): { config: IosConfi
     icon: null,
     orientations: ['portrait', 'landscapeLeft', 'landscapeRight'],
     allowsArbitraryLoads: true,
+    fitSafeArea: false,
+    templateOverrides: [],
+    extraSources: [],
     usageDescriptions: {},
     signing: null,
     capacitor: 'auto',
@@ -255,6 +271,15 @@ export function resolveIosConfig(overrides: IosCliOverrides): { config: IosConfi
     if (typeof raw.allowsArbitraryLoads === 'boolean') {
       config.allowsArbitraryLoads = raw.allowsArbitraryLoads;
     }
+    if (typeof raw.fitSafeArea === 'boolean') {
+      config.fitSafeArea = raw.fitSafeArea;
+    }
+    const overrideFiles = parseProjectFileList(raw.templateOverrides, configDir, 'templateOverrides');
+    if (overrideFiles.error) return { config, error: overrideFiles.error };
+    config.templateOverrides = overrideFiles.list;
+    const extraFiles = parseProjectFileList(raw.extraSources, configDir, 'extraSources');
+    if (extraFiles.error) return { config, error: extraFiles.error };
+    config.extraSources = extraFiles.list;
     if (typeof raw.capacitor === 'boolean') {
       config.capacitor = raw.capacitor;
     } else if (raw.capacitor === 'auto') {
@@ -585,7 +610,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 `;
 }
 
-function generateViewControllerSwift(): string {
+function generateViewControllerSwift(cfg: IosConfig): string {
   return `import UIKit
 import WebKit
 import UserNotifications
@@ -663,6 +688,12 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
     private var isFullscreen: Bool = false
     private var destroyed: Bool = false
     private var lastLayoutSize: CGSize = .zero
+    // ios.json "fitSafeArea". Default is edge-to-edge: WKWebView shrinks its
+    // layout viewport to the safe area on its own and reports env(safe-area-
+    // inset-*) for pages that opt into viewport-fit=cover. Set it to true to pin
+    // the WebView inside the safe area instead (env() then reports 0), which
+    // mirrors Android's fitSystemWindows behaviour.
+    private let fitSafeArea: Bool = ${cfg.fitSafeArea ? 'true' : 'false'}
 
     override var prefersStatusBarHidden: Bool {
         return isFullscreen
@@ -685,10 +716,22 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let size = view.bounds.size
+        layoutWebView()
+        let size = webView?.bounds.size ?? view.bounds.size
         if size.width > 0 && size.height > 0 && size != lastLayoutSize {
             lastLayoutSize = size
             sendMetrics(size: size)
+        }
+    }
+
+    // Keeps the WebView clear of the status bar, notch, and home indicator when
+    // fitSafeArea is enabled; a no-op in the default edge-to-edge mode, where
+    // autoresizing keeps the WebView at view.bounds.
+    private func layoutWebView() {
+        guard fitSafeArea, let wv = webView else { return }
+        let target = view.safeAreaLayoutGuide.layoutFrame
+        if target.width > 0 && target.height > 0 && wv.frame != target {
+            wv.frame = target
         }
     }
 
@@ -714,8 +757,14 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
             }
         }
 
-        let wv = WKWebView(frame: view.bounds, configuration: config)
+        let initialFrame = fitSafeArea ? view.safeAreaLayoutGuide.layoutFrame : view.bounds
+        let wv = WKWebView(frame: initialFrame, configuration: config)
         wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if fitSafeArea {
+            // The host pins the frame in viewDidLayoutSubviews, so the scroll
+            // view must not add its own safe-area inset on top.
+            wv.contentInsetAdjustmentBehavior = .never
+        }
         wv.navigationDelegate = self
         wv.allowsBackForwardNavigationGestures = true
         if #available(iOS 16.4, *) {
@@ -883,7 +932,7 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
                                 self.clientFd = client
                             }
                             DispatchQueue.main.async {
-                                self.sendMetrics(size: self.view.bounds.size)
+                                self.sendMetrics(size: self.webView?.bounds.size ?? self.view.bounds.size)
                             }
                         } else {
                             Darwin.close(client)
@@ -963,7 +1012,7 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
                 } else if let blank = URL(string: "about:blank") {
                     self.webView.load(URLRequest(url: blank))
                 }
-                self.sendMetrics(size: self.view.bounds.size)
+                self.sendMetrics(size: self.webView?.bounds.size ?? self.view.bounds.size)
             }
 
         case "navigate":
@@ -1695,6 +1744,12 @@ function copyDirRecursive(src: string, dst: string): void {
   }
 }
 
+// Placeholders available in ios.json "templateOverrides" / "extraSources"
+// destinations.
+function iosProjectPathVars(cfg: IosConfig): Record<string, string> {
+  return { appName: cfg.appName, bundleId: cfg.bundleId, productName: sanitizeProductName(cfg.appName) };
+}
+
 // Writes a complete Xcode iOS project + self-contained GoRuntime/ module into
 // projectDir. Works 100% offline on Windows, Linux, and macOS without Xcode.
 export function emitIosProject(
@@ -1718,7 +1773,10 @@ export function emitIosProject(
   fs.mkdirSync(goRuntimeDir, { recursive: true });
 
   // Xcode project, shared scheme, Info.plist, Assets, Swift host sources
-  fs.writeFileSync(path.join(xcodeprojDir, 'project.pbxproj'), generateProjectPbxproj(cfg, productName));
+  fs.writeFileSync(
+    path.join(xcodeprojDir, 'project.pbxproj'),
+    registerExtraSwiftSources(generateProjectPbxproj(cfg, productName), extraSwiftSourceNames(cfg.extraSources, iosProjectPathVars(cfg)))
+  );
   const schemesDir = path.join(xcodeprojDir, 'xcshareddata', 'xcschemes');
   fs.mkdirSync(schemesDir, { recursive: true });
   fs.writeFileSync(path.join(schemesDir, `${productName}.xcscheme`), generateXcscheme(productName));
@@ -1735,7 +1793,7 @@ export function emitIosProject(
 
   fs.writeFileSync(path.join(sourcesDir, 'TypeNativeBridge.h'), generateTypeNativeBridgeH());
   fs.writeFileSync(path.join(sourcesDir, 'AppDelegate.swift'), generateAppDelegateSwift());
-  fs.writeFileSync(path.join(sourcesDir, 'ViewController.swift'), generateViewControllerSwift());
+  fs.writeFileSync(path.join(sourcesDir, 'ViewController.swift'), generateViewControllerSwift(cfg));
 
   // Copy generated Go sources, go.mod, go.sum, vendored modules, and embedded files into GoRuntime/
   for (const file of goFiles) {
@@ -1784,6 +1842,8 @@ export function emitIosProject(
   } catch {
     // chmod may be a no-op on Windows
   }
+
+  applyProjectCustomizations(projectDir, cfg, iosProjectPathVars(cfg));
 }
 
 function generateExportOptionsPlist(cfg: IosConfig): string {
@@ -3161,7 +3221,10 @@ export function emitCapacitorIosProject(
   // Xcode project, shared scheme, Info.plist, Assets, capacitor.config.json, public/, Swift sources
   fs.writeFileSync(
     path.join(xcodeprojDir, 'project.pbxproj'),
-    generateCapacitorProjectPbxproj(cfg, productName, !useCocoaPods)
+    registerExtraSwiftSources(
+      generateCapacitorProjectPbxproj(cfg, productName, !useCocoaPods),
+      extraSwiftSourceNames(cfg.extraSources, iosProjectPathVars(cfg))
+    )
   );
   const schemesDir = path.join(xcodeprojDir, 'xcshareddata', 'xcschemes');
   fs.mkdirSync(schemesDir, { recursive: true });
@@ -3241,6 +3304,8 @@ export function emitCapacitorIosProject(
   } catch {
     // chmod may be a no-op on Windows
   }
+
+  applyProjectCustomizations(projectDir, cfg, iosProjectPathVars(cfg));
 
   return { usedCocoaPods: useCocoaPods };
 }

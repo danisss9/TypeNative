@@ -60,6 +60,7 @@ You can configure Android metadata via CLI flags, an `--android-config <file>` J
   "permissions": ["android.permission.INTERNET"],
   "cleartextTraffic": true,
   "orientation": "unspecified",
+  "fitSystemWindows": true,
   "signing": {
     "keystore": "./release.jks",
     "storePassword": "...",
@@ -90,10 +91,53 @@ You can configure Android metadata via CLI flags, an `--android-config <file>` J
 | `registerProtocol` | Full support via `WebViewClient.shouldInterceptRequest()`. |
 | `Notification` | Full support via `NotificationManager` (with auto-created `NotificationChannel` on API 26+). |
 | `openFileDialog` | Full support via `Intent.ACTION_OPEN_DOCUMENT` (copies picked files into writable cache so `node:fs` can read them). |
+| HTML `<input type=file>` / `<label for=file>` | Full support: `onShowFileChooser()` routes the page picker through the same document picker (single, multiple, `accept` filters, and `save` via `ACTION_CREATE_DOCUMENT`) and hands the picked `file://` paths back to the page. |
 | `setFullscreen`, `setContentProtection`, `setTitle` | Full support (`IMMERSIVE_STICKY`, `FLAG_SECURE`, `Activity.setTitle`). |
 | `enableDevtools` | Enables Chrome DevTools remote inspection (`chrome://inspect`). |
 | Local HTTP servers (`node:http`, `node:sqlite`, `node:fs`) | Full support (`cleartextTraffic` is enabled by default for `http://127.0.0.1:<port>`). |
 | Desktop menus, tray icons, window positioning/resizing | Safe no-ops on Android. |
+
+## Edge-to-edge and system bars
+
+Android 15 (`targetSdk` 35) draws every window edge-to-edge, so an unpadded WebView
+renders underneath the translucent status bar and the navigation bar. By default the
+generated `MainActivity` pads the WebView by the system window insets
+(`android.json` → `"fitSystemWindows": true`), recomputing the padding on every inset
+dispatch, so rotation, the IME, and immersive fullscreen all stay correct. The
+`BrowserWindow` metrics reported to the page describe the padded content area, so
+`window.innerWidth` / `innerHeight` match what is actually visible.
+
+Set `"fitSystemWindows": false` if the page draws its own chrome edge-to-edge. CSS
+`env(safe-area-inset-*)` is **not** reliable inside the Android WebView, so a page that
+opts out has to handle insets some other way. Capacitor-hosted builds keep Capacitor's
+own inset handling and ignore this option.
+
+## Customizing the emitted project
+
+`--emit-android` regenerates `MainActivity.java`, `AndroidManifest.xml`, `styles.xml`,
+and the Gradle files on every run, so hand edits are lost. Instead of patching
+`node_modules`, list your files in `android.json`:
+
+```json
+{
+  "templateOverrides": [
+    { "from": "./native/MainActivity.java", "to": "app/src/main/java/{packagePath}/MainActivity.java" }
+  ],
+  "extraSources": [
+    { "from": "./native/analytics/Analytics.java", "to": "app/src/main/java/{packagePath}/analytics/Analytics.java" },
+    "./assets/network_security_config.xml"
+  ]
+}
+```
+
+- `templateOverrides` replace a generated file; `extraSources` add files (or whole
+  directories, copied recursively) that do not exist yet.
+- `from` paths resolve relative to the config file. `to` is relative to the emitted
+  project root and supports the placeholders `{appId}` and `{packagePath}`
+  (`com.example.app` → `com/example/app`). A bare string entry is copied to its own
+  basename at the project root. Destinations outside the project are rejected.
+- Java you add under `app/src/main/java` is compiled by Gradle automatically. Anything
+  else (resources, assets, extra manifest fragments you merge yourself) is just copied.
 
 ## Runtime Environment
 

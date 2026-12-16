@@ -59,6 +59,7 @@ You can configure iOS metadata via CLI flags, an `--ios-config <file>` JSON file
   "icon": "./assets/icon.png",
   "orientations": ["portrait", "landscapeLeft", "landscapeRight"],
   "allowsArbitraryLoads": true,
+  "fitSafeArea": false,
   "usageDescriptions": {
     "NSLocalNetworkUsageDescription": "Connects to local app runtime"
   },
@@ -96,6 +97,51 @@ You can configure iOS metadata via CLI flags, an `--ios-config <file>` JSON file
 | `enableDevtools` | Enables Safari Web Inspector (`WKWebView.isInspectable` on iOS 16.4+). |
 | Local HTTP servers (`node:http`, `node:sqlite`, `node:fs`) | Full support (`NSAllowsLocalNetworking` and `NSAllowsArbitraryLoads` are enabled by default). |
 | Desktop menus, tray icons, window positioning/resizing | Safe no-ops on iOS. |
+
+## Safe areas
+
+The generated `ViewController` is edge-to-edge by default (`"fitSafeArea": false`). That
+is safe because `WKWebView` shrinks its layout viewport to the safe area on its own, and
+pages that opt into full-bleed with `viewport-fit=cover` can read the real insets from
+`env(safe-area-inset-top)` / `-right` / `-bottom` / `-left` (iOS 11+):
+
+```html
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<style>body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }</style>
+```
+
+Set `"fitSafeArea": true` to pin the WebView frame to `view.safeAreaLayoutGuide`
+instead, with `contentInsetAdjustmentBehavior = .never` so nothing is inset twice. The
+`env(safe-area-inset-*)` values then report `0`, because the WebView no longer overlaps
+the status bar, notch, or home indicator — the same trade-off as Android's
+`fitSystemWindows`. Metrics reported to the page always describe the WebView's own
+bounds, so `window.innerWidth` / `innerHeight` match the visible area in both modes.
+
+## Customizing the emitted project
+
+`--emit-ios` regenerates `ViewController.swift`, `AppDelegate.swift`, `Info.plist`, and
+the Xcode project on every run, so hand edits are lost. Instead of patching
+`node_modules`, list your files in `ios.json`:
+
+```json
+{
+  "templateOverrides": [
+    { "from": "./native/ViewController.swift", "to": "Sources/ViewController.swift" }
+  ],
+  "extraSources": [
+    { "from": "./native/Helmet.swift", "to": "Sources/Helmet.swift" }
+  ]
+}
+```
+
+- `templateOverrides` replace a generated file; `extraSources` add files (or whole
+  directories, copied recursively) that do not exist yet.
+- `from` paths resolve relative to the config file. `to` is relative to the emitted
+  project root and supports the placeholders `{appName}`, `{bundleId}`, and
+  `{productName}` (the sanitized Xcode target name). A bare string entry is copied to
+  its own basename at the project root. Destinations outside the project are rejected.
+- Extra `.swift` files placed in `Sources/` are added to the Xcode target
+  (`project.pbxproj`) automatically, so they compile without opening Xcode.
 
 ## Runtime Environment
 

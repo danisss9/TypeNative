@@ -14,6 +14,11 @@ import {
   generateCapacitorPluginsJson,
   toPosixPath
 } from './capacitor.js';
+import {
+  applyProjectCustomizations,
+  parseProjectFileList,
+  ProjectFileEntry
+} from './project-files.js';
 
 export interface AndroidSigningConfig {
   keystore: string;
@@ -35,7 +40,13 @@ export interface AndroidConfig {
   permissions: string[];
   cleartextTraffic: boolean;
   orientation: string;
+  // Pad the WebView by the system window insets (status/navigation bars) so page
+  // content is never drawn underneath them on Android 15+ edge-to-edge builds.
+  fitSystemWindows: boolean;
   signing: AndroidSigningConfig | null;
+  // Emitted-project customization hooks (paths resolved against the config file).
+  templateOverrides: ProjectFileEntry[];
+  extraSources: ProjectFileEntry[];
   capacitor: boolean | 'auto';
   capacitorConfig: Record<string, any> | null;
 }
@@ -139,7 +150,10 @@ export function resolveAndroidConfig(overrides: AndroidCliOverrides): { config: 
     permissions: ['android.permission.INTERNET'],
     cleartextTraffic: true,
     orientation: 'unspecified',
+    fitSystemWindows: true,
     signing: null,
+    templateOverrides: [],
+    extraSources: [],
     capacitor: 'auto',
     capacitorConfig: null
   };
@@ -167,6 +181,7 @@ export function resolveAndroidConfig(overrides: AndroidCliOverrides): { config: 
     if (typeof raw.compileSdk === 'number' && raw.compileSdk >= config.targetSdk) config.compileSdk = Math.floor(raw.compileSdk);
     if (typeof raw.cleartextTraffic === 'boolean') config.cleartextTraffic = raw.cleartextTraffic;
     if (typeof raw.orientation === 'string' && raw.orientation.trim()) config.orientation = raw.orientation.trim();
+    if (typeof raw.fitSystemWindows === 'boolean') config.fitSystemWindows = raw.fitSystemWindows;
     if (typeof raw.capacitor === 'boolean') {
       config.capacitor = raw.capacitor;
     } else if (raw.capacitor === 'auto') {
@@ -178,6 +193,12 @@ export function resolveAndroidConfig(overrides: AndroidCliOverrides): { config: 
     if (typeof raw.icon === 'string' && raw.icon.trim()) {
       config.icon = path.resolve(configDir, raw.icon.trim());
     }
+    const overrideFiles = parseProjectFileList(raw.templateOverrides, configDir, 'templateOverrides');
+    if (overrideFiles.error) return { config, error: overrideFiles.error };
+    config.templateOverrides = overrideFiles.list;
+    const extraFiles = parseProjectFileList(raw.extraSources, configDir, 'extraSources');
+    if (extraFiles.error) return { config, error: extraFiles.error };
+    config.extraSources = extraFiles.list;
     if (Array.isArray(raw.abis) && raw.abis.length > 0) {
       const parsedAbis: string[] = [];
       for (const a of raw.abis) {
@@ -294,7 +315,8 @@ export function createAndroidConfigFile(opts: AndroidConfigFileOptions): { fileP
     abis: ['arm64-v8a'],
     permissions: ['android.permission.INTERNET'],
     cleartextTraffic: true,
-    orientation: 'unspecified'
+    orientation: 'unspecified',
+    fitSystemWindows: true
   };
   const content = icon
     ? JSON.stringify({ ...base, icon }, null, 2) + '\n'
@@ -421,6 +443,34 @@ android {
 }
 
 function generateMainActivityJava(cfg: AndroidConfig): string {
+  // Android 15 (targetSdk 35) always draws the window edge-to-edge, so the
+  // WebView is laid out underneath the translucent status and navigation bars.
+  // CSS env(safe-area-inset-*) is unreliable inside the Android WebView, so the
+  // shell pads the WebView with the platform system window insets instead.
+  // Recomputed from scratch on every dispatch (rotation, bars shown/hidden,
+  // IME), so the padding never accumulates.
+  const windowInsetsImport = cfg.fitSystemWindows ? '\nimport android.view.WindowInsets;' : '';
+  const windowInsetsListener = cfg.fitSystemWindows
+    ? `
+        // Keep page content clear of the system status/navigation bars (see
+        // android.json "fitSystemWindows"). Immersive fullscreen hides the
+        // bars, which drives the insets to zero, so the same listener also
+        // restores edge-to-edge content while fullscreen is active.
+        webView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                v.setPadding(
+                    insets.getSystemWindowInsetLeft(),
+                    insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),
+                    insets.getSystemWindowInsetBottom()
+                );
+                return insets;
+            }
+        });
+        webView.requestApplyInsets();`
+    : '';
+
   return `package ${cfg.appId};
 
 import android.app.Activity;
@@ -441,8 +491,10 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewTreeObserver;
-import android.view.WindowManager;
+import android.view.WindowManager;${windowInsetsImport}
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -482,6 +534,7 @@ public class MainActivity extends Activity {
     private static final String TAG = "TypeNative";
     private static final String NOTIF_CHANNEL_ID = "typenative_default";
     private static final int FILE_PICKER_REQUEST = 41001;
+    private static final int FILE_CHOOSER_REQUEST = 41002;
 
     private WebView webView;
     private ServerSocket serverSocket;
@@ -500,6 +553,11 @@ public class MainActivity extends Activity {
     private final ConcurrentHashMap<Long, ProtocolWaiter> protocolWaiters = new ConcurrentHashMap<Long, ProtocolWaiter>();
     private volatile long pendingFileDialogReqId = -1;
     private volatile boolean destroyed = false;
+    // Page-originated HTML file inputs (<input type=file>) arrive through
+    // WebChromeClient.onShowFileChooser(); the shell resolves the callback
+    // itself instead of routing the pick through the Go side.
+    private volatile ValueCallback<Uri[]> pendingFileChooserCallback = null;
+    private volatile boolean pendingFileChooserSave = false;
 
     private static class ProtocolWaiter {
         final CountDownLatch latch = new CountDownLatch(1);
@@ -523,7 +581,15 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
 
         webView.addJavascriptInterface(new JsIpcBridge(), "__tnAndroidIpc");
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            // Plain HTML <input type=file> / <label for=file> would otherwise be
+            // dead in the WebView: the default WebChromeClient never overrides
+            // onShowFileChooser().
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                return showPageFileChooser(callback, params);
+            }
+        });
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
@@ -548,14 +614,16 @@ public class MainActivity extends Activity {
             }
         });
 
-        setContentView(webView);
+        setContentView(webView);${windowInsetsListener}
         webView.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
             private int lastW = -1;
             private int lastH = -1;
             @Override
             public void onGlobalLayout() {
-                int w = webView.getWidth();
-                int h = webView.getHeight();
+                // Content size, so a system-bar inset change (which does not
+                // resize the view) still emits a fresh metrics event.
+                int w = webView.getWidth() - webView.getPaddingLeft() - webView.getPaddingRight();
+                int h = webView.getHeight() - webView.getPaddingTop() - webView.getPaddingBottom();
                 if (w > 0 && h > 0 && (w != lastW || h != lastH)) {
                     lastW = w;
                     lastH = h;
@@ -790,6 +858,15 @@ public class MainActivity extends Activity {
     }
 
     private void sendMetrics(int w, int h) {
+        // Report the content area rather than the padded view size: with
+        // fitSystemWindows the WebView is padded by the system status and
+        // navigation bars, and the page (window.innerWidth/innerHeight) sees
+        // the smaller box.
+        WebView measured = webView;
+        if (measured != null) {
+            w -= measured.getPaddingLeft() + measured.getPaddingRight();
+            h -= measured.getPaddingTop() + measured.getPaddingBottom();
+        }
         if (w <= 0 || h <= 0) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
         try {
@@ -1053,21 +1130,58 @@ public class MainActivity extends Activity {
         if (requestCode == FILE_PICKER_REQUEST) {
             long reqId = pendingFileDialogReqId;
             pendingFileDialogReqId = -1;
-            List<String> paths = new ArrayList<String>();
-            if (resultCode == RESULT_OK && data != null) {
-                ClipData clip = data.getClipData();
-                if (clip != null) {
-                    for (int i = 0; i < clip.getItemCount(); i++) {
-                        String copied = copyUriToCache(clip.getItemAt(i).getUri());
-                        if (copied != null) paths.add(copied);
-                    }
-                } else if (data.getData() != null) {
-                    String copied = copyUriToCache(data.getData());
-                    if (copied != null) paths.add(copied);
-                }
+            sendFileDialogResult(reqId, collectPickedPaths(resultCode, data));
+        } else if (requestCode == FILE_CHOOSER_REQUEST) {
+            ValueCallback<Uri[]> callback = pendingFileChooserCallback;
+            boolean save = pendingFileChooserSave;
+            pendingFileChooserCallback = null;
+            pendingFileChooserSave = false;
+            if (callback != null) {
+                deliverPageFileChooserResult(callback, save, resultCode, data);
             }
-            sendFileDialogResult(reqId, paths);
         }
+    }
+
+    // Copies every picked content:// URI into app cache and returns the writable
+    // local paths, so node:fs can read what the user selected.
+    private List<String> collectPickedPaths(int resultCode, Intent data) {
+        List<String> paths = new ArrayList<String>();
+        if (resultCode != RESULT_OK || data == null) return paths;
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                String copied = copyUriToCache(clip.getItemAt(i).getUri());
+                if (copied != null) paths.add(copied);
+            }
+        } else if (data.getData() != null) {
+            String copied = copyUriToCache(data.getData());
+            if (copied != null) paths.add(copied);
+        }
+        return paths;
+    }
+
+    private void deliverPageFileChooserResult(ValueCallback<Uri[]> callback, boolean save, int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null) {
+            callback.onReceiveValue(null);
+            return;
+        }
+        if (save) {
+            // ACTION_CREATE_DOCUMENT hands back the destination document; the
+            // renderer writes straight into it.
+            Uri target = data.getData();
+            callback.onReceiveValue(target != null ? new Uri[] { target } : null);
+            return;
+        }
+        List<String> paths = collectPickedPaths(resultCode, data);
+        if (paths.isEmpty()) {
+            callback.onReceiveValue(null);
+            return;
+        }
+        Uri[] uris = new Uri[paths.size()];
+        for (int i = 0; i < paths.size(); i++) {
+            uris[i] = Uri.fromFile(new File(paths.get(i)));
+        }
+        callback.onReceiveValue(uris);
     }
 
     private String copyUriToCache(Uri uri) {
@@ -1115,6 +1229,76 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Resolves a page-originated HTML file input. Activity results come back
+    // through onActivityResult(FILE_CHOOSER_REQUEST, ...) as file:// URIs.
+    private boolean showPageFileChooser(ValueCallback<Uri[]> callback, WebChromeClient.FileChooserParams params) {
+        if (callback == null) return false;
+        ValueCallback<Uri[]> superseded = pendingFileChooserCallback;
+        pendingFileChooserCallback = callback;
+        if (superseded != null && superseded != callback) {
+            // A second <input> opened while one was pending: cancel the old one.
+            superseded.onReceiveValue(null);
+        }
+
+        int mode = params != null ? params.getMode() : WebChromeClient.FileChooserParams.MODE_OPEN;
+        boolean save = mode == WebChromeClient.FileChooserParams.MODE_SAVE;
+        boolean multiple = mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
+        pendingFileChooserSave = save;
+        String[] acceptTypes = normalizeAcceptTypes(params != null ? params.getAcceptTypes() : null);
+
+        Intent intent;
+        if (save) {
+            intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            String hint = params != null ? params.getFilenameHint() : null;
+            if (hint != null && !hint.isEmpty()) intent.putExtra(Intent.EXTRA_TITLE, hint);
+        } else {
+            intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            if (multiple) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+
+        if (acceptTypes.length == 1) {
+            intent.setType(acceptTypes[0]);
+        } else {
+            intent.setType("*/*");
+            if (acceptTypes.length > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes);
+        }
+
+        try {
+            startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to launch file chooser", e);
+            pendingFileChooserCallback = null;
+            pendingFileChooserSave = false;
+            callback.onReceiveValue(null);
+            return false;
+        }
+    }
+
+    // <input accept> values are MIME types ("image/*") or extensions (".png");
+    // ACTION_OPEN_DOCUMENT filters need MIME types.
+    private static String[] normalizeAcceptTypes(String[] acceptTypes) {
+        if (acceptTypes == null || acceptTypes.length == 0) return new String[0];
+        List<String> mimes = new ArrayList<String>();
+        for (String raw : acceptTypes) {
+            if (raw == null) continue;
+            for (String part : raw.split(",")) {
+                String accept = part.trim();
+                if (accept.isEmpty()) continue;
+                if (accept.indexOf('/') < 0) {
+                    String ext = accept.startsWith(".") ? accept.substring(1) : accept;
+                    String mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase(Locale.US));
+                    accept = mapped != null ? mapped : "*/*";
+                }
+                if ("*/*".equals(accept)) return new String[0];
+                if (!mimes.contains(accept)) mimes.add(accept);
+            }
+        }
+        return mimes.toArray(new String[mimes.size()]);
+    }
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
@@ -1135,6 +1319,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        ValueCallback<Uri[]> chooser = pendingFileChooserCallback;
+        pendingFileChooserCallback = null;
+        pendingFileChooserSave = false;
+        if (chooser != null) {
+            chooser.onReceiveValue(null);
+        }
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "closed");
@@ -1205,6 +1395,14 @@ export function emitAndroidProject(
     fs.mkdirSync(jniDir, { recursive: true });
     fs.copyFileSync(binPath, path.join(jniDir, 'libtnapp.so'));
   }
+
+  applyProjectCustomizations(projectDir, cfg, androidProjectPathVars(cfg));
+}
+
+// Placeholders available in android.json "templateOverrides" / "extraSources"
+// destinations.
+function androidProjectPathVars(cfg: AndroidConfig): Record<string, string> {
+  return { appId: cfg.appId, packagePath: cfg.appId.split('.').join('/') };
 }
 
 interface AndroidToolchain {
@@ -1882,8 +2080,10 @@ public class MainActivity extends BridgeActivity {
             @Override
             public void onGlobalLayout() {
                 if (webView == null) return;
-                int w = webView.getWidth();
-                int h = webView.getHeight();
+                // Content size, so a system-bar inset change (which does not
+                // resize the view) still emits a fresh metrics event.
+                int w = webView.getWidth() - webView.getPaddingLeft() - webView.getPaddingRight();
+                int h = webView.getHeight() - webView.getPaddingTop() - webView.getPaddingBottom();
                 if (w > 0 && h > 0 && (w != lastW || h != lastH)) {
                     lastW = w;
                     lastH = h;
@@ -2165,6 +2365,15 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void sendMetrics(int w, int h) {
+        // Report the content area rather than the padded view size: with
+        // fitSystemWindows the WebView is padded by the system status and
+        // navigation bars, and the page (window.innerWidth/innerHeight) sees
+        // the smaller box.
+        WebView measured = webView;
+        if (measured != null) {
+            w -= measured.getPaddingLeft() + measured.getPaddingRight();
+            h -= measured.getPaddingTop() + measured.getPaddingBottom();
+        }
         if (w <= 0 || h <= 0) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
         try {
@@ -2598,6 +2807,8 @@ export function emitCapacitorAndroidProject(
     fs.mkdirSync(jniDir, { recursive: true });
     fs.copyFileSync(binPath, path.join(jniDir, 'libtnapp.so'));
   }
+
+  applyProjectCustomizations(projectDir, cfg, androidProjectPathVars(cfg));
 }
 
 // Builds a Capacitor-hosted Android project into an APK using Gradle (since

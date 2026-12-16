@@ -5,6 +5,48 @@ All notable changes to TypeNative will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Android HTML file inputs:** the generated `MainActivity` now overrides
+  `WebChromeClient.onShowFileChooser()`, so `<input type=file>` /
+  `<label for=file>` work in the Android WebView without app-side plumbing.
+  Single, multiple, and `save` modes are supported, `<input accept>` filters
+  (MIME types and extensions) are mapped to document-picker MIME filters, and
+  picked `content://` URIs are copied into app cache and returned to the page as
+  `file://` paths. Previously only `win.openFileDialog()` from the Go side could
+  open a picker.
+- **`android.json` `fitSystemWindows` (default `true`):** the generated shell
+  pads the WebView by the system window insets, so page content stays clear of
+  the status and navigation bars on Android 15 edge-to-edge builds. Set it to
+  `false` (or override `MainActivity.java`) for pages that draw their own chrome.
+- **`ios.json` `fitSafeArea` (default `false`):** opt into pinning the
+  `WKWebView` frame to `view.safeAreaLayoutGuide` (with
+  `contentInsetAdjustmentBehavior = .never`) instead of the default edge-to-edge
+  layout, mirroring Android's `fitSystemWindows`.
+- **Emitted-project customization hooks:** `android.json` / `ios.json` accept
+  `templateOverrides` (replace a generated file) and `extraSources` (add files
+  or directories), with `{appId}`, `{packagePath}`, `{appName}`, `{bundleId}`,
+  and `{productName}` placeholders. Extra `.swift` files placed in `Sources/` are
+  registered in the generated `project.pbxproj`, so they compile without manual
+  Xcode edits. Added `src/project-files.ts` for the shared copy/placeholder
+  logic.
+
+### Fixed
+
+- **Android 15 window insets:** generated `MainActivity` no longer draws the
+  WebView underneath the translucent status and navigation bars. Padding is
+  recomputed from the insets on every dispatch (rotation, IME, immersive
+  fullscreen), and the metrics sent to the page describe the padded content area
+  so `window.innerWidth` / `innerHeight` match the visible box.
+- **WebView metrics on inset changes:** the layout listener tracks the content
+  size (view size minus padding) rather than the raw view size, so a system-bar
+  inset change - which does not resize the view - still emits a fresh `metrics`
+  event.
+- **iOS metrics:** `metrics` and resize events now report the `WKWebView`'s own
+  bounds instead of `view.bounds`, which diverge when `fitSafeArea` is enabled.
+
 ## [0.8.1] - 2026-12-09
 
 ### Added
